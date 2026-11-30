@@ -168,9 +168,21 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           }
         } catch (deltaError) {
           // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
+          // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
+          //   于是文件头那帧每次都让 load 在同一处失败，**其后追加的好帧永久回放不到**
+          //   （实测：基线 1 节点 + 毒帧 + 其后一帧新账 ⇒ 两次重载都只剩 1 个节点）。
+          //   现在与 badTail 同一纪律：把该文件整体挪到 `.bad-<ts>` 保留（不静默丢证据），
+          //   并让下一次 flush 从空 delta 重新累积。
           truncatedFrames = 1;
           deltaDropped = String(deltaError?.message ?? deltaError);
-          warn(`chess-context: delta 不可用，已只用基线加载（原因：${deltaDropped}）`);
+          try {
+            const badPath = `${p.deltaFile}.bad-${Date.now()}`;
+            if (typeof port.renameSync === "function") port.renameSync(p.deltaFile, badPath);
+            else port.writeFileSync(p.deltaFile, "", "utf8");
+            warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(badPath)}，之后从空 delta 重新累积`);
+          } catch (rotateFailure) {
+            warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${String(rotateFailure?.message ?? rotateFailure)}`);
+          }
         }
       }
       return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, deltaDropped };
@@ -180,13 +192,29 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       //   直接建空图，下一次 flush 就会把原 graph.json 覆盖成空图且**不留任何备份**
       //   （实测：坏图 852 字节 → 归档后 852 字节的空图，备份目录里什么都没有）。
       //   备份失败不影响降级（读不出就是读不出），但必须把两件事都报给调用方。
+      // ★ C702（AB 甲组 P1）：只备份不够，**必须把坏文件挪走**。
+      //   不挪走的后果（实测）：`flush` 里 `baseExists` 仍为真 ⇒ 它把那段**坏字节**当基线算 `baseHash`，
+      //   于是修复后所有新账都写成「以坏文件为基线的 delta」；而 load 的 catch 分支**不解 delta**，
+      //   所以每次重启这些帧一条都回放不回来（`tree:true` 也不会重写 graph.json，只有 `full:true` 会）。
+      //   净效果：坏图之后重启一次丢一次账，且每次重启再多一个永不回收的 `.bak`。
+      //   修法：**先备份、再把原文件改名**为同一路径 ⇒ 下一次 flush 看到「基线不存在」就走写基线分支。
       const reason = String(error?.message ?? error);
       let backupPath = null;
       let backupError = null;
       try {
         if (port.existsSync(p.graphFile)) {
           backupPath = `${p.graphFile}.bak-${Date.now()}`;
-          port.copyFileSync ? port.copyFileSync(p.graphFile, backupPath) : port.writeFileSync(backupPath, port.readFileSync(p.graphFile, "utf8"), "utf8");
+          // ★ C702：用 Buffer 逐字节复制（生产 port 没有 copyFileSync，旧的文本回退会把非法字节
+          //   换成 U+FFFD —— 那个备份恰好救不回原字节，而"能救回原字节"是备份存在的唯一理由）。
+          const raw = port.readFileSync(p.graphFile);
+          port.writeFileSync(backupPath, raw);
+          // 挪走坏文件：留下它 = 下一次 flush 继续把它当基线。
+          if (typeof port.renameSync === "function") {
+            port.renameSync(p.graphFile, `${backupPath}.orig`);
+            backupPath = `${backupPath}.orig`;
+          } else {
+            port.writeFileSync(p.graphFile, "", "utf8");
+          }
         }
       } catch (backupFailure) {
         backupError = String(backupFailure?.message ?? backupFailure);

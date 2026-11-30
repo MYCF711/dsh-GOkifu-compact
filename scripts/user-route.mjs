@@ -169,7 +169,8 @@ function main() {
   const r = writeUserRoute(dir, loaded.graph, {
     sessionId,
     deltaBroken: Boolean(loaded.deltaError || loaded.badTail),
-    stats: { sessionSeq: Number(loaded.graph?.lastFoldSeq ?? 0) || null },
+    // ★ C702：不用 lastFoldSeq 冒充会话位置；没有真实 seq 就写 null（与 --all 路径同义）。
+    stats: { sessionSeq: Number.isFinite(Number(loaded.sessionSeq)) ? Number(loaded.sessionSeq) : null },
   });
   const prev = readUserRouteCount(dir);
   if (!r.ok) {

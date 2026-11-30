@@ -476,6 +476,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.graphs = new Map();
     /** ★ C149：这些会话的图是「读不出/版本不符 → 重建」出来的，落盘时不做按图清理。 */
     this.repairedGraphs = new Set();
+    // ★ C702（AB 甲组 P2）：`load` 会带出 `deltaDropped`（delta 回放不全），但引擎此前**丢掉了它** ——
+    //   于是 `writeUserRoute` 的 `deltaBroken` 守卫在引擎路径上永不触发，归档仍会写出
+    //   「缺最后一回合手动原话」的棋路容器（而容器是逐字交付给记忆侧的唯一产物）。
+    this.brokenDeltas = new Set();
     /** ★ C216：会话对象轻引用（按 id）。归档那一下宿主的 registry 只认 id，
      *  而收尾折叠需要 session（seq / cwd / surface），所以顺手留个引用。
      *  不必担心泄漏：`session/disposed` 时会删掉，且本引擎的图/运行时本来就是按会话常驻的。 */
@@ -667,6 +671,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (g !== undefined) return g;
     // ★ A2-2 行为变更①：读不出/版本不符不再静默建空图 —— R01 返回 repaired + 原因，这里打一行 warn。
     const loaded = this.persist.load({ id: key, cwd: session.cwd });
+    if (loaded.deltaDropped) this.brokenDeltas.add(key);
     if (loaded.repaired) {
       this.repairedGraphs.add(key);
       this.ctx.logger?.warn?.(`chess-context: 棋谱读不出或版本不符，已新建空图（${loaded.repairedReason}）：${this.#graphPath(session)}`);
@@ -1340,6 +1345,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         // ★ C670/D-1：图是**重建**出来的（读不出/版本不符）时，只要已有容器就不许覆盖 ——
         //   否则新图攒到相同条数就会把整段真棋路盖掉。新会话（无容器）不受影响。
         graphRepaired: this.repairedGraphs.has(session.id),
+        // ★ C702：delta 回放不全 ⇒ 不写容器（缺最后一回合的手动原话 = 证据不可信）。
+        deltaBroken: this.brokenDeltas.has(session.id),
         // ★ C670/D-8：让容器能自证「从哪个会话位置来」
         stats: { sessionSeq: Number(session.seq) },
       });
