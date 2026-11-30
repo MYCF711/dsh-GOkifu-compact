@@ -733,6 +733,53 @@ export function currentGoalOf(g, latestAgent) {
   return { text, source: "latest-user" };
 }
 
+
+/* ───────────── 用户棋路（C700）：与热清单同一条消息一起换，不额外注入 ───────────── */
+
+/** 每档渲染几条、每条多少字、整段多少字上限（档位越紧越短，L3 只留 1 条）。 */
+const USER_ROUTE_LINES = [4, 3, 2, 1];
+const USER_ROUTE_CHARS = [140, 100, 80, 60];
+const USER_ROUTE_TOTAL_CHARS = [640, 400, 240, 110];
+
+/**
+ * ★ C700：把「用户自己手动发送的原话」渲染进热清单。
+ *
+ * 为什么和热清单放一起（用户 2026-11-30 指令）：热清单本来每次 fold 都**就地整条替换**，
+ * 多一段不新增任何注入消息、不新增一次请求 —— 边际成本只有 **token**。
+ *
+ * 三条边界：
+ *   · 只认 `manual === true`（keeper 用 `source.rpcId` 判定）；旧图没有该字段 ⇒ 不收（零伪造）；
+ *   · **排除根目标**（它已由 `ROOT USER (verbatim)` 逐字渲染，重复一遍纯浪费预算）；
+ *   · 条数与字数按档位硬裁，段首写明「节选 n/k 条」—— 读者知道还有更多，别以为这就是全部。
+ *
+ * 无 manual 节点 ⇒ 返回空数组，**一个字符都不加**（旧图行为逐字不变）。
+ */
+export function userRouteLines(g, level = 0) {
+  const idx = Math.min(Math.max(level, 0), 3);
+  const rootIds = new Set(Array.isArray(g?.rootUserNodeIds) ? g.rootUserNodeIds : []);
+  const picked = (g?.order ?? [])
+    .map((id) => g.nodes?.[id])
+    .filter((n) => n && n.kind === "user" && n.manual === true && !rootIds.has(n.id) && typeof n.text === "string" && n.text.trim() !== "");
+  if (picked.length === 0) return [];
+  const keep = picked.slice(-USER_ROUTE_LINES[idx]);
+  const lines = [];
+  let budget = USER_ROUTE_TOTAL_CHARS[idx];
+  const body = [];
+  for (let i = keep.length - 1; i >= 0; i -= 1) {
+    const node = keep[i];
+    const text = node.text.trim().replaceAll(String.fromCharCode(10), " ");
+    const clipped = text.length > USER_ROUTE_CHARS[idx] ? `${text.slice(0, USER_ROUTE_CHARS[idx])}…` : text;
+    const line = `- [seq ${node.seq}] ${clipped}`;
+    if (line.length > budget) break;
+    budget -= line.length;
+    body.unshift(line);
+  }
+  if (body.length === 0) return [];
+  lines.push(`USER ROUTE (verbatim, 用户手动发送 · 节选最近 ${body.length}/${picked.length} 条):`);
+  lines.push(...body);
+  return lines;
+}
+
 export function renderFailureLine(edge, level = 0, tewari = null, mode = "semantic", resolvedBy = null, retried = 1) {
   const intentLen = [70, 50, 34, 22][Math.min(level, 3)];
   // ★ 2026-10-29：原因（报错原文）**任何级别都保留**，只是越来越短。
@@ -1350,6 +1397,14 @@ export function renderLedger(
     }
     // 始终收集**所有** user 节点的约束：旧版只要 root 有约束就只看 root，
     // 后续用户消息里的约束（"不要动 prod 配置"）在热清单里消失（审查 P1-6）。
+    // ★ C700：用户棋路段 —— 与热清单同一条消息、同一次替换；无 manual 节点时不出现。
+    const routeLines = userRouteLines(g, level);
+    if (routeLines.length > 0) {
+      for (const line of routeLines) {
+        unyieldingText += `${line} `;
+        lines.push(line);
+      }
+    }
     const cons = collectConstraints(g);
     if (cons.length) {
       lines.push("CONSTRAINTS (verbatim):");
