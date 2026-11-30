@@ -914,3 +914,43 @@ tests["P0-1 ⑤：行结构仍可解析 —— `- <边id> <kind> <标签> (seq N
   const pathRow = valueFactRows(renderLedger(g2, { maxTokens: 4000, factGuard: true }).text)[0] ?? "";
   t.eq(pathRow, "- e1 file_path D:/x/read.mjs (seq 9)", "纯路径包络不重复印路径（行逐字等于旧格式）");
 };
+
+/* ───── C700：用户棋路进热清单（与热清单同一条消息一起换） ───── */
+
+tests["C700 手动发送的原话必须进热清单；根目标不重复；非 manual 不收"] = async (t) => {
+  const m = await import("../src/rooms/ledger.mjs");
+  const km = await import("../src/rooms/kifu-model.mjs");
+  const g = km.createGraph({ sessionId: "c700", cwd: "D:/tmp/c700" });
+  const root = km.addUserNode(g, { seq: 1, text: "把发布流程收尾", manual: true });
+  const a = km.addUserNode(g, { seq: 5, text: "第二句用户原话：别再动 prod 配置", manual: true });
+  km.addUserNode(g, { seq: 9, text: "代理注入的任务书，不算用户棋路", manual: false });
+  g.rootUserNodeIds = [root.id];
+  const text = m.renderLedger(g, { maxTokens: 2000, markers: "semantic" }).text;
+  t.includes(text, "USER ROUTE", "有 manual 原话就必须出这一段");
+  t.includes(text, "别再动 prod 配置", "手动发送的原话要逐字进清单");
+  t.eq(text.includes("代理注入的任务书"), false, "manual!==true 的一条都不许收");
+  t.eq(text.split("把发布流程收尾").length - 1, 1, "根目标只许出现一次（不重复渲染）");
+};
+
+tests["C700 没有 manual 标记的旧图：一个字符都不加（行为逐字不变）"] = async (t) => {
+  const m = await import("../src/rooms/ledger.mjs");
+  const km = await import("../src/rooms/kifu-model.mjs");
+  const g = km.createGraph({ sessionId: "c700b", cwd: "D:/tmp/c700" });
+  km.addUserNode(g, { seq: 1, text: "旧图里的用户话，没有 manual 字段" });
+  const text = m.renderLedger(g, { maxTokens: 2000, markers: "semantic" }).text;
+  t.eq(text.includes("USER ROUTE"), false, "旧图（无 manual）不许新增任何字符");
+};
+
+tests["C700 条数按档位硬裁，且段首写明节选了几条"] = async (t) => {
+  const m = await import("../src/rooms/ledger.mjs");
+  const km = await import("../src/rooms/kifu-model.mjs");
+  const g = km.createGraph({ sessionId: "c700c", cwd: "D:/tmp/c700" });
+  km.addUserNode(g, { seq: 1, text: "根", manual: true });
+  for (let i = 0; i < 6; i += 1) km.addUserNode(g, { seq: 10 + i, text: `第 ${i + 1} 句用户原话`, manual: true });
+  const lines = m.userRouteLines(g, 0);
+  const body = lines.filter((l) => l.startsWith("- [seq"));
+  t.eq(body.length <= 4, true, `L0 最多 4 条（实际 ${body.length}）`);
+  t.includes(lines[0], "节选最近", "段首必须说明这是节选");
+  const tight = m.userRouteLines(g, 3).filter((l) => l.startsWith("- [seq"));
+  t.eq(tight.length <= 1, true, `L3 最多 1 条（实际 ${tight.length}）`);
+};
