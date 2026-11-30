@@ -222,8 +222,33 @@ function backtickSymbol(candidate) {
  * @param {unknown} queryText
  * @returns {{paths: string[], symbols: string[]}} paths 保留原文（不转斜杠、不改大小写），匹配时才规范化
  */
+/**
+ * ★ C702（AB 甲组 P1）：锚点抽取**必须先把输入截断**。
+ *
+ * 实测（本机，`re.replace` 单独计时）：5k→10ms · 20k→157ms · 40k→661ms · 80k→2551ms（每次翻倍约 ×4）。
+ * 也就是说这条链路是 **O(n²)** 的；用户粘一段 30 万字符的日志/文件（极常见动作），
+ * `renderQueryRecall` 会在**注入决策里同步**跑几十秒 ⇒ 整个宿主事件循环被卡住，
+ * 而且下一个 step 再来一次。开关默认关，但它在面板上可点。
+ *
+ * 40k 字符已经远超"一句话里会出现的锚点数"的实际需要（路径/符号再多也就几十个），
+ * 所以截断不损失召回质量，只掐掉病态输入。
+ */
+export const MAX_ANCHOR_SCAN_CHARS = 40000;
+
+/** 单个游程超过这么多字符就不可能是锚点（路径/符号），直接抹掉 —— 那条正则在长游程上会回溯爆炸。 */
+export const MAX_TOKEN_CHARS = 512;
+
 export function extractQueryAnchors(queryText) {
-  const raw = typeof queryText === "string" ? queryText : "";
+  const raw0 = typeof queryText === "string" ? queryText : "";
+  // 截断而不是拒绝：保留前 N 个字符（提问的锚点几乎总在前面），并留一个标记供人核对。
+  const bounded = raw0.length > MAX_ANCHOR_SCAN_CHARS
+    ? `${raw0.slice(0, MAX_ANCHOR_SCAN_CHARS)}
+…[truncated ${raw0.length - MAX_ANCHOR_SCAN_CHARS} chars for anchor scan]`
+    : raw0;
+  // ★ C702 第二道闸：**病态长游程**才是 O(n²) 的真凶 —— 一个 2 万字符、中间没有空白的长 token
+  //   会让「必须含 `/`」的那条正则在其上反复回溯。真实锚点（路径 / 符号）不可能有几百字符，
+  //   所以把超长游程整体抹成空格：一遍线性扫描，不回溯，不丢任何有意义的锚点。
+  const raw = bounded.replace(new RegExp(`[^\s]{${MAX_TOKEN_CHARS},}`, "g"), " ");
   const paths = [];
   const symbols = [];
   const seenPath = new Set();

@@ -1,9 +1,9 @@
 /**
  * config-schema —— 配置的**单一来源**（R15，A2-4，2026-10-30）
  *
- * 背景：同一份配置在 5 个地方各写一遍（`engine.mjs` 的 `Config` 33 键 / `resolveChess()` 28 键
- * （另加 `autoArchiveBackfill` 注入位）/ `ui.mjs` 的 `DEFAULTS` 23 键 + 范围 + 枚举 + 中文名 /
- * `lib/client.js` 的 `FIELDS` 23 键 / `install.mjs` 的 `engineBlock()` 22 键）。它们已经漂移过：`maxTokens` 曾同时是
+ * 背景：同一份配置在 5 个地方各写一遍（`engine.mjs` 的 `Config` 34 键 / `resolveChess()` 28 键
+ * （另加 `autoArchiveBackfill` 注入位）/ `ui.mjs` 的 `DEFAULTS` 24 键 + 范围 + 枚举 + 中文名 /
+ * `lib/client.js` 的 `FIELDS` 24 键 / `install.mjs` 的 `engineBlock()` 22 键）。它们已经漂移过：`maxTokens` 曾同时是
  * 4096 / 2048 / 8192，`retainRatio >= thresholdRatio` 的修正只在两处里的一处生效。
  *
  * 本房间是**唯一真值**：
@@ -39,7 +39,7 @@ export const FACT_GUARD_DEFAULT = false;
  */
 export const QUERY_RECALL_DEFAULT = false;
 
-/** 33 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
+/** 34 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
 export const SCHEMA = Object.freeze([
   // —— 与官方后端同名（语义一致，默认值不同）——
   {
@@ -161,7 +161,7 @@ export const SCHEMA = Object.freeze([
 
 const BY_KEY = new Map(SCHEMA.map((entry) => [entry.key, entry]));
 
-/** preset 里允许出现的 23 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
+/** preset 里允许出现的 24 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
 export const PRESET_KEYS = Object.freeze([
   "auto",
   "thresholdRatio",

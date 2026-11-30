@@ -954,3 +954,20 @@ tests["C700 条数按档位硬裁，且段首写明节选了几条"] = async (t)
   const tight = m.userRouteLines(g, 3).filter((l) => l.startsWith("- [seq"));
   t.eq(tight.length <= 1, true, `L3 最多 1 条（实际 ${tight.length}）`);
 };
+
+/* ───── C702（AB 乙组）：--json 的机器可读性 + 分项统计能看到棋路成本 ───── */
+
+tests["C702 分项统计必须把 USER ROUTE 单列，不许算进 root（否则棋路成本不可见）"] = async (t) => {
+  const m = await import("../src/rooms/ledger.mjs");
+  const km = await import("../src/rooms/kifu-model.mjs");
+  const g = km.createGraph({ sessionId: "c702c", cwd: "D:/tmp/c702c" });
+  const root = km.addUserNode(g, { seq: 1, text: "根目标" , manual: true });
+  for (let i = 0; i < 3; i += 1) km.addUserNode(g, { seq: 10 + i, text: `第 ${i + 1} 句用户原话，带一点长度好让它可测`, manual: true });
+  g.rootUserNodeIds = [root.id];
+  const r = m.renderLedger(g, { maxTokens: 2000, markers: "semantic" });
+  const routeLen = (m.userRouteLines(g, 0).join("\n")).length;
+  t.eq(routeLen > 0, true, "前置：这段必须存在");
+  t.eq(r.sections?.route >= routeLen - 5, true, `route 段必须被单独记到（实际 ${r.sections?.route}，棋路正文 ${routeLen}）`);
+  // root 不该把棋路那段吞进去：root 段必须明显小于「root + 棋路」之和
+  t.eq(r.sections.root <= r.sections.total - r.sections.route, true, "不许把棋路整段算进 root（root 必须是扣掉棋路之后的大小）");
+};

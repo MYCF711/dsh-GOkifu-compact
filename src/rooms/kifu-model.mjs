@@ -471,7 +471,9 @@ export function foldBoundaryOf(graph, range) {
     overlapping += 1;
     if (edge.result === "unverified" || edge.result === "untested") unsettled += 1;
     // 证据区间跨过 fold 终点 = 切点落在一次工具调用中间（正常应为 0）
-    if (start <= range.end && end > range.end) openAtEnd += 1;
+    // ★ C702（AB 甲组 P2）：用**归一后**的上界 —— 同一函数里 `overlapping` 已归一、`openAtEnd` 漏了，
+    //   导致反向区间下同一条边稳定误判成「跨过切点」（`openAtEnd>0` 是「fold 切断工具调用」的唯一机器判据）。
+    if (start <= rangeHi && end > rangeHi) openAtEnd += 1;
   }
   return { overlapping, openAtEnd, unsettled };
 }

@@ -705,3 +705,47 @@ tests["C674 delta 帧格式是契约：<16位baseHash> TAB <31位校验> TAB <js
   t.eq(/^[0-9a-f]{16}$/.test(parts[0]), true, `baseHash 必须是 16 位小写十六进制：${parts[0]}`);
   t.ok(JSON.parse(parts[2]) !== null, "第三列必须是可解析 JSON");
 };
+
+/* ───── C702（AB 甲组 P1/P2）：坏基线必须被挪走；毒 delta 帧必须被挪走 ───── */
+
+tests["C702 坏图降级后：备份逐字节 + 坏文件被挪走 + 下次 flush 写基线 + 重启不再 repaired"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    // 故意放非法字节：文本回退复制会把它换成 U+FFFD（旧实现的 bug）
+    const raw = Buffer.from([0x7b, 0x22, 0x6e, 0x22, 0x3a, 0xff, 0xfe, 0xc3, 0x28, 0x7d]);
+    nodeFs.writeFileSync(p.graphFile, raw);
+    const store = createPersistStore({ port: makePort().port, root });
+    const r = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(r.repaired, true, "坏图必须 repaired");
+    t.eq(nodeFs.existsSync(r.repairedBackup), true, "备份必须存在");
+    t.eq(Buffer.compare(nodeFs.readFileSync(r.repairedBackup), raw), 0, "备份必须**逐字节**等于原文件（不是被换过非法字节的文本）");
+    t.eq(nodeFs.existsSync(p.graphFile), false, "坏文件必须被挪走 —— 留着它下次 flush 会继续拿它当基线");
+    const g = createGraph({ sessionId: "s1", cwd: "D:/tmp/proj" });
+    addUserNodeId(g, { seq: 1, text: "修复后记的第一笔账" });
+    const f = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(f.wroteBaseline, true, "基座不存在 ⇒ flush 必须写基线（旧实现写的是 delta，重启即丢）");
+    const again = createPersistStore({ port: makePort().port, root }).load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(again.repaired, false, "重启后不该再报 repaired");
+    t.eq(Object.keys(again.graph.nodes).length >= 1, true, "重启后账必须还在");
+  });
+};
+
+tests["C702 毒 delta 帧必须被挪走（否则它永久挡住其后的好帧）"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    const g = createGraph({ sessionId: "s1", cwd: "D:/tmp/proj" });
+    addUserNodeId(g, { seq: 1, text: "基线里的原话" });
+    const text = JSON.stringify(g, null, 1);
+    nodeFs.writeFileSync(p.graphFile, text, "utf8");
+    const base = sha(text).slice(0, 16);
+    nodeFs.writeFileSync(p.deltaFile, encodeDeltaFrame(base, { v: 99 }) + "\n", "utf8");
+    const store = createPersistStore({ port: makePort().port, root });
+    const r1 = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(Object.keys(r1.graph.nodes).length, 1, "基线节点保留");
+    t.ok(typeof r1.deltaDropped === "string", "必须报出 delta 被丢的原因");
+    t.eq(nodeFs.existsSync(p.deltaFile), false, "毒帧文件必须被挪走（留着头帧永远挡住后面的好帧）");
+    t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), true, "挪走的文件要留在目录里（不静默丢证据）");
+  });
+};

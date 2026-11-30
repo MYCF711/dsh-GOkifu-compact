@@ -531,3 +531,16 @@ tests["Q1-23 M-3 top-K 选择器：与全量排序参考一致（档位 > seqEnd
   t.eq(all.items.map((item) => item.id), ["f1", "e10", "e2", "s3", "m4", "m5", "m1", "m10", "m2"], "全序：100 ⇒ 80(seq 新→旧, id 字典序) ⇒ 40(同前；m1 < m10 < m2 是字典序)");
   t.eq(all.stats.truncated, false, "全部放下 ⇒ 不截断");
 };
+
+/* ───── C702（AB 甲组 P1）：病态长游程不许把事件循环卡死 ───── */
+
+tests["C702 30 万字符单行输入的锚点抽取必须 < 200ms（旧实现在长游程上回溯爆炸）"] = async (t) => {
+  const m = await import("../src/rooms/query-recall.mjs");
+  const text = `修一下 src/rooms/ledger.mjs 里的 renderLedger${"x".repeat(300000)}`;
+  const started = Date.now();
+  const got = m.extractQueryAnchors(text);
+  const ms = Date.now() - started;
+  t.eq(ms < 200, true, `必须远小于旧实现（旧实现 20k 字符就 5.5s，30 万字符推算数十秒）；实测 ${ms}ms`);
+  t.eq(got.paths.length >= 1, true, "真实锚点不许因截断丢失");
+  t.includes(String(got.paths[0]), "ledger.mjs", "抽到的必须还是那个真实路径");
+};

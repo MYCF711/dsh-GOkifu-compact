@@ -331,3 +331,17 @@ tests["C132 随机合并后：图不变量必须仍成立（悬空边 / stateInd
     if (ghostsInOrder.length > 0) throw new Error(`第 ${round} 组 order 有幽灵节点：${ghostsInOrder.slice(0, 3).join(",")}`);
   }
 };
+
+/* ───── C702（AB 甲组 P2）：foldBoundaryOf 反向区间必须逐字段一致 ───── */
+
+tests["C702 foldBoundaryOf：{lo,hi} 与 {hi,lo} 结论必须逐字段相同（openAtEnd 曾漏归一）"] = async (t) => {
+  const m = await import("../src/rooms/kifu-model.mjs");
+  const g = m.createGraph({ sessionId: "c702b", cwd: "D:/tmp/c702b" });
+  const a = m.addUserNode(g, { seq: 1, text: "目标" });
+  const b = m.addAgentNode(g, { seq: 5, turn: 1, goal: "试", worldHash: "W", constraintHash: "C" });
+  const eid = m.addEdge(g, { from: a, to: b, action: "跑测试", evidence: { start: 2, end: 8 } });
+  m.settleEdge(g, eid, { result: "success", verify: { summary: "ok" } });
+  const fwd = m.foldBoundaryOf(g, { start: 2, end: 6 });
+  const rev = m.foldBoundaryOf(g, { start: 6, end: 2 });
+  t.eq(JSON.stringify(rev), JSON.stringify(fwd), "同一区间写反正，结论必须完全一致（否则 openAtEnd 会稳定误报）");
+};

@@ -1112,10 +1112,13 @@ export function provenanceCoverageOf(text, edgesById = null) {
 export function measureLedgerSections(text) {
   // ★ AX-08：多一段 `values`（成功结果的值型事实）。它是**独立预算**的一段 ——
   //   把它并进 other 就看不出「值事实到底花了多少」，而它正是「先裁叙事」时要保的那一份。
-  const sizes = { root: 0, constraints: 0, values: 0, failures: 0, options: 0, unverified: 0, path: 0, other: 0 };
+  const sizes = { root: 0, route: 0, constraints: 0, values: 0, failures: 0, options: 0, unverified: 0, path: 0, other: 0 };
   let mode = "other";
   for (const line of String(text ?? "").split("\n")) {
     if (line.startsWith("ROOT USER")) mode = "root";
+    // ★ C702（AB 甲组 P2）：棋路段此前落进 `root` —— `ledger-budget.json` 里 root 被虚增 ~5 倍，
+    //   而棋路自己的成本完全不可见（"算了但没接进消费方"那一类）。单列 `route`。
+    else if (line.startsWith("USER ROUTE") || /^- \[seq \d+\]/.test(line)) mode = "route";
     else if (line.startsWith("CONSTRAINTS")) mode = "constraints";
     else if (line.startsWith("VALUE FACTS")) mode = "values";
     else if (line.startsWith("LEARNED") || line.startsWith("FAILED_ATTEMPTS")) mode = "failures";
