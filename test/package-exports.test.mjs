@@ -265,7 +265,10 @@ tests["C308 新增的房间与知识库文档必须在打包白名单里（否�
   const pkg = JSON.parse(nodeFs.readFileSync(nodePath.join(HERE, "..", "package.json"), "utf8"));
   const files = Array.isArray(pkg.files) ? pkg.files : [];
   t.eq(files.includes("src"), true, "files 必须包含 src（房间都在这里）");
-  t.eq(files.includes("docs"), true, "files 必须包含 docs（知识库在这里）");
+  // ★ C703（AB 乙组）：`docs/.npmignore` 是 `*` ⇒ docs 不进 tarball。声明必须与实物一致：
+  //   **files 不许包含 docs**；知识库文档仍在仓库里（有 docs-index-check 守着）。
+  t.eq(files.includes("docs"), false, "files 不许包含 docs（.npmignore 已排除 ⇒ 声明必须与实物一致）");
+  t.eq(nodeFs.existsSync(nodePath.join(HERE, "..", "docs", ".npmignore")), true, "docs/.npmignore 必须存在（排除的机器判据）");
   // 排除规则不许误伤这两个目录（.engine-under-test* 那种排除是合理的，但别把目录整个排掉）
   const excludes = files.filter((f) => f.startsWith("!"));
   for (const bad of ["!src", "!src/rooms", "!docs", "!docs/knowledge"]) {

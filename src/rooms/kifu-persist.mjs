@@ -55,7 +55,12 @@ export const _ORDER = ["index", "nodes", "graphTmp", "rename", "delta", "clearDi
 
 /** 会话 id → 安全目录名（与 engine 旧 `safeId` 逐字相同）。 */
 export function safeSessionId(id) {
-  return String(id ?? "session").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+  const raw = String(id ?? "session").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+  // ★ C703（AB 甲组实测）：`".."` / `"."` 会穿出 `sessions/` —— `sessionPaths(root,"..").dir` 正好等于
+  //   **棋谱根目录本身**，于是 `graph.json` 被写到 `chess-context/` 根上，跨会话互相覆盖。
+  //   纯点号名字一律转义成下划线（真实会话 id 是 UUID，`..` 不可能是合法值）。
+  if (raw === "" || /^[.]+$/.test(raw)) return String(raw).replace(/[.]/g, "_") || "session";
+  return raw;
 }
 
 /** 棋谱根目录：`graphDir` 非空用它，否则 `<dshHome>/chess-context`。 */
@@ -187,6 +192,21 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, deltaDropped };
     } catch (error) {
+      // ★ C703（AB 甲组实测）：**文件不存在 ≠ 图损坏**。
+      //   旧行为把新会话也标成 `repaired` ⇒ 引擎给它打一行「棋谱读不出或版本不符」，并把会话永久放进
+      //   `repairedGraphs` ⇒ 该进程里 C111/C142/C145 的陈旧 md 自愈一次都不跑。
+      //   新建会话走"正常空图"语义：`repaired:false`、但**不写备份**（没有文件可备份）。
+      if (error?.code === "ENOENT" || /ENOENT/.test(String(error?.message ?? ""))) {
+        return {
+          graph: createGraph({ sessionId: key, cwd: cwd ?? process.cwd() }),
+          baseHash: undefined,
+          repaired: false,
+          repairedReason: null,
+          truncatedFrames,
+          deltaDropped,
+          fresh: true,
+        };
+      }
       // ★ A2-2 行为变更①：不再静默建空图 —— 返回 repaired + 原因，由 R09 打日志。
       // ★ C693（AB 复核实测）：**降级前必须先备份原文件**。此前版本不符 / 半写 / 形状损坏时
       //   直接建空图，下一次 flush 就会把原 graph.json 覆盖成空图且**不留任何备份**

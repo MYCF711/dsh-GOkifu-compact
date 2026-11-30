@@ -88,7 +88,13 @@ export function main(argv = process.argv.slice(2)) {
   return import(pathToFileURL(nodePath.join(ROOT, schemaMod)).href).then((mod) => {
     const text = renderConfigTable(mod.SCHEMA);
     if (argv.includes("--write")) {
-      nodeFs.writeFileSync(TARGET, text, "utf8");
+      // ★ C703：安装版没有 docs/（`.npmignore` 排除 docs/evidence，package.json 的 files 也不再声明它）
+      //   ⇒ 这里要给人话，而不是让用户看 ENOENT 栈。退出码 2（与断言失败 1 区分）。
+      if (!nodeFs.existsSync(nodePath.dirname(TARGET))) {
+        console.error("配置总表要写进 docs/，但这个目录不在 npm 包里（源码树专用）。请在仓库 checkout 里跑；或用不带 --write 的方式打印。");
+        process.exit(2);
+      }
+nodeFs.writeFileSync(TARGET, text, "utf8");
       process.stdout.write(`已写入 ${nodePath.relative(ROOT, TARGET)}（${mod.SCHEMA.length} 项）\n`);
       return 0;
     }

@@ -749,3 +749,24 @@ tests["C702 毒 delta 帧必须被挪走（否则它永久挡住其后的好帧�
     t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), true, "挪走的文件要留在目录里（不静默丢证据）");
   });
 };
+
+/* ───── C703（AB 甲乙两组）：会话 id 不许穿出目录；新会话不算"损坏图" ───── */
+
+tests["C703 safeSessionId 必须拦住 `..`（否则 graph.json 写到棋谱根上，跨会话互相覆盖）"] = (t) => {
+  const bad = safeSessionId("..");
+  t.eq(bad.includes(".."), false, `".." 不许原样保留（实际 "${bad}"）`);
+  const p = sessionPaths("D:/root/chess-context", "..");
+  t.eq(p.dir.includes(`${nodePath.sep}..`) || p.dir.endsWith(nodePath.sep + "chess-context"), false,
+    `目录不许落到棋谱根（实际 ${p.dir}）`);
+  t.eq(safeSessionId("session-abc-123"), "session-abc-123", "正常 id 必须逐字不变");
+};
+
+tests["C703 新会话（graph.json 不存在）不许被标成 repaired（否则引擎永久拉黑 + 陈旧 md 自愈不跑）"] = (t) => {
+  withTmp((root) => {
+    const store = createPersistStore({ port: makePort().port, root });
+    const r = store.load({ id: "brand-new", cwd: "D:/tmp/proj" });
+    t.eq(r.repaired, false, "新会话是 fresh，不是 repaired");
+    t.eq(r.fresh, true, "必须显式标 fresh（调用方据此区分「没图」与「图坏了」）");
+    t.eq(r.graph.sessionId, "brand-new", "仍返回带会话 id 的空图");
+  });
+};

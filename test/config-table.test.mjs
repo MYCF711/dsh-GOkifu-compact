@@ -51,8 +51,12 @@ tests["C250 CLI 与打包：`config` 子命令必须可达，且总表随包发�
 
   // 打包白名单：docs 与 scripts 都得在，否则装好的用户既没有表也跑不了生成器
   const pkg = JSON.parse(nodeFsL.readFileSync(nodePath.join(ROOT, "package.json"), "utf8"));
-  t.eq(pkg.files.includes("docs"), true, "files 必须含 docs（配置总表随包发）");
+  // ★ C703（AB 乙组）：此前这里断言「files 必须含 docs」，但 `docs/.npmignore` 内容是 `*`
+  //   ⇒ 声明与实物互相矛盾（实测 `npm pack` 里 docs 条目 = 0）。现在声明如实：docs 不随包，
+  //   README 的文档链接指向 GitHub，`config-table --write` 在无 docs 时给人话并 exit 2。
+  t.eq(pkg.files.includes("docs"), false, "files 不许声明 docs（.npmignore 已排除它 ⇒ 声明必须与实物一致）");
+  t.eq(nodeFsL.existsSync(nodePath.join(ROOT, "docs", ".npmignore")), true, "docs/.npmignore 必须存在（它是排除的机器判据）");
   t.eq(pkg.files.includes("scripts"), true, "files 必须含 scripts（config-table.mjs 随包发）");
-  t.eq(nodeFsL.existsSync(nodePath.join(ROOT, "docs", "配置总表.md")), true, "总表文件必须存在");
+  t.eq(nodeFsL.existsSync(nodePath.join(ROOT, "docs", "配置总表.md")), true, "总表文件在仓库里必须存在（仓库内文档，不随包发）");
   t.eq(nodeFsL.existsSync(nodePath.join(ROOT, "scripts", "config-table.mjs")), true, "生成器必须存在");
 };

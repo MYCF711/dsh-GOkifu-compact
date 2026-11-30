@@ -72,9 +72,12 @@ tests["C427 用户会用的脚本必须在发布物里（pack 复验过，但要
   const root = nodePath.join(here, "..");
   const pkg = JSON.parse(nodeFs.readFileSync(nodePath.join(root, "package.json"), "utf8"));
   t.eq(Array.isArray(pkg.files), true, "package.json 必须有 files");
-  // 这些目录/文件是用户真正会碰的：脚本、lib、docs、evidence
-  for (const need of ["scripts", "lib", "docs"]) {
+  // ★ C703：用户会跑的代码必须在包里（scripts/lib）；docs/evidence 由 .npmignore 排除 ⇒ 不声明
+  for (const need of ["scripts", "lib"]) {
     t.eq(pkg.files.includes(need), true, `files 必须包含 ${need}（否则发布物里没有它）`);
+  }
+  for (const extra of ["docs", "evidence"]) {
+    t.eq(pkg.files.includes(extra), false, `files 不许声明 ${extra}（.npmignore 已排除，声明必须与实物一致）`);
   }
   // 逐个点名"用户会直接跑"的脚本，防止它们被改名/漏掉
   for (const rel of ["scripts/status.mjs", "scripts/backfill-plan.mjs", "scripts/backfill-one.mjs", "scripts/accept-after-restart.mjs"]) {

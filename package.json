@@ -34,8 +34,6 @@
     "!src/.engine-under-test-*.mjs",
     "!src/.harness-stubs",
     "lib",
-    "docs",
-    "evidence",
     "scripts",
     "!scripts/graph-cache-memory.mjs",
     "cordis.patch.yml",
