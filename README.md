@@ -251,7 +251,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 ```bash
 npm run status                            # 一条命令看完：门禁/测试/doctor/面板/补账/真机基准
 npx dsh-gokifu-compact doctor             # 体检：装没装上 / 模型能不能解析 / 最近的压缩 / 棋谱健康
-npx dsh-gokifu-compact config             # 打印配置总表（31 项，由 schema 生成）
+npx dsh-gokifu-compact config             # 打印配置总表（34 项，由 schema 生成）
 node scripts/handoff-check.mjs            # 交接门禁（16 项判据，FAIL 必须 0）
 node scripts/privacy-audit.mjs --changed  # 日常：只扫相对 HEAD 的新增行与未跟踪文件
 node scripts/privacy-audit.mjs --pack     # 发布前：扫完整 npm packlist
@@ -371,7 +371,7 @@ dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6   # 换成你要的版本
 - [`docs/压缩的职责边界.md`](docs/压缩的职责边界.md) —— 压缩只做什么、不做什么
 - [`docs/压缩的重注入契约.md`](docs/压缩的重注入契约.md) —— 热清单 / facts 注入契约 + 逐行对应测试
 - [`docs/落盘与回滚不变量.md`](docs/落盘与回滚不变量.md) —— 三份产物 + 6 条不变量
-- [`docs/配置总表.md`](docs/配置总表.md) —— **由 schema 生成**（31 项），手改会被测试打回
+- [`docs/配置总表.md`](https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/配置总表.md) —— **由 schema 生成**（34 项），手改会被测试打回；**`docs/` 不随 npm 包发布**，需要看文档请到仓库
 - [`docs/架构-房间契约.md`](docs/架构-房间契约.md) —— 房间依赖方向与边界（R-A..R-F）
 
 **证据与调研**：

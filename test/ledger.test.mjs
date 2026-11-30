@@ -971,3 +971,26 @@ tests["C702 分项统计必须把 USER ROUTE 单列，不许算进 root（否则
   // root 不该把棋路那段吞进去：root 段必须明显小于「root + 棋路」之和
   t.eq(r.sections.root <= r.sections.total - r.sections.route, true, "不许把棋路整段算进 root（root 必须是扣掉棋路之后的大小）");
 };
+
+/* ───── C703（AB 甲组 P2）：棋路段不许把失败边挤出清单 ───── */
+
+tests["C703 棋路段必须让出预算：加不加 manual 不许改变 shownFailures"] = async (t) => {
+  const m = await import("../src/rooms/ledger.mjs");
+  const km = await import("../src/rooms/kifu-model.mjs");
+  const build = (manual) => {
+    const g = km.createGraph({ sessionId: "c703", cwd: "D:/tmp/c703" });
+    const root = km.addUserNode(g, { seq: 1, text: "根目标", manual });
+    g.rootUserNodeIds = [root.id];
+    for (let i = 0; i < 4; i += 1) km.addUserNode(g, { seq: 100 + i, text: `第 ${i + 1} 句用户原话，带一点长度让棋路段占预算`, manual });
+    const agent = km.addAgentNode(g, { seq: 200, turn: 1, goal: "试", worldHash: "W", constraintHash: "C" });
+    for (let i = 0; i < 14; i += 1) {
+      const eid = km.addEdge(g, { from: root.id, to: agent, action: `命令${i}`, evidence: { start: 10 + i, end: 10 + i } });
+      km.settleEdge(g, eid, { result: "failure", errorSnippet: `第 ${i} 次失败的原因写得长一点，占点预算`, to: agent });
+    }
+    return g;
+  };
+  const withRoute = m.renderLedger(build(true), { maxTokens: 500, markers: "semantic" });
+  const withoutRoute = m.renderLedger(build(false), { maxTokens: 500, markers: "semantic" });
+  t.eq(withRoute.shownFailures >= withoutRoute.shownFailures, true,
+    `棋路段不许挤掉失败边：带棋路 ${withRoute.shownFailures} vs 不带 ${withoutRoute.shownFailures}`);
+};

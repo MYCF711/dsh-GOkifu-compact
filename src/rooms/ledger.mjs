@@ -1402,12 +1402,10 @@ export function renderLedger(
     // 后续用户消息里的约束（"不要动 prod 配置"）在热清单里消失（审查 P1-6）。
     // ★ C700：用户棋路段 —— 与热清单同一条消息、同一次替换；无 manual 节点时不出现。
     const routeLines = userRouteLines(g, level);
-    if (routeLines.length > 0) {
-      for (const line of routeLines) {
-        unyieldingText += `${line} `;
-        lines.push(line);
-      }
-    }
+    // ★ C703（AB 甲组 P2 实测）：棋路段**不许占「不可裁」名额**。
+    //   修前它与 root/约束同级 ⇒ 预算紧时被挤掉的是**失败边**（实测：12 条失败只列 10、14 条也只列 10）。
+    //   本仓的交付优先级是「失败记忆 > 用户原话复述」，所以棋路段改为**有富余才给**（见下方 slack 判定）。
+    if (routeLines.length > 0) for (const line of routeLines) lines.push(line);
     const cons = collectConstraints(g);
     if (cons.length) {
       lines.push("CONSTRAINTS (verbatim):");
@@ -1697,6 +1695,16 @@ export function renderLedger(
     // ★ S5：带 recent 的 TRACE 把这一档顶出预算时，**先退回旧 TRACE 形态**再判档 ——
     //   宁可少给一条新信息，也不让本来装得下的会话变成 over-budget（真实语料实测 30→31）。
     //   没有失败边时 TRACE 行根本不出现（它在 LEARNED 块里）⇒ 记 "none"，别让调用方以为给了。
+    // ★ C703：棋路段**有富余才给** —— 只有当「去掉棋路段后仍在预算内」时才保留。
+    //   这样它的存在永远不会把失败边挤出清单（此前 12 条失败被压到 10 条就是这么来的）。
+    if (routeLines.length > 0 && tokens > maxTokens) {
+      const withoutRoute = lines.filter((line) => !routeLines.includes(line)).join(String.fromCharCode(10));
+      const withoutTokens = estimateTokens(withoutRoute);
+      if (withoutTokens <= maxTokens) {
+        text = withoutRoute;
+        tokens = withoutTokens;
+      }
+    }
     let traceRecent = traceRecentLine === null || failures.length === 0 ? "none" : "full";
     if (traceRecent === "full" && tokens > maxTokens) {
       const stripped = text.replace(traceRecentLine, traceBaseLine);
