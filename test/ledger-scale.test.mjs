@@ -40,7 +40,7 @@ tests["1000 条失败边：token 受预算约束，且汇总行说明省略数"]
   if (r.tokens > 500 * 1.2) throw new Error(`超预算：${r.tokens} tokens（预算 500）`);
   if (r.level !== 4 && r.level !== 5) throw new Error(`应降到 L4/L5，实际 L${r.level}`);
   if (r.omittedEdges <= 0) throw new Error("1000 条应省略一部分");
-  if (!r.text.includes("earlier dead ends omitted for budget")) throw new Error("缺汇总行（模型不知道还有多少条）");
+  if (!r.text.includes("earlier dead ends not listed here")) throw new Error("缺汇总行（模型不知道还有多少条）");
   if (!r.text.includes("LEARNED (1000 failed attempts")) throw new Error("总数必须写真实值");
 };
 

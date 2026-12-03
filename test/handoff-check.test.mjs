@@ -507,7 +507,7 @@ function productOmissionLines() {
   for (let i = 2; i <= 30; i += 1) {
     many.edges[`e${i}`] = { ...base, id: `e${i}`, intent: `试跑 ${i} ${'x'.repeat(120)}`, errorSnippet: `Error: boom ${i} ${'y'.repeat(120)}`, ts: base.ts + i };
   }
-  push("①主清单 失败边被裁", renderLedger(many, { maxTokens: 500 }).text, "earlier dead ends omitted for budget");
+  push("①主清单 失败边被裁", renderLedger(many, { maxTokens: 500 }).text, "earlier dead ends not listed here");
 
   // ② 事实块：失败边省略（把上限压到 2 条）
   push("②事实块 FAILED_ATTEMPTS_OMITTED", renderFacts(many, { maxFailures: 2, headFailures: 1, treeDir: "sessions/abc", traceRoot: "sessions" }), "FAILED_ATTEMPTS_OMITTED:");

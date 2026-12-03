@@ -1504,7 +1504,10 @@ export function renderLedger(
       for (const line of markerLines) tailLines.push(line);
       if (omitted > 0) {
         tailLines.push(
-          `- … ${omitted} earlier dead ends omitted for budget: ${failures[0].id}..${failures[omitted - 1].id} — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} / nodes/<id>.md`,
+          // ★ C705（用户 2026-12-04）：模型不该知道「token 预算 / 容量 / 阈值」这些软件层概念。
+          //   原文 "omitted for budget" 把内部预算泄漏给模型 ⇒ 它读成「我被限流了，得抓紧」。
+          //   现在只说事实：还有 N 条没列，全文在哪。省略的理由属于软件实现，不进模型视野。
+          `- … ${omitted} earlier dead ends not listed here: ${failures[0].id}..${failures[omitted - 1].id} — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} / nodes/<id>.md`,
         );
       }
       // ★ C231（K-6 主体）：**已修正的失败沉底**。
@@ -1971,7 +1974,7 @@ export function renderFacts(
     for (const c of cons) lines.push(`* ${c}`);
   }
   if (omitted > 0) {
-    lines.push(`FAILED_ATTEMPTS_OMITTED: ${omitted} earlier dead ends ${omittedSpan} are NOT listed here for budget — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} (node files: nodes/<id>.md); do not invent or merge them, just note that they exist.`);
+    lines.push(`FAILED_ATTEMPTS_OMITTED: ${omitted} earlier dead ends ${omittedSpan} are NOT listed here — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} (node files: nodes/<id>.md); do not invent or merge them, just note that they exist.`);
   }
   if (failures.length) {
     lines.push(`FAILED_ATTEMPTS (${failures.length} listed of ${allFailures.length}; keep every line, never merge, never drop):`);
@@ -2006,7 +2009,7 @@ export function renderFacts(
   }
   if (factsValue.omitted > 0) {
     lines.push(
-      `VALUE_FACTS_OMITTED: ${factsValue.omitted} more short values are NOT listed here for budget — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} (edges[*].valueFacts); do not invent or merge them, just note that they exist.`,
+      `VALUE_FACTS_OMITTED: ${factsValue.omitted} more short values are NOT listed here — full text: ${relTree ? `${relTree}/graph.json` : "graph.json"} (edges[*].valueFacts); do not invent or merge them, just note that they exist.`,
     );
   }
   // ★ P6-A（task-56）：硬事实仍列**全部**失败边（失败记忆不能丢），但必须显式区分

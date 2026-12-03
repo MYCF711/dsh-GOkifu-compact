@@ -199,7 +199,7 @@ tests["L4/L5 兜底：连 L5 都超预算时也必须给完整清单（不空转
   if (r.shownFailures !== 10) throw new Error(`L5 的条数契约是最近 10 条，实际 ${r.shownFailures}`);
   if (r.omittedEdges !== 30) throw new Error(`省略数必须真实：期望 30，实际 ${r.omittedEdges}`);
   const lines = r.text.split("\n");
-  const summary = lines.find((l) => l.includes("earlier dead ends omitted for budget"));
+  const summary = lines.find((l) => l.includes("earlier dead ends not listed here"));
   if (!summary) throw new Error(`缺「还有多少条没列」的汇总行（不许假装那些失败边不存在）：\n${r.text}`);
   if (!summary.includes(`… ${r.omittedEdges} earlier`)) throw new Error(`汇总行的省略数与 omittedEdges 不一致：${summary}`);
   const failureLines = lines.filter((l) => /^- e\d+ /.test(l));
