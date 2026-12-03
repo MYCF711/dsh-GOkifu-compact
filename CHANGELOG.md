@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C705 | 不让模型看见容量与预算：清掉 AGENTS 里的阈值说明与热清单里的 budget 泄漏 |
 | C704 | 既定策略：旧会话不补档，从新会话生效 |
 | C703 | 棋路段让出失败边预算、会话 id 越界防护、新会话不算坏图、打包声明与实物对齐 |
 | C702 | AB 双盲复核（甲乙两组）：坏基线重建、锚点抽取防回溯爆炸、毒帧轮转、对外面数字与叙述校正 |
@@ -640,6 +641,67 @@
 ## 1.20.1（2026-12-01，稳定版）
 
 > 把 1.20.0 之后的所有提交发出来。压缩算法与默认行为不变。
+
+### C705 · 不让模型看见容量与预算：清掉 AGENTS 里的阈值说明与热清单里的 budget 泄漏
+
+**用户的判断是对的：模型不该知道「上下文容量、压缩阈值、预算」这些软件层概念 —— 那是宿主与插件自己调控的事。查到三处泄漏，全部清掉。**
+
+## 一、`$DSH_HOME/AGENTS.md` 里那两条把概念直接教给了模型
+
+原文（我上一轮还在照着它解释「为什么会有紧迫感」）：
+
+```markdown
+- **上下文压力量表**：上下文压力显示的百分比是「到自动折叠阈值的距离」，不是窗口占用 ——
+  例：99% = 296k / 300k 到阈值，而窗口 1M、实际占用 30%。接近阈值会自动折叠…
+- **「上下文预算耗尽」是压缩插件 bug 造成的假象**…
+```
+
+这段本来是**为了防误判**写的，但它做的是「把内部机制讲给模型听」—— 模型读到「阈值 / 296k / 1M / 占用 30%」，自然开始自我估算剩余量，于是产生紧迫感。**正确的做法是不告诉它，而不是告诉它别怕。**
+
+已替换为一条不含任何数字与机制的原则：
+
+```markdown
+- **不要用「资源快用完」当理由缩短工作。** 没有可见的截断事实时，一律按能力做完整交付…
+  - 判据只有一个：**真的看到截断**（工具报错 / 返回内容缺失）才按截断处理；否则当作没发生。
+```
+
+## 二、插件注入给模型的热清单泄漏了内部预算（本仓 bug，我负责）
+
+`src/rooms/ledger.mjs` 三处产品行写着 `omitted for budget` —— 模型每步都读到「budget」，会理解成「我被限流了」：
+
+```text
+修前：- … 53 earlier dead ends omitted for budget: e11..e1985 — full text: …
+修后：- … 53 earlier dead ends not listed here: e11..e1985 — full text: …
+```
+
+同样修掉事实块两处 `for budget`（`FAILED_ATTEMPTS_OMITTED` / `VALUE_FACTS_OMITTED`）。**省略这件事照旧如实告知，只是不再说理由是"预算"。**
+
+## 三、验证「模型可见文本零泄漏」
+
+新增扫描脚本（`tmp/`，不随包），对三类文本做词表扫描（budget / token / threshold / capacity / window / quota / 压缩 / 预算 / 阈值 / 容量 / 压力 / percent）：
+
+| 被测文本 | 修前 | 修后 |
+|---|---|---|
+| `renderLedger(g, 300)` 主清单 | 1 行泄漏 | **0** |
+| `renderFacts(...)` 事实块 | 1 行泄漏 | **0** |
+| `LEDGER_STUB_TEXT`（旧清单占位） | 0 | **0** |
+| **300 张真实会话图**的结构行 | — | **0 处** |
+
+## 四、连带修正（同一改动引起，不是顺手扩范围）
+
+- `scripts/bench-repro.mjs` 的 `EXPECTED_TOKENS`：该行文案变短，同一夹具实测 **417 → 416**。这是算术结果，不是性能回退 —— 已在常量旁写明理由。
+- 跟随同步的文档：`README`（4 处）、`docs/README.md`、`docs/指标口径.md`（5 处）、`docs/压缩的重注入契约.md`（2 处）、`docs/发布就绪-2026-11-02.md`（2 处）、`docs/research/06-可引用数字表.md`。
+- `scripts/handoff-check.mjs` 的 `OMISSION_RE`：兼容两种文案（**判据形状不变**：行首锚定 + 必须带 `graph.json` 指针），不放宽。
+- 跟随的测试断言：`handoff-check` / `ledger` / `ledger-boundary` / `ledger-scale` 四处。
+
+## 验证
+
+```
+node tmp/scan-model-visible2.mjs   → renderLedger 0 行 / renderFacts 0 行 / LEDGER_STUB_TEXT 0 行
+node tmp/scan-real.mjs             → 扫 300 张真实图，产品行泄漏容量词汇 0 处
+node scripts/bench-repro.mjs       → hot-list tokens: 416 (tier=L5) / failure-retention 8/8，无 DRIFT
+node test/run.mjs                  → 2608 passed / 2 skipped / 0 failed
+```
 
 ### C704 · 既定策略：旧会话不补档，从新会话生效
 

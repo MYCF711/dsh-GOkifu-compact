@@ -313,7 +313,7 @@ tests["J 热清单省略行：给出相对化的可解析位置，绝不泄漏�
   const g = mkGraph(edges);
   // 省略行只在 L4/L5 出现：用 120 预算 + tailFailures=1 压到 L4（3 条失败边、只列最近 1 条）。
   const withDir = renderLedger(g, { now, maxTokens: 120, tailFailures: 1, treeDir: ABS_TREE, traceRoot: "sessions" });
-  t.includes(withDir.text, "omitted for budget", "有边被省略时必须出现省略行（沉默 = 断言没有）");
+  t.includes(withDir.text, "earlier dead ends not listed here", "有边被省略时必须出现省略行（沉默 = 断言没有）");
   t.includes(withDir.text, "sessions/sess-abc/graph.json", "省略行必须给出可解析的位置（相对化）");
   t.includes(withDir.text, "nodes/<id>.md", "还要给出逐节点文件的取法");
   t.notIncludes(withDir.text, "D:\\DeepSeek Harness", "不许把绝对路径写进热清单");

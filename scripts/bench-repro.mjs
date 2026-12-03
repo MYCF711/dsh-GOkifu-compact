@@ -41,7 +41,9 @@ const ROOT = nodePath.join(HERE, "..");
 //   逐行不再重复 ⇒ 10 行省 16 tok；语义由汇总行 + 图例保住（唯一标记串不同时不会并，如 retry-if 指针）。
 // ★ 2026-11-01：351 → 446。原因：新增「出处全档保留」（失败边在 L2+ 也带 (sa-b)）与
 //   「OPTIONS 不许沉默」（L2+ 留一行计数）—— 信息多了，token 自然涨。仍在 hotLedgerMaxTokens=500 内。
-const EXPECTED_TOKENS = 417;
+// ★ C705：模型可见文案从 "omitted for budget" 改为 "not listed here"（不让模型看见内部预算），
+//   该行少 1 token ⇒ 基线从 417 → 416。这不是性能回退，是同一个夹具上文案变短的算术结果。
+const EXPECTED_TOKENS = 416;
 const EXPECTED_TIER = 5;
 const EXPECTED_RETENTION = 8;
 

@@ -88,7 +88,9 @@ function check(name, level, detail = "") {
  * `# 另有 3 条值事实未展开（…）`），仍会被当成省略行 —— 但它没有指针 ⇒ ⑧ 红是**正确**的
  * （分不清就不假装分得清；这种文本本来就该被看见）。
  */
-const OMISSION_RE = /^(?:- … \d+ earlier dead ends omitted for budget\b|[A-Z][A-Z0-9_]*_OMITTED\b|DANGLING_RESIDUE\b|# 另有 \d+ 条.*未展开|CONSTRAINTS: \d+ \(count only, not verbatim; full text:)/u;
+// ★ C705：模型不该知道「token 预算」⇒ 文案从 "omitted for budget" 改为 "not listed here"。
+//   判据形状不变（行首锚定 + 必须带 graph.json 指针），只跟随文案，不放宽。
+const OMISSION_RE = /^(?:- … \d+ earlier dead ends (?:omitted for budget|not listed here)\b|[A-Z][A-Z0-9_]*_OMITTED\b|DANGLING_RESIDUE\b|# 另有 \d+ 条.*未展开|CONSTRAINTS: \d+ \(count only, not verbatim; full text:)/u;
 
 export function omissionLines(text) {
   return String(text ?? "")
