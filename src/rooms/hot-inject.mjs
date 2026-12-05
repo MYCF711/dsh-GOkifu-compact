@@ -236,41 +236,21 @@ export function ledgerDigest(graph, { foldFailures = 0, failures = null } = {}) 
  * 热清单里的「压缩失效」告警行。
  * 只有当前确实连续失败时才出现（成功一次就清零）—— 它是状态，不是历史账本。
  */
-/**
- * ★ C335：压力提示行（≥80% 才有，否则空串）。抽成纯函数是为了**能单测格式**，
- * 不用造一个完整的注入夹具。
- * @param {number|null} pressurePct
- * @returns {string}
+/* ★ C706（用户 2026-12-05 截图指出）：**压力行已整段删除。**
+ *
+ * 用户原话：「agent 根本不需要知道上下文容量和压缩阈值！这些都是软件层面自动调控自动压缩的」
+ * 「与我的本意完全相悖，我要的是模型交出最好、质量最高的成果，为此不要吝啬 token」。
+ *
+ * 旧行为（C335 + C663）在压力 ≥80% 时向模型注入：
+ *   `# 压力 95%（428k / 450k tokens 到折叠阈值；窗口 1M，实际占用 43%）—— 接近自动折叠阈值（会自动触发，无需动作）`
+ *
+ * 问题不是措辞，而是**把不该给模型的信息给了模型**：
+ *   · 「428k / 450k」「窗口 1M」「占用 43%」让模型开始自我估算剩余量 ⇒ 自己制造时间紧迫感；
+ *   · 括号里那句「会自动触发，无需动作」恰恰证明模型不需要为此做任何事 —— 那就根本不该告诉它。
+ * 折叠是软件的职责；模型只需要知道「还剩什么没做完」。
+ *
+ * 墓碑：本文件若重新出现 `pressureHintLine` 或 `# 压力` 行，`test/hot-inject.test.mjs` 的 C706 立刻红。
  */
-export function pressureHintLine(pressure) {
-  // ★ C663：可以传数字（旧形状，只有百分比），也可以传
-  //   `{ pct, tokens, threshold, windowTokens }`。
-  //   为什么要多这几个数：**裸百分比会被读成「上下文用了 93%」**，而它真正的分母是
-  //   **自动折叠阈值**（窗口的 30%/45%）。实测一例：tokens=147,656 / threshold=300,000 /
-  //   window=1,000,000 ⇒ 压力 49%，实际只占窗口 15%。到了 93% 那一档，窗口占用也才 28%。
-  //   给模型看一个没有分子/分母的百分比，等于制造一个它无法证伪的错觉（本项目自己的铁律：
-  //   没有定义式 + 分子 + 分母 + 时点的数字不可引用）。所以能带就带全。
-  const obj = pressure !== null && typeof pressure === "object" ? pressure : { pct: pressure };
-  const pct = Number(obj.pct);
-  if (!Number.isFinite(pct) || pct < 80) return "";
-  // ★ C336：**别提示做不到的动作**。第一版写的是"想现在压就调 manual compact"，
-  //   但本插件**没有**给模型的手动压缩工具 —— 压缩是自动触发的，`/compact` 是**用户**的命令。
-  //   让模型去调一个不存在的工具 = 制造幻觉动作。这里只**告知状态**。
-  const num = (v) => {
-    const n = Number(v);
-    if (!Number.isFinite(n) || n <= 0) return "";
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
-    if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
-    return String(Math.round(n));
-  };
-  const tokens = num(obj.tokens);
-  const threshold = num(obj.threshold);
-  const windowTokens = num(obj.windowTokens);
-  const detail = tokens !== "" && threshold !== ""
-    ? `（${tokens} / ${threshold} tokens 到折叠阈值${windowTokens !== "" ? `；窗口 ${windowTokens}，实际占用 ${Math.round((Number(obj.tokens) / Number(obj.windowTokens)) * 100)}%` : ""}）`
-    : "";
-  return `# 压力 ${Math.round(pct)}%${detail} —— 接近自动折叠阈值（会自动触发，无需动作）`;
-}
 
 export function foldFailureWarning(state) {
   if (typeof state?.foldFailures !== "number" || state.foldFailures <= 0) return "";
@@ -377,10 +357,6 @@ export function decideInjection({
   createUserMessage,
   onBudget = () => {},
   onLog = () => {},
-  // ★ C335：上下文压力百分比（0–100）。≥80 时在清单前加**一行**提示 ——
-  //   启发来自 Focus 论文（agent 自主决定何时整理上下文）：把"要不要提前压"从不可见变成可决策。
-  //   默认 null ⇒ 一行都不加，既有渲染与预算**零变化**（这也是不改 renderLedger 的原因）。
-  pressurePct = null,
   // ★ Q1：召回的注入位。生产路径不传 ⇒ 用软加载的 `query-recall.mjs` 的 `renderQueryRecall`；
   //   直测时注入确定性的假召回器（不必依赖另一把刀是否已落地）。
   renderQueryRecall = null,
@@ -509,12 +485,8 @@ export function decideInjection({
       /* 预算统计失败不许影响注入 */
     }
 
-    // ★ C335：压力 ≥80% 时加一行（约 20 token）。**不加**到 renderLedger 里，是为了让默认路径
-    //   （没有压力信息 / 压力不高）一个字符都不变 —— 既有的 token 预算断言全部不受影响。
-    // ★ Q1：召回段排在**压力行之后、清单正文之前**（`recallText === ""` 时数组里就是空串，
-    //   filter 掉之后拼出来的字符串与旧版逐字相同）。
-    const pressureLine = pressureHintLine(pressurePct);
-    const head = [warning, pressureLine, recallText].filter((line) => line !== "").join("\n");
+    // ★ C706：压力行已删（原因见原址墓碑）。head 只保留故障告警与召回段。
+    const head = [warning, recallText].filter((line) => line !== "").join(String.fromCharCode(10));
     const ledgerText = head === "" ? ledger.text : `${head}\n${ledger.text}`;
     if (!ledgerText) return { decision, action: "skip", reason: "empty" };
 
