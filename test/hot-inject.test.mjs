@@ -261,7 +261,7 @@ export const tests = {
     // 模拟 fold：surface 上的清单节点被遮蔽（从 nodes 移除，event 仍在）
     session.surface.nodes.splice(0);
     session.setSeq(session.seq + 1); // 事件差远小于 40
-    const r = run(session, g, state);
+    const r = run(session, g, makeState(state));
     t.eq(r.action, "append", "被遮蔽 + 同 digest ⇒ 立即补回");
     commitAppend(session, r);
     t.eq(ledgerMessagesIn(session).length, 1, "补回后 surface 上又有一条");
@@ -359,7 +359,7 @@ Object.assign(tests, {
     const g = graphWithoutFailure({ content: false });
     const session = makeSession({ id: "s-empty" });
     const state = makeState();
-    const r = run(session, g, state);
+    const r = run(session, g, makeState(state));
     t.eq(r.action, "skip", "空图不许注入空壳");
     t.eq(r.reason, "no-ledger", `应为 no-ledger，实际 ${r.reason}`);
   },
@@ -559,20 +559,6 @@ tests["C251 失败增量门槛可配：hotLedgerMinFailureDelta=0 时只按事�
   }
 };
 
-tests["C335/C336 压力提示行：≥80% 才有，且只告知状态（不提示做不到的动作）"] = async (t) => {
-  const { pressureHintLine } = await import("../src/rooms/hot-inject.mjs");
-  t.eq(typeof pressureHintLine, "function", "必须导出 pressureHintLine");
-  t.eq(pressureHintLine(null), "", "没有压力 ⇒ 空串（一个字符都不加）");
-  t.eq(pressureHintLine(79), "", "79% 不加（阈值 80）");
-  t.eq(pressureHintLine(80).includes("# 压力 80%"), true, "80% 要出现");
-  const hot = pressureHintLine(87.4);
-  t.includes(hot, "# 压力 87%", "四舍五入到整数百分比");
-  t.includes(hot, "自动触发", "要说明会自动发生（别提示做不到的动作）");
-  t.eq(hot.includes("manual compact"), false, "不许提示模型没有的工具（C336）");
-  // 接线：注入路径必须真的用它（不许自己再拼一遍）
-  const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "rooms", "hot-inject.mjs"), "utf8");
-  t.includes(src, "pressureHintLine(pressurePct)", "注入路径必须调用纯函数");
-};
 
 tests["C360 追加前要收缩历史：旧清单换成占位，常驻清单收敛到 1~2 份"] = (t) => {
   const g = graphWithFailure();
@@ -766,28 +752,6 @@ tests["AX-08 开关只认字面 true（'true' / 1 / null / false 都不开启实
   }
 };
 
-tests["C663 压力行必须带分子/分母/窗口：裸百分比会被读成「上下文用了 93%」"] = async (t) => {
-  const { pressureHintLine } = await import("../src/rooms/hot-inject.mjs");
-  // 实测一例：tokens=147656 / threshold=300000 / window=1000000 ⇒ 压力 49%，窗口只占 15%。
-  const low = pressureHintLine({ pct: 49.2, tokens: 147656, threshold: 300000, windowTokens: 1000000 });
-  t.eq(low, "", "低于 80% 仍然一个字符都不加");
-
-  // 93% 这一档：窗口占用其实只有 28% —— 必须把这个数写出来，否则模型会以为快撑爆了
-  const hot = pressureHintLine({ pct: 93, tokens: 279000, threshold: 300000, windowTokens: 1000000 });
-  t.includes(hot, "# 压力 93%", "保留百分比（兼容既有读法）");
-  t.includes(hot, "279k / 300k tokens", "必须给出分子与分母（tokens / 折叠阈值）");
-  t.includes(hot, "窗口 1M", "必须给出上下文窗口");
-  t.includes(hot, "实际占用 28%", "必须给出**占窗口**的真实比例 —— 这才是「上下文占用程度」");
-  t.includes(hot, "会自动触发，无需动作", "别提示模型去调不存在的工具（C336）");
-
-  // 窗口未知时退化成不带窗口的形式，不能编一个数出来
-  const noWin = pressureHintLine({ pct: 85, tokens: 255000, threshold: 300000, windowTokens: null });
-  t.includes(noWin, "255k / 300k tokens", "没有窗口也要给分子/分母");
-  t.eq(noWin.includes("实际占用"), false, "窗口未知时不许编造占用比例");
-
-  // 旧形状（只传数字）仍然可用 —— 不改既有调用方的行为
-  t.includes(pressureHintLine(87), "# 压力 87%", "纯数字旧形状保持兼容");
-};
 
 /* ═════════════════ Q1：锚点召回的接入（2026-11-16，默认关） ═════════════════
  *
@@ -848,7 +812,7 @@ tests["Q1-1 默认关闭：注入文本逐字等于纯清单，召回器一次�
   t.eq(stub.calls.length, 0, "显式 false 同样零调用");
 };
 
-tests["Q1-2 开启 + 有锚点 ⇒ 召回段在压力行之后、清单正文之前，预算固定"] = (t) => {
+tests["Q1-2 开启 + 有锚点 ⇒ 召回段在清单正文之前，且不再有压力行（C706）"] = (t) => {
   const g = graphWithFailure();
   const query = "为什么 src/rooms/ledger.mjs 的 renderLedger 会截断？";
   const stub = recallStub("<query-recall>\n- ledger.mjs:120 renderLedger 截断\n</query-recall>");
@@ -857,7 +821,6 @@ tests["Q1-2 开启 + 有锚点 ⇒ 召回段在压力行之后、清单正文之
     config: RECALL_CONFIG,
     payloadMessages: [userMessage(query)],
     renderQueryRecall: stub,
-    pressurePct: 93,
   });
   t.eq(r.action, "append", "首次注入");
   t.eq(stub.calls.length, 1, "开一次、注入一次 ⇒ 召回一次");
@@ -865,11 +828,10 @@ tests["Q1-2 开启 + 有锚点 ⇒ 召回段在压力行之后、清单正文之
   t.eq(stub.calls[0].options, { limit: 6, maxChars: 1200 }, "调用参数固定（limit 6 / maxChars 1200）");
 
   const text = messageText(commitAppend(session, r));
-  const pressureAt = text.indexOf("# 压力");
   const recallAt = text.indexOf("<query-recall>");
   const ledgerAt = text.indexOf("<chess-ledger>");
-  t.ok(pressureAt >= 0, "压力行必须在（pressurePct=93）");
-  t.ok(recallAt > pressureAt, "召回段必须在压力行之后");
+  t.eq(text.includes("# 压力"), false, "C706：不许再有压力行（模型不需要知道容量与阈值）");
+  t.ok(recallAt >= 0, "召回段必须送达");
   t.ok(ledgerAt > recallAt, "召回段必须在清单正文之前");
   t.includes(text, "- ledger.mjs:120 renderLedger 截断", "召回条目必须逐字送达");
 };
@@ -1154,4 +1116,52 @@ tests["Q1 静态 import：直接 import query-recall 与 keeper，不再顶层�
   t.eq(/await import\(/.test(src), false, "不许再有顶层 await import（软加载已退役）");
   t.eq(src.includes("renderQueryRecallCore = null"), false, "不许再有软加载兜底变量");
   t.includes(src, "锚点召回失败", "never-throws 仍在调用点（renderRecallBlock 的 catch）");
+};
+
+
+/* ═════════════════ C706：压力行整段删除（用户 2026-12-05 指令） ═════════════════
+ *
+ * 用户原话：「agent 根本不需要知道上下文容量和压缩阈值！这些都是软件层面自动调控自动压缩的」
+ * 「与我的本意完全相悖，我要的是模型交出最好、质量最高的成果，为此不要吝啬 token」。
+ *
+ * 这三条是**墓碑**，不是功能测试：谁把压力行加回来，这里必须红。
+ */
+tests["C706 压力行必须已从模型可见文本中删除（墓碑）"] = async (t) => {
+  const mod = await import("../src/rooms/hot-inject.mjs");
+  t.eq("pressureHintLine" in mod, false, "pressureHintLine 不许再导出（模型不需要知道压力）");
+  const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "rooms", "hot-inject.mjs"), "utf8");
+  // 注释里的墓碑说明不算泄漏：只看**非注释行**里的产品文本
+  const productLines = src.split(String.fromCharCode(10)).filter((line) => !/^\s*(\*|\/\/|\/\*)/.test(line));
+  t.eq(productLines.some((line) => line.includes("# 压力 ")), false, "不许再有「# 压力 N%」这条产品行");
+  t.eq(src.includes("pressurePct"), false, "注入函数不许再收压力参数");
+};
+
+tests["C706 引擎不再把压力快照交给渲染层（快照仍记账给 doctor/面板）"] = async (t) => {
+  const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "engine.mjs"), "utf8");
+  t.eq(src.includes("pressurePct"), false, "engine 不许再往注入路径塞压力");
+  t.includes(src, "recordPressure", "压力快照本身必须还在记账（doctor / 面板 / ledger-budget.json 要用）");
+};
+
+tests["C706 注入文本里不许出现窗口大小、阈值、占用百分比"] = (t) => {
+  // 直接照抄同文件里能跑通的那条注入路径（decideInjection + commitAppend）
+  const g = graphWithFailure();
+  const session = makeSession();
+  const r = decideInjection({
+    session,
+    graph: g,
+    state: {},
+    config: CONFIG,
+    sessionDir: "D:/tmp/s",
+    decision: makeDecision([{ id: "x" }]),
+    payloadMessages: [{ id: "x" }],
+    createUserMessage,
+    onBudget: () => {},
+    onLog: () => {},
+  });
+  const message = commitAppend(session, r);
+  const text = message ? messageText(message) : "";
+  t.eq(text.length > 0, true, "前置：必须真的注入了一份清单，否则这条断言是空的");
+  for (const bad of ["压力", "折叠阈值", "实际占用", "窗口 1M", "会自动触发"]) {
+    t.eq(text.includes(bad), false, `注入文本不许含「${bad}」`);
+  }
 };
