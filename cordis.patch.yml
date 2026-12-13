@@ -38,9 +38,6 @@
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          # Set false to drop the apply_patch tool beside edit.
-          applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -137,10 +134,12 @@
         config:
           fetch: true
           searchTimeoutMs: 60000
+      - id: tool-cordis
+        name: '@deepseek-ai/dsh-tool-cordis'
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: !!js "!ctx.get('profileContext')"
@@ -151,7 +150,7 @@
 - id: preset-ptc
   config:
     id: ptc
-    order: 2
+    order: 3
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -171,9 +170,6 @@
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          # Set true to add the apply_patch tool beside edit.
-          applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -184,6 +180,9 @@
         name: '@deepseek-ai/dsh-tool-schedule'
       - id: skill-filesystem
         name: '@deepseek-ai/dsh-skill-filesystem'
+        config:
+          customSkillDirs:
+            - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
       - id: tool-skill
         name: '@deepseek-ai/dsh-tool-skill'
       - id: command-goal
@@ -269,15 +268,15 @@
         config:
           fetch: true
           searchTimeoutMs: 60000
-      - id: tool-executor-ptc
-        name: '@deepseek-ai/dsh-tool-executor-ptc'
+      - id: tool-registry-ptc
+        name: '@deepseek-ai/dsh-tool-registry-ptc'
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
-        disabled: true
+        disabled: !!js "!ctx.get('profileContext')"
       - id: tool-plugin-market
         name: '@deepseek-ai/dsh-plugin-market/tools'
         disabled: true
@@ -285,7 +284,7 @@
 - id: preset-minimal
   config:
     id: minimal
-    order: 3
+    order: 4
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -359,7 +358,7 @@
 - id: preset-cordis
   config:
     id: cordis
-    order: 4
+    order: 5
     plugins:
       # The dsh-doc skill owns plugin implementation and authorization guidance.
       - id: persona
@@ -382,9 +381,6 @@
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          # Set true to add the apply_patch tool beside edit.
-          applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -483,6 +479,8 @@
             - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
       - id: tool-skill
         name: '@deepseek-ai/dsh-tool-skill'
+        config:
+          excludedSkills: [official-plugins, personalized-pages]
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
       - id: tool-plugin-manager

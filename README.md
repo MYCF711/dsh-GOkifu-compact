@@ -99,7 +99,7 @@ the peak rates」翻倍），**不含宿主侧的 system / tools 开销**；没�
 
 ## 环境要求
 
-- **DeepSeek Harness** `^0.2.0-rc.2`（`package.json` 的 `engines.dsh`）
+- **DeepSeek Harness** `^0.3.0-rc.1`（`package.json` 的 `engines.dsh`）
 - **Node ≥ 20**（`engines.node`；宿主自带）
 - **零运行时依赖** —— `dependencies` / `devDependencies` 都是空对象；`peerDependencies` 里的
   `@deepseek-ai/*` 由宿主提供，**不装、不发**（见 [SECURITY.md](SECURITY.md)）
@@ -134,6 +134,7 @@ dsh plugin --profile desktop add <本仓库路径>
 2. **按 id 整体覆盖四个官方 agent preset 的 `config`**：把每个 preset 的 compaction group 里
    `@deepseek-ai/dsh-compaction-basic` 换成 `dsh-gokifu-compact/engine` ——
    标准 / PTC / 极简 / 创造四个模式都变成棋谱压缩，模式本身与选择器不变。
+   0.3 新增的 `chat` 模式（导入的 DeepSeek 对话）不在接管范围，保持官方压缩。
 
 ⇒ **不新增 preset、不改「新会话默认 preset」**，所以也不会多出一个要学的模式。
 桌面版最省事的是**插件市场 → 安装**（点一下）。
@@ -145,7 +146,7 @@ dsh plugin --profile desktop add <本仓库路径>
 > 若之前装过 1.15.x 的 `dsh-gokifu-preset` 包（或 profile 里留着 `preset-gokifu` 行），
 > 先 `dsh plugin --profile <p> remove dsh-gokifu-preset`，否则同名 preset 会重复注册。
 >
-> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**。
+> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**（当前快照：DSH `0.3.0-rc.1`）。
 > DSH 升级后需要维护者重跑 `node scripts/make-presets-override.mjs --write` 并发一版新插件
 > （生成器有「不新增 preset / 引擎行恰好 4 条 / `!!js` 表达式逐字保留」的机器判据，漏了会拒绝产出）。
 > 详见 [UPDATING.md](UPDATING.md)。

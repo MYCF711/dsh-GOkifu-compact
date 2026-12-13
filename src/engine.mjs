@@ -399,7 +399,11 @@ import { backfillSubagentOutcome, backfillSubagentRoute } from "./rooms/backfill
 export { backfillSubagentOutcome, backfillSubagentRoute };
 
 export default class ChessCompactionEngine extends BasicCompactionEngine {
-  static inject = ["llm", "tokenMeter", "sessions"];
+  // ★ 0.3.0-rc.1：官方 `BasicCompactionEngine` 构造期要 `ctx.sessionProjections.register(...)`
+  //   （它把 answered-route 投影登记进 0.3 拆出的 session projection registry）。
+  //   Cordis 只允许**显式注入**的服务被读取；少这一条，引擎构造即抛
+  //   `cannot get property "sessionProjections" without inject`。见 `test/host-inject.test.mjs`。
+  static inject = ["llm", "tokenMeter", "sessions", "sessionProjections"];
 
   static Config = Config;
 
