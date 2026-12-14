@@ -1,5 +1,5 @@
 {
- "total": 2182,
+ "total": 2186,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -198,6 +198,7 @@
   "sanitize-anchor.test.mjs": 8,
   "scripts-inventory.test.mjs": 2,
   "selfloop.test.mjs": 1,
+  "session-log-layout.test.mjs": 4,
   "session-activity.test.mjs": 2,
   "session-label.test.mjs": 4,
   "session-scan.test.mjs": 7,

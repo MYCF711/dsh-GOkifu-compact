@@ -1,0 +1,112 @@
+/**
+ * session-log-layout.test.mjs —— 会话日志的**目录形状**（C707，DSH 0.3 适配）
+ *
+ * ## 为什么要有这条
+ *
+ * 0.3.0-rc.1 引入 `@deepseek-ai/dsh-session-persistence-sqlite`，落盘形态完全不同：
+ *   · JSONL（默认，`dsh-base` 的 preset 仍是它）：`<home>/sessions/<projectKey>/<id>/session.v4.jsonl.zstd`
+ *     —— **id 在目录名**，文件名只有 `session.<version>.jsonl.zstd`，不含 id；
+ *   · SQLite（可选，本版没有任何 preset 注册）：`<root>/.segments/sessions.sqlite`
+ *     ＋ `.segments/sessions.sqlite.cold/<uuid>.jsonl.zst` —— 文件名是**随机 UUID**，还要换后缀。
+ *
+ * 本插件读日志只做两件事：**递归 walk `<home>/sessions`** + **按 `.zstd` 后缀**收，
+ * 遇到 id 就用 `路径.includes(id)` 匹配（不是拼固定层级、不是比文件名）。
+ * 所以「层级从 2 级变 3 级」「文件名不含 id」都不会失配 —— 但这是**实现细节的巧合**，
+ * 谁哪天为了"更快"改成 `path.join(home,"sessions",id,"session.v4.jsonl.zstd")` 就会静默坏掉。
+ * 这条守卫把两种形状都钉住。
+ *
+ * ## 已知缺口（不是「通过」，是「记录」）
+ *
+ * SQLite 后端读不到：`.jsonl.zst` 后缀不匹配、文件名里也没有 id。S4 把这件事断言成
+ * **今天的事实**——如果哪天它变成 1，说明宿主切了默认后端，这里必须补支持（按归档首行的
+ * `header.id` 建映射，或读 sqlite 索引），届时这条会红，正好提醒。
+ */
+
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+import nodeOs from "node:os";
+import nodeZlib from "node:zlib";
+
+import {
+  decodeMultiFrameZstd,
+  findSessionLog,
+  listSessionLogs,
+  readSessionEvents,
+} from "../src/rooms/zstd-log.mjs";
+
+export const tests = {};
+
+/** 一次性的假 DSH_HOME。 */
+const mkHome = () => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-layout-"));
+
+/**
+ * 按宿主形态写日志：**每条事件一个独立 zstd 帧**，首尾相接落进同一个文件。
+ * 这是真正的生产形态（真机单文件 9,236 帧），不是「整段压一次」。
+ */
+function writeFrameLog(file, events) {
+  nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
+  const frames = events.map((event) =>
+    nodeZlib.zstdCompressSync(Buffer.from(`${JSON.stringify(event)}\n`, "utf8")),
+  );
+  nodeFs.writeFileSync(file, Buffer.concat(frames));
+}
+
+const EVENTS = [
+  { type: "session/start", seq: 0, data: { version: 4, id: "3f2a9c1e-7b44-0d21-0a3e-8c5d2f1b0a76" } },
+  { type: "user/message", seq: 1, data: { content: [{ type: "text", text: "棋谱压缩在吗" }] } },
+  { type: "assistant/message", seq: 2, data: { content: [{ type: "text", text: "在" }] } },
+];
+
+tests["S1 0.3 三级布局（id 在目录名、文件名不含 id）仍能被列出并按 id 命中"] = (t) => {
+  const home = mkHome();
+  const id = "3f2a9c1e-7b44-0d21-0a3e-8c5d2f1b0a76";
+  // projectKey 是 cwd 编码后的目录名，形态与 id 无关；这里刻意用带 `~` 转义的一段，
+  // 防止实现退化成「只认两层」或「按 cwd 猜层级」。
+  const projectKey = "~002F0000home0000user0000proj";
+  const file = nodePath.join(home, "sessions", projectKey, id, "session.v4.jsonl.zstd");
+  writeFrameLog(file, EVENTS);
+
+  t.eq(listSessionLogs(home), [file], "递归 walk 必须能穿到第三级目录里的 .zstd");
+  t.eq(findSessionLog(home, id), file, "id 只出现在目录名时也必须命中（不能改成比文件名）");
+  t.eq(readSessionEvents(file).length, EVENTS.length, "多帧按序拼接后逐行解析，事件一条不少");
+};
+
+tests["S2 多帧 zstd 逐帧解；单帧（冷归档形态）同样能解"] = (t) => {
+  const home = mkHome();
+  const multi = nodePath.join(home, "sessions", "p", "id-1", "session.v4.jsonl.zstd");
+  writeFrameLog(multi, EVENTS);
+  const many = decodeMultiFrameZstd(nodeFs.readFileSync(multi));
+  t.eq(many.frames, EVENTS.length, "每一帧都被 magic 切出来");
+  t.eq(many.okFrames, EVENTS.length, "每一帧都解得开");
+  t.ok(many.text.includes("棋谱压缩在吗"), "内容没有丢在首帧之后");
+
+  // 冷归档是一次性压整段（单帧）。同一个解码器必须兼容，否则将来接 SQLite 冷档还要第二套解析。
+  const single = nodePath.join(home, "sessions", ".segments", "sessions.sqlite.cold", "0b9f.jsonl.zst");
+  nodeFs.mkdirSync(nodePath.dirname(single), { recursive: true });
+  nodeFs.writeFileSync(single, nodeZlib.zstdCompressSync(Buffer.from(EVENTS.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8")));
+  const one = decodeMultiFrameZstd(nodeFs.readFileSync(single));
+  t.eq(one.frames, 1, "单帧只找到一处 magic");
+  t.ok(one.text.includes("assistant/message"), "单帧整段解得出全部行");
+};
+
+tests["S3 短 id 作为前缀命中：0.2 的 sess-xxx 目录名形态不许回退成精确相等"] = (t) => {
+  const home = mkHome();
+  const file = nodePath.join(home, "sessions", "--x--sess-c500--", "session.v4.jsonl.zstd");
+  writeFrameLog(file, EVENTS);
+  t.eq(findSessionLog(home, "sess-c500"), file, "前缀命中（老 home 的拼接式目录名）");
+  t.eq(findSessionLog(home, "sess-c500-extra"), null, "不存在的 id 不许误命中");
+  t.eq(listSessionLogs(home).length, 1, "同一棵树只列一条");
+};
+
+tests["S4 已知缺口：SQLite 后端（.segments/*.jsonl.zst，随机 UUID 名）不在读取面内"] = (t) => {
+  const home = mkHome();
+  const segments = nodePath.join(home, "sessions", ".segments");
+  nodeFs.mkdirSync(nodePath.join(segments, "sessions.sqlite.cold"), { recursive: true });
+  nodeFs.writeFileSync(nodePath.join(segments, "sessions.sqlite"), "");
+  writeFrameLog(nodePath.join(segments, "sessions.sqlite.cold", "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13.jsonl.zst"), EVENTS);
+
+  // 断言的是「今天的读取面」。变成 1 就意味着宿主切了默认后端 ⇒ 这条红，补支持：
+  // 归档首行是 header（含 id），可据此建 id→path 映射；主库形态还得读 sqlite 索引。
+  t.eq(listSessionLogs(home).length, 0, "SQLite 冷归档是 .jsonl.zst + UUID 名：后缀与 id 两处都不匹配，当前读不到");
+  t.eq(findSessionLog(home, "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13"), null, "按 id 找也找不到（文件名里没有 id）");
+};
