@@ -106,7 +106,14 @@ export function resolveAsar() {
 
 const ASAR = resolveAsar();
 
-/** 四个内置 preset 的 id（宿主 `@deepseek-ai/dsh-web-app` bundle 层）。 */
+/**
+ * 四个内置 preset 的 id（宿主 `@deepseek-ai/dsh-web-app` bundle 层）。
+ *
+ * ★ 0.3 起宿主多了一个 `chat` preset（order 2，导入的 DeepSeek 对话），**故意不列在这里**：
+ *   接管它 = 改变用户对「对话本身」的压缩预期，属于要单独裁决的产品账，不是适配。
+ *   「不接管」的实现方式就是**不生成 `preset-chat` 覆盖块** —— 宿主自己的 compaction-basic 原样生效。
+ *   谁要加，先看 `test/host-baseline.test.mjs` 的 H5：那条会红，提醒这是有意留白而不是漏了。
+ */
 const PRESET_NAMES = Object.freeze(["standard", "ptc", "minimal", "cordis"]);
 
 /** asar 内官方 preset 文件目录。 */

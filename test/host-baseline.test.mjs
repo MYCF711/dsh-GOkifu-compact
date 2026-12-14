@@ -84,3 +84,15 @@ tests["H4 preset 顺序：0.3 新增 chat（order 2），standard/ptc/minimal/co
   t.eq(orderOf("minimal"), 4, "minimal");
   t.eq(orderOf("cordis"), 5, "cordis");
 };
+
+tests["H5 chat 明确不接管：patch 里不许生成 preset-chat 覆盖块"] = (t) => {
+  // 「不接管」的实现方式 = 不写覆盖块，宿主自己的 compaction-basic 原样生效。
+  // 加块就等于替 0.3 的聊天模式换引擎 —— 那是产品裁决，不是适配，所以这条必须红在它之前。
+  t.ok(
+    !/^- id: preset-chat\s*$/m.test(PATCH),
+    "0.3 的 chat（导入的 DeepSeek 对话）保持官方压缩；出现 preset-chat 块说明有人顺手接管了",
+  );
+  // 反向守卫：不许为了「不接管 chat」把该接管的四个也删掉（H3/H4 只看单个块，这里看总数）。
+  const blocks = [...PATCH.matchAll(/^- id: preset-(\w+)\s*$/gm)].map((m) => m[1]);
+  t.eq(blocks, ["standard", "ptc", "minimal", "cordis"], "覆盖块恰好四个、且顺序固定");
+};

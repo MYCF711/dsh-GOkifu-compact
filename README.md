@@ -134,7 +134,8 @@ dsh plugin --profile desktop add <本仓库路径>
 2. **按 id 整体覆盖四个官方 agent preset 的 `config`**：把每个 preset 的 compaction group 里
    `@deepseek-ai/dsh-compaction-basic` 换成 `dsh-gokifu-compact/engine` ——
    标准 / PTC / 极简 / 创造四个模式都变成棋谱压缩，模式本身与选择器不变。
-   0.3 新增的 `chat` 模式（导入的 DeepSeek 对话）不在接管范围，保持官方压缩。
+   0.3 新增的 `chat` 模式（导入的 DeepSeek 对话）**明确不接管**，保持官方压缩 ——
+   聊天的上下文取舍不同于编程回合，改它等于改变用户对「对话本身」的预期。
 
 ⇒ **不新增 preset、不改「新会话默认 preset」**，所以也不会多出一个要学的模式。
 桌面版最省事的是**插件市场 → 安装**（点一下）。
