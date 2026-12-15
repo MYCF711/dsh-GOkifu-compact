@@ -221,9 +221,14 @@ dsh plugin --profile <profile> add <本仓库路径>
   逐帧 `applyDelta(g, frame)`。三个函数都从 `dsh-gokifu-compact/graph` 导出
   （源码 `src/rooms/kifu-model.mjs`）；落盘 / 读盘侧（`graphRoot` / `sessionPaths` / `createPersistStore` 等）
   走 `dsh-gokifu-compact/persist`（源码 `src/rooms/kifu-persist.mjs`）。
-- **只覆盖四个官方 preset**。第三方插件自带的 preset（例如 `dsh-design-studio` 的「设计模式」）可能在
+- **默认只覆盖四个官方 preset**。第三方插件自带的 preset（例如 `dsh-design-studio` 的「设计模式」）可能在
   自己的 bundle patch 里重新声明 `compaction-basic` —— 那个模式下就是**原生压缩**。强覆盖别人的 preset
-  属于越权且会被对方升级冲掉，所以本插件**只登记不覆盖**：`doctor` 的「第三方 preset 的压缩后端」会点名。
+  属于越权且会被对方升级冲掉，所以本插件默认**只登记不覆盖**：`doctor` 的「第三方 preset 的压缩后端」会点名。
+- **想接管第三方预设要显式开**（1.21.0 起）。配置 `foreignPresets`：留空=不碰（默认）；`all`=接管所有声明了
+  `compaction-basic` 的第三方 preset；或写 id 列表（`preset-ops-ptc,preset-hub`，可省略 `preset-` 前缀）。
+  覆盖会写进 `$DSH_HOME/cordis.patch.yml`（宿主最后应用的一层，写本包内会被后应用的 `dsh-ops` 盖掉），
+  **重启后生效**；关掉（改回空串）会把写下的行清干净。改写是文本级的：只换 `compaction` 的 `id` 与紧邻的
+  `name` 两行，`!!js` 表达式与其余字节一律原样。
 - **服务端改动要重启宿主才生效**（`src/**` 走 ESM 启动时加载；`lib/client.js` 改动刷新即可）。
   在 `link:` 安装下，改完代码不重启 = 跑的还是旧构建。判据看 `build.json` 的 `buildId`，**别看启动时间戳**。
 - **压缩会让 prompt 缓存失效一部分**：DSH 的 surface `replace` 语义决定替换点之后的 KV 前缀会失效。
@@ -258,7 +263,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 ```bash
 npm run status                            # 一条命令看完：门禁/测试/doctor/面板/补账/真机基准
 npx dsh-gokifu-compact doctor             # 体检：装没装上 / 模型能不能解析 / 最近的压缩 / 棋谱健康
-npx dsh-gokifu-compact config             # 打印配置总表（34 项，由 schema 生成）
+npx dsh-gokifu-compact config             # 打印配置总表（35 项，由 schema 生成）
 node scripts/handoff-check.mjs            # 交接门禁（16 项判据，FAIL 必须 0）
 node scripts/privacy-audit.mjs --changed  # 日常：只扫相对 HEAD 的新增行与未跟踪文件
 node scripts/privacy-audit.mjs --pack     # 发布前：扫完整 npm packlist
@@ -305,7 +310,7 @@ node scripts/pack-check.mjs              # 打包内容可从任意 commit 复�
 | 归档了会话，但 `foldMarks` 是 0、日志里只有 `compaction/start` 没有 `end` | GUI 归档**根本不发** `session/disposed` —— 收尾折叠原来挂在这个信号上，等于从来没被触发 | 已修（C216）：改挂 workspace 域的 durable 写入 `domain/changed`，并给 `doctor` 补上观测 |
 | 手动 `/compact` 抛 `Receiver must be an instance of class ChessCompactionEngine` | 插件装在**两份**（profile 里新旧各一），`this` 拿到的是另一份的类实例 | 卸掉重复的那份重装一次（幂等，会补全所有文件），然后重载 |
 | 装完别的插件后**设置页 / 「上下文压缩」页面不见了** | bundle patch 的 `insert` **id 撞车**：宿主按 id 建索引，后写的替换先写的 | `doctor` 的「insert id 唯一性」在撞到本插件 `gokifu-ui` 时直接报 **error**；两个插件抢同一个 preset 则由「preset 覆盖唯一性」报 warn |
-| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**只登记不覆盖** |
+| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**默认只登记不覆盖**，要接管就配 `foreignPresets`（`all` 或 id 列表），重启生效 |
 | `doctor` 报「运行实例版本」不一致（buildId 不同） | 磁盘代码已更新、进程还是旧的（本插件以 `link:` 安装） | 重启 DSH，然后 `node scripts/post-restart-check.mjs` 一次核对（buildId + 归因字段 + doctor 0 错 + boundary 0 条） |
 | 两次并发跑 `node test/run.mjs`，通过数出现**四种不同的值** | 两个 `run.mjs` 共用 `test/.harness/graphs`，互相删夹具 ⇒ **假红** | **必须串行**。运行器有锁（`test/.harness.lock`），但别靠它 |
 | fold 一直不触发 | 三个原因，按顺序查：① 上下文没到 `thresholdRatio`（默认 45%）；② `growthFloorTokens` 拦住了（距上次 fold 增长 < 40K）；③ `resolveModelInfo` 拿不到 contextWindow（看日志有没有 `no context capacity`） | 先跑 `npx dsh-gokifu-compact doctor` |
@@ -378,7 +383,7 @@ dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6   # 换成你要的版本
 - [`docs/压缩的职责边界.md`](docs/压缩的职责边界.md) —— 压缩只做什么、不做什么
 - [`docs/压缩的重注入契约.md`](docs/压缩的重注入契约.md) —— 热清单 / facts 注入契约 + 逐行对应测试
 - [`docs/落盘与回滚不变量.md`](docs/落盘与回滚不变量.md) —— 三份产物 + 6 条不变量
-- [`docs/配置总表.md`](https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/配置总表.md) —— **由 schema 生成**（34 项），手改会被测试打回；**`docs/` 不随 npm 包发布**，需要看文档请到仓库
+- [`docs/配置总表.md`](https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/配置总表.md) —— **由 schema 生成**（35 项），手改会被测试打回；**`docs/` 不随 npm 包发布**，需要看文档请到仓库
 - [`docs/架构-房间契约.md`](docs/架构-房间契约.md) —— 房间依赖方向与边界（R-A..R-F）
 
 **证据与调研**：

@@ -51,6 +51,13 @@ const ROOMS = {
     allowed: ["node:zlib", "node:fs", "node:path"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
+  "foreign-presets": {
+    // C709：第三方 preset 的可选接管 —— 扫描 / 抽取 / 换引擎 / 筛选全是纯函数，只有 scan 读盘。
+    // 它不许认识引擎：换出来的只是**文本行**，落层由 user-patch 决定。
+    file: "foreign-presets.mjs",
+    allowed: ["node:fs", "node:path"],
+    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
+  },
   "offline-fold": {
     // C495/C496：离线归档压缩的纯逻辑与编排（脚本与引擎共用；模型调用由调用方注入）
     file: "offline-fold.mjs",
@@ -510,11 +517,11 @@ export const tests = {
     t.notIncludes(install, "export function replaceCompactionBlock", "install.mjs 不得再有自持实现");
   },
 
-  "A2-1：preset 块格式逐字未变（engineBlock 29 行 / 23 个配置键；C524 加 autoBackfill，Q1-UI 加 queryRecall）"(t) {
+  "A2-1：preset 块格式逐字未变（engineBlock 30 行 / 24 个配置键；C524 +autoBackfill，Q1-UI +queryRecall，C709 +foreignPresets）"(t) {
     // 动态 import 房间，直接比对块内容 —— 这是「一个字节都不许变」的机器判据。
     return import(pathToFileURL(nodePath.join(SRC, "rooms", "preset-format.mjs")).href).then((room) => {
       const block = room.engineBlock();
-      t.eq(block.length, 29, "engineBlock 行数（C524 加 autoBackfill；Q1-UI 加 queryRecall；C698 加 autoArchiveBackfill）");
+      t.eq(block.length, 30, "engineBlock 行数（C524 +autoBackfill；Q1-UI +queryRecall；C698 +autoArchiveBackfill；C709 +foreignPresets）");
       t.eq(block[0], "# ★ 压缩后端：棋谱式增量 fold（失败记忆 + 手割 + 置换检测）。", "首行注释");
       t.eq(block[3], "- id: gokifu-compact", "id 行");
       t.eq(block[4], "  name: 'dsh-gokifu-compact/engine'", "name 行（单引号）");
@@ -522,13 +529,15 @@ export const tests = {
       t.eq(block[22], "    queryRecall: false         # 按当前问题里的文件/符号补已有证据（默认关，零模型调用）", "Q1-UI 召回开关行（面板可开关，默认关）");
       t.eq(block[24], "    tier2After: 8", "tier2After 行（Q1-UI 之后整体下移一位）");
       t.eq(block[27], "    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续", "C210 的收尾行");
-      t.eq(block[28], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "末行（C316；C698 加行后下移一位）");
+      t.eq(block[28], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "C316 收尾上限行");
+      t.ok(block[29].startsWith("    foreignPresets: '' "), "末行是 C709 的第三方接管开关（默认空 = 不碰别人的预设）");
       const parsed = room.parseEngineBlock(block.join("\n"));
-      t.eq(Object.keys(parsed.config).length, 23, "配置键数（C524 +1；Q1-UI +1；C698 +1）");
+      t.eq(Object.keys(parsed.config).length, 24, "配置键数（C524 +1；Q1-UI +1；C698 +1；C709 +1）");
       t.eq(parsed.config.queryRecall, false, "queryRecall 解析成布尔 false（不是字符串）");
       t.eq(parsed.config.thresholdRatio, 0.45, "thresholdRatio 数值型");
       t.eq(parsed.config.firstFoldRatio, 0.3, "firstFoldRatio 数值型（0.30 → 0.3）");
       t.eq(parsed.config.summarizationProvider, "", "空字符串写成 ''");
+      t.eq(parsed.config.foreignPresets, "", "foreignPresets 默认空串（= 只接管官方四个）");
     });
   },
 
@@ -586,14 +595,14 @@ export const tests = {
     t.eq(deletedFacadeRepoRefs('await import(nodePath.join(SRC, "graph.mjs"));'), ["graph.mjs"], "join(SRC, *) 旧路径必须被检出");
   },
 
-  "A3-3：rooms 表的最终路径（每个房间 file === <id>.mjs 且都落在 src/rooms/；C444 起 22 个）"(t) {
+  "A3-3：rooms 表的最终路径（每个房间 file === <id>.mjs 且都落在 src/rooms/；C444 起 22 个；C709 +foreign-presets）"(t) {
     const bad = roomPathViolations();
     t.eq(bad, [], `房间最终路径违规：${bad.join("; ")}`);
     // 契约最终路径集合：11 个房间（顺序无关）
     t.eq(
       Object.keys(ROOMS).sort(),
-      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "zstd-log"],
-      "房间集合必须与契约 37 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
+      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "zstd-log"],
+      "房间集合必须与契约 38 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
     );
     // 判据自检
     t.eq(roomPathViolations({ world: { file: "worldx.mjs" } }), ["world: file=worldx.mjs（契约要求 world.mjs）"], "file 名不符必须被检出");

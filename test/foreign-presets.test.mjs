@@ -1,0 +1,248 @@
+/**
+ * foreign-presets.test.mjs —— 可选：接管第三方 preset 的压缩后端（1.21.0）
+ *
+ * 真机背景（2026-12-15）：`dsh-ops` 的 `presets/ops-ptc.patch.yml:85-86` 声明了
+ * `@deepseek-ai/dsh-compaction-basic`，用户在 `ops-ptc` 下跑到 131 轮 / 3103 步 / 27 万 token，
+ * 撞 `CONTEXT_WINDOW_EXCEEDED` —— 而随包 patch 只覆盖四个官方 preset，那个模式全程走原生压缩。
+ *
+ * 这里钉的是「开关怎么工作」，不是「压缩质量」：纯文本改写 + 落层选择 + 关掉能清干净。
+ * 不启动 DSH、不写真实 $DSH_HOME（全部用临时目录）。
+ */
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+import nodeOs from "node:os";
+
+import {
+  extractPresetBlocks,
+  hasNativeCompaction,
+  buildOverrideRow,
+  buildOverrideRows,
+  selectForeignPresets,
+  scanForeignPresetSources,
+  dedentLines,
+  swapCompaction,
+} from "../src/rooms/foreign-presets.mjs";
+import { planHomePatch, FOREIGN_MARKER, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
+
+/** 真实形状：`dsh-ops/presets/*.patch.yml` 那种 `- insert:` 内嵌 preset。 */
+const OPS_PATCH = [
+  "- insert:",
+  "    - id: preset-ops-ptc",
+  "      name: '@deepseek-ai/dsh-agent-preset'",
+  "      config:",
+  "        id: ops-ptc",
+  "        order: 6",
+  "        plugins:",
+  "          - id: persona",
+  "            name: '@deepseek-ai/dsh-persona'",
+  "          - id: tool-bash",
+  "            name: '@deepseek-ai/dsh-tool-bash'",
+  "            disabled: !!js process.platform === 'win32'",
+  "          - id: compaction",
+  "            name: cordis:group",
+  "            group: true",
+  "            isolate:",
+  "              compaction: true",
+  "            config:",
+  "              - id: compaction-basic",
+  "                name: '@deepseek-ai/dsh-compaction-basic'",
+  "              - id: command-compact",
+  "                name: '@deepseek-ai/dsh-command-compact'",
+  "",
+].join("\n");
+
+export const tests = {};
+
+tests["F1 认 insert 内嵌的 preset 块：顶层与 4 空格缩进两种形态都能抽出来"] = (t) => {
+  const blocks = extractPresetBlocks(OPS_PATCH);
+  t.eq(blocks.length, 1, "只应抽出一个块（insert 本身不是 preset 行）");
+  t.eq(blocks[0].id, "preset-ops-ptc", "顶层行 id");
+  t.eq(blocks[0].indent, 4, "缩进 4（insert 内部）");
+  t.includes(blocks[0].text, "id: ops-ptc", "块里带着 config 的 id");
+
+  const topLevel = ["- id: preset-standard", "  name: '@deepseek-ai/dsh-agent-preset'", "  config:", "    id: standard", ""].join("\n");
+  const second = extractPresetBlocks(topLevel);
+  t.eq(second.length, 1, "顶层形态也要认");
+  t.eq(second[0].indent, 0, "顶层缩进 0");
+};
+
+tests["F2 块只到自己的末尾：后面的兄弟行不许被吞进来"] = (t) => {
+  const text = [OPS_PATCH, "    - id: preset-other", "      config:", "        id: other", ""].join("\n");
+  const blocks = extractPresetBlocks(text);
+  t.eq(blocks.length, 2, "两个 preset 各块");
+  t.ok(!blocks[0].text.includes("preset-other"), "第一块不许含第二块");
+  t.ok(blocks[1].text.includes("preset-other"), "第二块正常");
+};
+
+tests["F3 只换 compaction 的两行，其它一个字节不动（!!js 表达式必须原样）"] = (t) => {
+  const blocks = extractPresetBlocks(OPS_PATCH);
+  const row = buildOverrideRow(blocks[0]);
+  t.ok(row !== null, "有 compaction-basic ⇒ 能生成覆盖行");
+  t.eq(row.id, "preset-ops-ptc", "id 保持");
+  t.ok(row.text.startsWith("- id: preset-ops-ptc"), "提升为顶层行（去掉 4 空格）");
+  t.includes(row.text, "- id: gokifu-compact", "压缩 id 已换");
+  t.includes(row.text, "name: 'dsh-gokifu-compact/engine'", "引擎名已换");
+  t.ok(!row.text.includes("@deepseek-ai/dsh-compaction-basic"), "原生压缩不再出现");
+  t.includes(row.text, "disabled: !!js process.platform === 'win32'", "!!js 表达式逐字保留（YAML round-trip 会毁掉它）");
+  t.includes(row.text, "id: command-compact", "同组的其它成员一个不动");
+  t.ok(!row.text.includes("thresholdChars"), "没有的键不会被凭空写出来");
+};
+
+tests["F4 已经是引擎的块不重复接管；没有原生压缩的块整条跳过"] = (t) => {
+  const already = OPS_PATCH.replace("- id: compaction-basic", "- id: gokifu-compact")
+    .replace("name: '@deepseek-ai/dsh-compaction-basic'", "name: 'dsh-gokifu-compact/engine'");
+  t.eq(buildOverrideRow(extractPresetBlocks(already)[0]), null, "已经是引擎 ⇒ null（幂等）");
+
+  const noCompaction = ["- id: preset-plain", "  config:", "    id: plain", "    plugins:", "      - id: persona", ""].join("\n");
+  t.eq(hasNativeCompaction(noCompaction), false, "没有 compaction-basic");
+  t.eq(buildOverrideRow(extractPresetBlocks(noCompaction)[0]), null, "没有可换的 ⇒ null");
+
+  const { rows, skipped } = buildOverrideRows([
+    { id: "preset-a", text: noCompaction },
+    { id: "preset-b", text: OPS_PATCH.slice(OPS_PATCH.indexOf("    - id: preset-ops-ptc")) },
+  ]);
+  t.eq(rows.length, 1, "只有一条能接管");
+  t.eq(skipped.length, 1, "另一条被跳过并记下原因");
+  t.includes(skipped[0].reason, "没有 compaction-basic", "原因说清楚");
+};
+
+tests["F5 dedent 只吃缩进、不吃内容；空行保持空"] = (t) => {
+  const input = ["    - id: x", "      config:", "", "        a: 1"].join("\n");
+  t.eq(dedentLines(input, 4), ["- id: x", "  config:", "", "    a: 1"].join("\n"), "每行去 4 空格");
+  t.eq(dedentLines("no-indent", 4), "no-indent", "没缩进的行原样");
+};
+
+tests["F6 swapCompaction 只在 id 与 name 相邻时动手（错位不猜）"] = (t) => {
+  const ok = ["  - id: compaction-basic", "    name: '@deepseek-ai/dsh-compaction-basic'"].join("\n");
+  t.ok(swapCompaction(ok) !== null, "相邻两行 ⇒ 换");
+  const misaligned = ["  - id: compaction-basic", "    config:", "      x: 1", "    name: '@deepseek-ai/dsh-compaction-basic'"].join("\n");
+  t.eq(swapCompaction(misaligned), null, "中间隔了别的东西 ⇒ 不猜，返回 null");
+};
+
+tests["F7 选择器：空=关、all=全、列表按 id 或后缀匹配、找不到要报出来"] = (t) => {
+  const sources = [
+    { id: "preset-ops-ptc", pkg: "dsh-ops", file: "a", text: "" },
+    { id: "preset-hub", pkg: "dsh-session-superagent", file: "b", text: "" },
+  ];
+  t.eq(selectForeignPresets("", sources).selected.length, 0, "空 ⇒ 关闭");
+  t.eq(selectForeignPresets("all", sources).selected.length, 2, "all ⇒ 全部");
+  t.eq(selectForeignPresets("preset-ops-ptc", sources).selected[0].id, "preset-ops-ptc", "全名匹配");
+  t.eq(selectForeignPresets("ops-ptc", sources).selected[0].id, "preset-ops-ptc", "省略 preset- 前缀也认");
+  const miss = selectForeignPresets("preset-nope,ops-ptc", sources);
+  t.eq(miss.selected.length, 1, "只选中找到的");
+  t.eq(miss.unknown, ["preset-nope"], "没找到的点名，不许静默");
+};
+
+tests["F8 扫描真的看 presets/ 子目录（dsh-ops 那种布局），并跳过官方与本包"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-"));
+  try {
+    const profile = nodePath.join(root, "desktop");
+    const mk = (pkg, file, text) => {
+      const dir = nodePath.join(profile, "node_modules", pkg);
+      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, file)), { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, file), text, "utf8");
+    };
+    mk("dsh-ops", "presets/ops-ptc.patch.yml", OPS_PATCH);
+    mk("dsh-session-superagent", "cordis.patch.yml", ["- insert:", "    - id: preset-hub", "      config:", "        id: hub", "        plugins:", "          - id: compaction-basic", "            name: '@deepseek-ai/dsh-compaction-basic'", ""].join("\n"));
+    // 官方四个之一（即使出现在别人包里也不该被当第三方）
+    mk("some-plugin", "presets/x.patch.yml", ["- insert:", "    - id: preset-standard", "      config:", "        id: standard", "        plugins:", "          - id: compaction-basic", "            name: '@deepseek-ai/dsh-compaction-basic'", ""].join("\n"));
+    // 本包自己
+    mk("dsh-gokifu-compact", "cordis.patch.yml", OPS_PATCH);
+
+    const found = scanForeignPresetSources(profile);
+    const ids = found.map((s) => s.id).sort();
+    t.eq(ids, ["preset-hub", "preset-ops-ptc"], "只收第三方且带原生压缩的（官方与本包都排除）");
+    t.eq(found.find((s) => s.id === "preset-ops-ptc")?.pkg, "dsh-ops", "记下来源包（doctor 要用）");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F9 落层：开启时写进 home 层托管段，且排在用户层之后（最后应用）"] = (t) => {
+  const profileText = "";
+  const homeText = "";
+  const foreignRows = [{ id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" }];
+  const plan = planHomePatch(profileText, homeText, { foreignRows });
+  t.ok(plan.needed, "需要写");
+  t.includes(plan.next, FOREIGN_MARKER, "有子标记");
+  t.includes(plan.next, "preset-ops-ptc", "有覆盖行");
+  t.eq(plan.ids, ["preset-ops-ptc"], "ids 报出来");
+  // 再次计算应当幂等
+  const again = planHomePatch(profileText, plan.next, { foreignRows });
+  t.eq(again.needed, false, "同样的输入不重复写");
+};
+
+tests["F10 关掉开关必须清干净（关了还生效比没开更糟）"] = (t) => {
+  const foreignRows = [{ id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" }];
+  const on = planHomePatch("", "", { foreignRows }).next;
+  const off = planHomePatch("", on, { foreignRows: [] });
+  t.ok(off.needed, "关掉后需要重写（清理）");
+  t.ok(!off.next.includes(FOREIGN_MARKER), "外来子段已清");
+  t.ok(!off.next.includes("preset-ops-ptc"), "覆盖行已清");
+
+  // 原本就有「自动登记」段时应一起清掉（此时用户层已不遮蔽，那段也多余）
+  const both = [MANAGED_MARKER, "- id: preset-standard", "  config:", "    id: standard"].join("\n");
+  const cleared = planHomePatch("", both, { foreignRows: [] });
+  t.eq(cleared.next.trim(), "", "托管段整段清空，不留下空壳标记");
+};
+
+tests["F11 两条路并存：自动登记与外来覆盖各有自己的标记，互不吞掉"] = (t) => {
+  const profileText = ["- id: preset-standard", "  name: '@deepseek-ai/dsh-agent-preset'", "  config:", "    id: standard", "    plugins:", "      - id: compaction-basic", "        name: '@deepseek-ai/dsh-compaction-basic'", ""].join("\n");
+  const foreignRows = [{ id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" }];
+  const plan = planHomePatch(profileText, "", { foreignRows });
+  t.includes(plan.next, MANAGED_MARKER, "自动登记段在");
+  t.includes(plan.next, FOREIGN_MARKER, "外来覆盖段也在");
+  t.ok(plan.next.indexOf(MANAGED_MARKER) < plan.next.indexOf(FOREIGN_MARKER), "自动登记在前、外来覆盖在后（顺序稳定）");
+  t.eq(plan.ids, ["preset-standard", "preset-ops-ptc"], "两批 id 都报");
+};
+
+tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并真的扫出覆盖行"] = async (t) => {
+  const ui = await import("../src/ui.mjs");
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-e2e-"));
+  try {
+    const profileDir = nodePath.join(root, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    // 用户层 patch：这就是用户手写 foreignPresets 最常落的位置（doctor 的「用户层遮蔽」说的就是它）
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "cordis.patch.yml"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: \"all\"", ""].join("\n"),
+      "utf8",
+    );
+    // 第三方包：preset 藏在 presets/ 子目录里
+    const opsDir = nodePath.join(profileDir, "node_modules", "dsh-ops", "presets");
+    nodeFs.mkdirSync(opsDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "从用户层 patch 读到配置（不是只扫 bundle）");
+    const plan = ui.planForeignRows(root, "desktop");
+    t.eq(plan.spec, "all", "spec 透出");
+    t.eq(plan.rows.length, 1, "扫到并接管了 ops-ptc");
+    t.eq(plan.rows[0].id, "preset-ops-ptc", "id 保持");
+    t.ok(plan.rows[0].text.includes("dsh-gokifu-compact/engine"), "换成了本引擎");
+
+    // 关掉时一条都不产出（默认路径零 IO 增量，也绝不越权）
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), "- id: x\n  config: {}\n", "utf8");
+    t.eq(ui.planForeignRows(root, "desktop").rows.length, 0, "配置为空 ⇒ 不接管任何第三方 preset");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F13 scoped 包也要扫到（@scope/name）：漏这一层等于所有 @scope 插件静默不接管"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-scope-"));
+  try {
+    const profile = nodePath.join(root, "desktop");
+    const mk = (full, file, text) => {
+      const dir = nodePath.join(profile, "node_modules", full);
+      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, file)), { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, file), text, "utf8");
+    };
+    mk("@someone/dsh-design-studio", "cordis.patch.yml", OPS_PATCH);
+    const found = scanForeignPresetSources(profile);
+    t.eq(found.length, 1, "scoped 包里的 preset 也要被扫到");
+    t.eq(found[0].pkg, "@someone/dsh-design-studio", "pkg 要带 scope 前缀（doctor 展示用）");
+    t.eq(found[0].id, "preset-ops-ptc", "id 正常抽出来");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

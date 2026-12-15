@@ -1,0 +1,271 @@
+/**
+ * foreign-presets.mjs —— 可选：把**第三方** agent preset 的压缩后端也换成棋谱（1.21.0）
+ *
+ * ── 为什么需要它 ────────────────────────────────────────────────────────────────────────
+ * 随包的 `cordis.patch.yml` 只覆盖四个**官方** preset（standard / PTC / 极简 / 创造），
+ * 因为第三方 preset 是别人的东西：强行覆盖属于越权，且对方升级后必然漂移。
+ *
+ * 但「不覆盖」不等于「没问题」。真机事故（2026-12-15）：`dsh-ops` 自带的 `ops-ptc` 在
+ * `presets/ops-ptc.patch.yml:85-86` 里声明了 `@deepseek-ai/dsh-compaction-basic`，
+ * 用户在那个模式下跑到 131 轮 / 3103 步 / 27 万 token，原生压缩没兜住 ⇒ 撞
+ * `CONTEXT_WINDOW_EXCEEDED`。而 doctor 的 C94 只扫包根的 `cordis.patch.yml`，连这条都没点名。
+ *
+ * 所以这里给一个**显式开关**：默认不碰，用户自己要求才接管。
+ *
+ * ── 为什么写到机器级层，而不是随包 patch ────────────────────────────────────────────────
+ * bundle patch 按 `package.json` 的 `dsh.profile.bundles` **数组顺序**应用，后面的赢。
+ * 本插件在 `dsh-ops` 之前，所以把 `preset-ops-ptc` 的覆盖写进我们自己的包里，会被
+ * `dsh-ops` 后应用的 `insert` 盖掉 —— 看起来写了，实际不生效。
+ * `$DSH_HOME/cordis.patch.yml`（机器级层）是宿主**最后**应用的一层，是唯一稳定的落点。
+ *
+ * ── 为什么全文照抄、只换两行 ───────────────────────────────────────────────────────────
+ * 同 `user-patch.mjs`：第三方 preset 里同样有 `!!js process.platform === 'win32'` 这类表达式，
+ * 一旦 YAML round-trip 就会退化成普通值，工具集跟着变。所以全程按行文本处理，
+ * 只把 `- id: compaction-basic` 与其紧邻的 `name:` 换成棋谱引擎，其它行一个字节不动。
+ *
+ * 代价：第三方升级后 preset 结构可能变。重跑一次 `--write`（或重启插件）即可重新对齐；
+ * 对齐失败时**整条跳过**而不是写半条 —— 半条 YAML 会让整份 home 层 patch 失效。
+ *
+ * 纯函数 + 一个扫描函数，便于单测（不写盘；写盘走 `user-patch.mjs` 的原子写法）。
+ */
+
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+
+/** 我们自己，永不扫描（否则会把自己的四个 preset 当成「第三方」）。 */
+const SELF_PACKAGE = "dsh-gokifu-compact";
+
+/** 随包已覆盖的四个官方 preset（顶层行 id）。 */
+export const OFFICIAL_PRESET_IDS = Object.freeze([
+  "preset-standard",
+  "preset-ptc",
+  "preset-minimal",
+  "preset-cordis",
+]);
+
+const LF = String.fromCharCode(10);
+
+/** 按行切（顺带吃掉 CR，Windows 上生成的文件可能是 CRLF）。 */
+export function splitLines(text) {
+  const CR = String.fromCharCode(13);
+  return String(text ?? "")
+    .split(LF)
+    .map((line) => (line.endsWith(CR) ? line.slice(0, -1) : line));
+}
+
+function trimStartLength(line) {
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  return i;
+}
+
+/**
+ * 从一个 patch 文本里抽出所有 `- id: preset-*` 块。
+ *
+ * 两种形态都要认：
+ *   · 顶层：`- id: preset-standard`（0 缩进，本插件与用户层用这种）；
+ *   · `insert` 内嵌：`    - id: preset-ops-ptc`（4 缩进，`dsh-ops` 用自己的 bundle patch 插新 preset 时用这种）。
+ *
+ * 块边界：从该行起，到**下一个缩进 ≤ 本行缩进、且以 `- ` 开头**的行之前。
+ * 空行不结束块（YAML 里块内可以有空行）。
+ *
+ * @returns {Array<{id:string, indent:number, text:string, lines:string[]}>}
+ */
+export function extractPresetBlocks(text) {
+  const lines = splitLines(text);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^(\s{0,4})- id:\s*(preset-[A-Za-z0-9._-]+)\s*$/.exec(lines[i]);
+    if (m === null) continue;
+    const indent = m[1].length;
+    let j = i + 1;
+    for (; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() === "") continue;
+      const lead = trimStartLength(line);
+      if (lead <= indent && line.trimStart().startsWith("- ")) break;
+      if (lead <= indent && /^[A-Za-z_#]/.test(line.trimStart())) {
+        // 回到更浅的普通键（例如 insert 之后的另一个顶层键）—— 块到此为止
+        if (lead < indent) break;
+      }
+    }
+    const blockLines = lines.slice(i, j);
+    out.push({ id: m[2], indent, lines: blockLines, text: blockLines.join(LF) });
+    i = j - 1;
+  }
+  return out;
+}
+
+/** 块里有没有声明原生压缩后端。 */
+export function hasNativeCompaction(blockText) {
+  return /^\s*- id:\s*compaction-basic\s*$/m.test(String(blockText ?? ""));
+}
+
+/** 块里是否已经是棋谱引擎。 */
+export function hasEngineCompaction(blockText) {
+  return String(blockText ?? "").includes("dsh-gokifu-compact/engine");
+}
+
+/**
+ * 在块里把 `compaction-basic` 换成棋谱引擎（找不到返回 null）。
+ * 只动紧邻的两行：`- id:` 与 `name:` —— 与 `user-patch.mjs` 的 `swapCompactionMember` 同规则。
+ */
+export function swapCompaction(blockText) {
+  const lines = splitLines(blockText);
+  let swapped = false;
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(lines[i]);
+    const nameLine = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/.exec(lines[i + 1]);
+    if (idLine === null || nameLine === null) continue;
+    lines[i] = `${idLine[1]}- id: gokifu-compact`;
+    lines[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'`;
+    swapped = true;
+  }
+  return swapped ? lines.join(LF) : null;
+}
+
+/** 去掉每行开头的 n 个空格（`insert` 里的块要提升为顶层行才能写进 home 层）。 */
+export function dedentLines(blockText, n) {
+  if (n <= 0) return blockText;
+  return splitLines(blockText)
+    .map((line) => (line.trim() === "" ? "" : line.slice(Math.min(n, trimStartLength(line)))))
+    .join(LF);
+}
+
+/**
+ * 把一个源块变成可以直接写进 home 层的**顶层** preset 行。
+ * @returns {{id:string, text:string} | null} 没有原生压缩后端（无需接管）时返回 null
+ */
+export function buildOverrideRow(block) {
+  if (block === undefined || block === null) return null;
+  if (!hasNativeCompaction(block.text) || hasEngineCompaction(block.text)) return null;
+  const dedented = dedentLines(block.text, block.indent);
+  const swapped = swapCompaction(dedented);
+  if (swapped === null) return null;
+  return { id: block.id, text: swapped };
+}
+
+/**
+ * 扫描一个 profile 里所有第三方 preset 源。
+ *
+ * 扫两处（真机两种都存在）：
+ *   · `node_modules/<pkg>/cordis.patch.yml`   —— 顶层 `- insert:` 里插 preset（`dsh-ops` 之外的多数写法）
+ *   · `node_modules/<pkg>/presets/*.patch.yml` —— 单独文件放 preset（`dsh-ops` 用这种）
+ *
+ * @param {string} profileDir
+ * @param {{skipPackages?:string[]}} [options]
+ * @returns {Array<{pkg:string, file:string, id:string, text:string}>}
+ */
+export function scanForeignPresetSources(profileDir, options = {}) {
+  const skip = new Set([SELF_PACKAGE, ...(options.skipPackages ?? [])]);
+  const official = new Set(OFFICIAL_PRESET_IDS);
+  const nm = nodePath.join(String(profileDir ?? ""), "node_modules");
+  const out = [];
+  let pkgs = [];
+  try {
+    pkgs = nodeFs.readdirSync(nm, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  /** 处理一个包目录（`pkgName` 是展示用的全名，scoped 包要带 `@scope/` 前缀）。 */
+  const scanPackage = (name, pkgDir) => {
+    const files = [];
+    const rootPatch = nodePath.join(pkgDir, "cordis.patch.yml");
+    if (nodeFs.existsSync(rootPatch)) files.push(rootPatch);
+    const presetsDir = nodePath.join(pkgDir, "presets");
+    try {
+      for (const f of nodeFs.readdirSync(presetsDir)) {
+        if (f.endsWith(".patch.yml") || f.endsWith(".yml")) files.push(nodePath.join(presetsDir, f));
+      }
+    } catch {
+      /* 没有 presets 目录是常态 */
+    }
+    for (const file of files) {
+      let text;
+      try {
+        text = nodeFs.readFileSync(file, "utf8");
+      } catch {
+        continue;
+      }
+      for (const block of extractPresetBlocks(text)) {
+        if (official.has(block.id)) continue;
+        if (!hasNativeCompaction(block.text)) continue;
+        out.push({ pkg: name, file, id: block.id, text: block.text });
+      }
+    }
+  };
+
+  for (const entry of pkgs) {
+    if (!entry.isDirectory()) continue;
+    const name = entry.name;
+    if (name.startsWith(".")) continue;
+    // scoped 包：`node_modules/@scope/name` —— 必须再下一层。漏了这一层就等于
+    // 「所有 @scope 的第三方插件都不被接管」，而且是静默的（目录读不到就当没有）。
+    if (name.startsWith("@")) {
+      const scopeDir = nodePath.join(nm, name);
+      let children = [];
+      try {
+        children = nodeFs.readdirSync(scopeDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const child of children) {
+        if (!child.isDirectory()) continue;
+        const full = `${name}/${child.name}`;
+        if (skip.has(full) || skip.has(child.name)) continue;
+        scanPackage(full, nodePath.join(scopeDir, child.name));
+      }
+      continue;
+    }
+    if (skip.has(name)) continue;
+    scanPackage(name, nodePath.join(nm, name));
+  }
+  return out;
+}
+
+/**
+ * 从扫描结果里按配置挑选要接管的 preset。
+ *
+ * `spec`：
+ *   · `""` / undefined —— 关闭（默认）；
+ *   · `"all"` —— 全部；
+ *   · `"preset-ops-ptc,preset-hub"` —— 只接管列出的（允许不带 `preset-` 前缀，按后缀匹配）。
+ *
+ * @returns {{selected:Array, unknown:string[]}} unknown = 用户点名但没找到的 id（给 doctor 用）
+ */
+export function selectForeignPresets(spec, sources) {
+  const list = Array.isArray(sources) ? sources : [];
+  const raw = String(spec ?? "").trim();
+  if (raw === "") return { selected: [], unknown: [] };
+  if (raw.toLowerCase() === "all") return { selected: list, unknown: [] };
+  const wanted = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+  const selected = [];
+  const unknown = [];
+  for (const want of wanted) {
+    const hit = list.find((s) => s.id === want || s.id === `preset-${want}`);
+    if (hit === undefined) unknown.push(want);
+    else if (!selected.includes(hit)) selected.push(hit);
+  }
+  return { selected, unknown };
+}
+
+/**
+ * 把选中的源编译成 home 层要追加的行（已换好引擎、已提升为顶层行）。
+ * @returns {{rows:Array<{id:string,text:string}>, skipped:Array<{id:string,reason:string}>}}
+ */
+export function buildOverrideRows(sources) {
+  const rows = [];
+  const skipped = [];
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const row = buildOverrideRow(source);
+    if (row === null) {
+      skipped.push({ id: source.id, reason: "没有 compaction-basic 可换（或已是引擎）" });
+      continue;
+    }
+    rows.push(row);
+  }
+  return { rows, skipped };
+}

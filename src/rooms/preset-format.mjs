@@ -122,6 +122,7 @@ export function engineBlock() {
     `    closeoutMinEvents: 40    # 尾巴至少这么多事件才补（太少不值得一次模型调用）`,
     `    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续`,
     `    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）`,
+    `    foreignPresets: ''        # 留空 = 只接管官方四个预设；\'all\' 或 id 列表（preset-ops-ptc,preset-hub）= 连别的插件的 preset 一起接管（写机器级 patch，重启生效）`,
   ];
 }
 
@@ -227,6 +228,7 @@ export const KEY_COMMENTS = {
   closeoutMinEvents: "收尾折叠的最小事件数",
   closeoutTimeoutMs: "收尾折叠硬超时（ms）",
   closeoutMaxFoldTokens: "分段收尾的单段输入上限（tokens）",
+  foreignPresets: "留空 = 只接管官方四个预设；all 或 id 列表 = 连第三方插件的 preset 一起接管（重启生效）",
   graphDir: "棋谱目录；留空 = <DSH_HOME>/chess-context",
   worldHashMaxFiles: "世界状态哈希最多 stat 多少文件",
 };

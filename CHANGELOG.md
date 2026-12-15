@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C709 | 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch |
 | C707 | 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类 |
 | C708 | 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的 |
 | C706 | 压力行整段删除：模型不再看见容量、阈值与占用百分比 |
@@ -642,6 +643,36 @@
 # 更新记录
 
 ## 未发布
+
+### C709 · 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch
+
+**截图里那个 `OPS (PTC)` 会话跑到 131 轮 / 3103 步 / 823M tok，两次撞 `CONTEXT_WINDOW_EXCEEDED`。查下去不是窗口太小，是那个模式根本没在折。**
+
+## 一、先定位：一次都没折过
+
+该会话的 `session.v4.jsonl.zstd` 首行写着 `"agentPreset":"ops-ptc"`；而这个会话在 `<DSH_HOME>/chess-context/sessions/` 下**没有目录** —— 棋谱一次都没落过，等于压缩引擎从未介入。再看 `dsh-ops/presets/ops-ptc.patch.yml:85-86`，它自己声明了 `- id: compaction-basic / name: '@deepseek-ai/dsh-compaction-basic'`。
+
+随包 patch 只覆盖四个官方 preset（标准 / PTC / 极简 / 创造）。第三方插件自带的 preset（`dsh-ops` 的 `ops-ptc`、`dsh-session-superagent` 的 `preset-hub` …）只要声明了自己的压缩后端，就整段绕开本插件 —— 而界面上「已接管 · 自动压缩开启」照样是绿的，因为那是按官方 preset 判的。
+
+## 二、为什么只能写机器级 patch
+
+bundle patch 按 `dsh.profile.bundles` 数组顺序应用，**后面的赢**。本插件排在 `dsh-ops` 之前，写进自己包里的 `cordis.patch.yml` 会被后应用的 `dsh-ops` 盖掉。宿主最后应用的一层是 `$DSH_HOME/cordis.patch.yml`（机器级），所以外来覆盖只能落在这里 —— 与「自动登记」同一层、同一段。
+
+## 三、为什么文本级改，不做 YAML round-trip
+
+preset 里有 `disabled: !!js process.platform === 'win32'` 这种表达式。任何 YAML 解析再 dump 的路径都会把它退化成普通字符串，等于悄悄改掉别人的行为。这里只做三件事：按缩进切出 preset 块、把 `- id: compaction-basic` 与紧邻的 `name: '@deepseek-ai/dsh-compaction-basic'` 换成引擎、整块去缩进提升为顶层行。**中间隔了别的东西就不猜**（`swapCompaction` 返回 null，整条跳过并记账）。
+
+## 四、幂等与「关掉必须清干净」
+
+`stripManagedSection` 靠 `MANAGED_MARKER` 整段重算，所以段头**恒为**它；`FOREIGN_MARKER` 只是段内子标记。第一版实现只在有外来行时写 `FOREIGN_MARKER`，结果只有外来行时没有段头 ⇒ 下一轮剥不掉旧段，段会一层层叠上去（F9 抓到的）。关掉 `foreignPresets` 后整段清掉 —— **关了还生效，比一开始没开更糟**（F10）。
+
+配置：`""`（默认，一个别人的 preset 都不碰）/ `all` / 逗号列表（可省略 `preset-` 前缀）。找不到的 id 点名报出来，不静默跳过。
+
+## 五、测试
+
+`test/foreign-presets.test.mjs` 13 条（F1–F13）：两种 preset 形态的抽取、块边界不吞兄弟行、只换两行且 `!!js` 逐字保留、已是引擎则幂等、错位不动手、选择器四种输入、真的扫 `presets/` 子目录并排除官方与本包、落层位置、关掉清理、两条路并存互不吞、配置写在用户层 patch 的端到端、以及 **scoped 包**（`node_modules/@scope/name`）。
+
+最后那条是被自己发现的：第一版只 `readdir` 了 `node_modules/` 一层，`@scope` 目录被当成一个包去读 —— 里面既没有 `cordis.patch.yml` 也没有 `presets/`，于是**静默跳过所有 scoped 第三方插件**。这类漏法在夹具里看不出来（夹具全是无 scope 的 `dsh-ops`），只有想到「第三方也可能 scoped」才会去补。
 
 ### C707 · 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类
 

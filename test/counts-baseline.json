@@ -1,5 +1,5 @@
 {
- "total": 2190,
+ "total": 2203,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -82,6 +82,7 @@
   "fold-protocol.test.mjs": 3,
   "fold-quality.test.mjs": 23,
   "fold-timeline.test.mjs": 6,
+  "foreign-presets.test.mjs": 13,
   "gap-coordinate-unit.test.mjs": 4,
   "gap-coordinate.test.mjs": 3,
   "gate.test.mjs": 5,
@@ -198,9 +199,9 @@
   "sanitize-anchor.test.mjs": 8,
   "scripts-inventory.test.mjs": 2,
   "selfloop.test.mjs": 1,
-  "session-log-layout.test.mjs": 4,
   "session-activity.test.mjs": 2,
   "session-label.test.mjs": 4,
+  "session-log-layout.test.mjs": 4,
   "session-scan.test.mjs": 7,
   "slash-merge.test.mjs": 7,
   "small-window-oom.test.mjs": 1,

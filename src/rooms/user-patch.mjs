@@ -36,6 +36,13 @@ export function isTestRuntime(argv1 = process.argv[1] ?? "") {
 /** home 层里我们托管的那一段的起始标记（每次重写这一段，其它内容原样保留）。 */
 export const MANAGED_MARKER = "# gokifu-compact: 自动登记（下次启动生效；勿手改这一段）";
 
+/**
+ * 托管段里的**子标记**：第三方 preset 的覆盖行（配置 `foreignPresets` 指定）。
+ * 与「自动登记」同属一个托管段（`stripManagedSection` 从这里整段重算），
+ * 但分开标记，doctor 与用户都能一眼看出这批行是「主动接管别人的 preset」而不是「自愈」。
+ */
+export const FOREIGN_MARKER = "# gokifu-compact: 第三方 preset 覆盖（配置 foreignPresets 指定；勿手改这一段）";
+
 const PRESET_ROW = /^- id:\s*(preset-[A-Za-z0-9._-]+)\s*$/;
 const COMPACTION_ID_LINE = /^(\s*)- id:\s*compaction-basic\s*$/;
 const COMPACTION_NAME_LINE = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/;
@@ -108,29 +115,45 @@ export function stripManagedSection(homeText) {
  * 计算 home 层应有的内容。
  * @param {string} profilePatchText 用户层 patch 原文
  * @param {string} homePatchText 现有 home 层 patch 原文（可空）
+ * @param {{foreignRows?: Array<{id:string,text:string}>}} [extra] 可选：第三方 preset 覆盖行
  * @returns {{needed:boolean, next:string, ids:string[]}}
  */
-export function planHomePatch(profilePatchText, homePatchText) {
+export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
+  const foreignRows = Array.isArray(extra?.foreignRows) ? extra.foreignRows : [];
   const base = stripManagedSection(homePatchText);
-  if (rows.length === 0) {
-    return { needed: false, next: homePatchText ?? "", ids: [] };
+  if (rows.length === 0 && foreignRows.length === 0) {
+    // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
+    // 这条同时管「用户层遮蔽恢复了」和「`foreignPresets` 被关掉」两种情况 ——
+    // 关了还生效，比一开始没开更糟。
+    const hadSection =
+      String(homePatchText ?? "").includes(MANAGED_MARKER) ||
+      String(homePatchText ?? "").includes(FOREIGN_MARKER);
+    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [] };
+    return { needed: base !== (homePatchText ?? ""), next: base, ids: [] };
   }
   const LF = String.fromCharCode(10);
-  const section = [MANAGED_MARKER, ...rows.map((row) => row.text)].join(LF);
+  // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
+  // 也必须先写段头，否则下一次计算剥不掉旧段 ⇒ 段会一层层叠上去（幂等破坏）。
+  const chunks = [MANAGED_MARKER, ...rows.map((row) => row.text)];
+  if (foreignRows.length > 0) {
+    chunks.push(FOREIGN_MARKER, ...foreignRows.map((row) => row.text));
+  }
+  const section = chunks.join(LF);
   // 空列表 `[]` 后面不能直接跟 `- id:`（会变成「一个 [] 元素 + 一个对象」，不是合法 entry list）。
   // 文件为空或只有 `[]` 时，整份写成我们的 section（它本身就是合法的 YAML entry list）。
   const baseIsEmptyList = base.trim() === "" || base.trim() === "[]";
   const next = baseIsEmptyList ? section + LF : base + LF + LF + section + LF;
-  return { needed: next !== (homePatchText ?? ""), next, ids: rows.map((row) => row.id) };
+  const ids = [...rows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
+  return { needed: next !== (homePatchText ?? ""), next, ids };
 }
 
 
 /**
  * 真正写盘：备份 → 写临时文件 → 原子替换。返回写入结果（不抛异常，退出钩子里必须静默）。
- * @param {{home:string, profile?:string, now?:number}} options
+ * @param {{home:string, profile?:string, now?:number, foreignRows?: Array<{id:string,text:string}>}} options
  */
-export function healHomePatch({ home, profile = "desktop", now = Date.now() } = {}) {
+export function healHomePatch({ home, profile = "desktop", now = Date.now(), foreignRows = [] } = {}) {
   try {
     if (typeof home !== "string" || home === "") return { wrote: false, reason: "no-home" };
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
@@ -138,7 +161,7 @@ export function healHomePatch({ home, profile = "desktop", now = Date.now() } = 
     if (!nodeFs.existsSync(profilePatch)) return { wrote: false, reason: "no-profile-patch" };
     const profileText = nodeFs.readFileSync(profilePatch, "utf8");
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const plan = planHomePatch(profileText, homeText);
+    const plan = planHomePatch(profileText, homeText, { foreignRows });
     if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
     if (homeText.trim() !== "") {
       try {

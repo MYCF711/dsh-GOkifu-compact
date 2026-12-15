@@ -3901,6 +3901,9 @@ function resolveChess(config) {
   }
   // 新开关独立于旧 autoBackfill golden：只有显式 true 才允许后台自动补折。
   out.autoArchiveBackfill = c.autoArchiveBackfill === true;
+  // ★ 1.21.0：第三方 preset 接管开关。**不进 RESOLVE_ORDER**（那张表与 golden 逐键同序绑定），
+  //   在这里单独收敛：只认字符串，trim 掉空白；空串 = 关闭（默认）。
+  out.foreignPresets = typeof c.foreignPresets === "string" ? c.foreignPresets.trim() : "";
   return out;
 }
 function routedTarget(session) {

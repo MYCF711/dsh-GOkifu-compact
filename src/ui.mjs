@@ -92,7 +92,8 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime } from "./rooms/user-patch.mjs";
+import { healHomePatch, planHomePatch, isTestRuntime, FOREIGN_MARKER } from "./rooms/user-patch.mjs";
+import { scanForeignPresetSources, selectForeignPresets, buildOverrideRows } from "./rooms/foreign-presets.mjs";
 
 /** 与 engine.mjs 的 Config 保持一致的默认值（页面用来显示「默认」）。 */
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
@@ -1482,6 +1483,50 @@ export function saveConfig(patch, options = {}) {
  * 退出时同步写一个小文件，不改运行中的树。下次启动即接管 —— 用户不需要跑任何命令。
  */
 let homePatchHealScheduled = false;
+/**
+ * 从 preset 文本里读 `foreignPresets`（配置在 preset 行的 config 块里）。
+ *
+ * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里只抓**同一行**的标量值，
+ * 抓不到就当关闭 —— 语义与引擎侧 `resolveChess` 一致（只认字符串、trim、空串=关）。
+ */
+export function readForeignPresetsSpec(home, profile = "desktop") {
+  // ① 用户层 patch 优先：手写配置最常落在这里（doctor 的「用户层 patch 遮蔽」说的就是它）。
+  //    ② 再扫 bundle 里的 preset（安装器 / make-preset 生成的那份）。
+  //    **不读机器级 `$DSH_HOME/cordis.patch.yml`**：那是本插件自己写的产物（覆盖行是从别人的
+  //    preset 整块抄来的），拿它当配置源会自举污染。
+  const texts = [];
+  const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
+  try {
+    if (nodeFs.existsSync(userPatch)) texts.push(nodeFs.readFileSync(userPatch, "utf8"));
+  } catch {
+    /* 读不到就当没有：开关保持关闭比炸掉启动好 */
+  }
+  try {
+    for (const file of findPresetFiles(home, profile)) texts.push(String(file?.text ?? ""));
+  } catch {
+    /* 同上 */
+  }
+  for (const text of texts) {
+    const m = /^\s*foreignPresets:\s*['"]?([^'"\n#]*?)['"]?\s*$/m.exec(text);
+    if (m !== null) return m[1].trim();
+  }
+  return "";
+}
+
+/**
+ * 按配置算出「第三方 preset 覆盖行」（已换好引擎、已提升为顶层行）。
+ * 扫描只在开关非空时发生 —— 默认路径零 IO 增量。
+ */
+export function planForeignRows(home, profile = "desktop") {
+  const spec = readForeignPresetsSpec(home, profile);
+  if (spec === "") return { spec, rows: [], unknown: [], skipped: [] };
+  const profileDir = nodePath.join(home, "profiles", profile);
+  const sources = scanForeignPresetSources(profileDir);
+  const { selected, unknown } = selectForeignPresets(spec, sources);
+  const { rows, skipped } = buildOverrideRows(selected);
+  return { spec, rows, unknown, skipped };
+}
+
 function scheduleHomePatchHeal(ctx) {
   if (homePatchHealScheduled) return;
   homePatchHealScheduled = true;
@@ -1491,21 +1536,31 @@ function scheduleHomePatchHeal(ctx) {
   const profile = String(process.env.DSH_PROFILE ?? "desktop");
   // 启动时先算一次：需要的话在日志里说清「下次启动生效」，其余情况完全安静。
   let pending = false;
+  /** 第三方 preset 覆盖行（exit 钩子里还要用，必须在这里声明）。 */
+  let foreignRows = [];
   try {
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const plan = planHomePatch(profileText, homeText);
+    const foreign = planForeignRows(home, profile);
+    foreignRows = foreign.rows;
+    const plan = planHomePatch(profileText, homeText, { foreignRows });
     pending = plan.needed;
     if (pending) {
-      ctx?.logger?.info?.(`[gokifu-compact] 用户层 patch 遮蔽了引擎（${plan.ids.join(", ")}）；已登记，退出后写入机器级 patch，下次启动生效`);
+      ctx?.logger?.info?.(`[gokifu-compact] 待写入机器级 patch（${plan.ids.join(", ")}）；退出后写入，下次启动生效`);
+    }
+    if (foreign.spec !== "") {
+      const parts = [`配置 foreignPresets=${foreign.spec}`, `接管 ${foreign.rows.length} 个第三方 preset`];
+      if (foreign.unknown.length > 0) parts.push(`找不到 ${foreign.unknown.join(", ")}`);
+      if (foreign.skipped.length > 0) parts.push(`跳过 ${foreign.skipped.map((s) => s.id).join(", ")}`);
+      ctx?.logger?.info?.(`[gokifu-compact] ${parts.join(" · ")}`);
     }
   } catch {
     pending = false;
   }
   process.once("exit", () => {
-    const result = healHomePatch({ home, profile });
+    const result = healHomePatch({ home, profile, foreignRows });
     if (result.wrote) {
       try {
         process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）

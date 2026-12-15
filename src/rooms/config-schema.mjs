@@ -39,7 +39,7 @@ export const FACT_GUARD_DEFAULT = false;
  */
 export const QUERY_RECALL_DEFAULT = false;
 
-/** 34 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
+/** 35 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
 export const SCHEMA = Object.freeze([
   // —— 与官方后端同名（语义一致，默认值不同）——
   {
@@ -157,11 +157,19 @@ export const SCHEMA = Object.freeze([
       "把机械召回的棋谱条目作为一段附在热清单前（条数与字符上限固定）；无锚点或无匹配时一段都不加。" +
       "关掉（不写或写 false）即恢复逐字不变的旧渲染",
   },
+  {
+    key: "foreignPresets",
+    type: "string",
+    default: "",
+    where: "preset",
+    label: "接管第三方预设的压缩后端",
+    desc: "留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）。填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层），**重启后生效**；第三方插件升级后重跑一次即可重新对齐",
+  },
 ]);
 
 const BY_KEY = new Map(SCHEMA.map((entry) => [entry.key, entry]));
 
-/** preset 里允许出现的 24 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
+/** preset 里允许出现的 25 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
 export const PRESET_KEYS = Object.freeze([
   "auto",
   "thresholdRatio",
@@ -187,6 +195,7 @@ export const PRESET_KEYS = Object.freeze([
   "closeoutMinEvents",
   "closeoutTimeoutMs",
   "closeoutMaxFoldTokens",
+  "foreignPresets",
 ]);
 
 /** 透传给官方基类的 11 个同名键。 */
@@ -248,6 +257,8 @@ const LABEL_ORDER = Object.freeze([
   "closeoutMaxFoldTokens",
   "summarizationProvider",
   "summarizationModel",
+  // ★ C709：接管第三方预设（默认空 = 不碰别人的预设）。面板可编辑、保存能写回。
+  "foreignPresets",
 ]);
 
 /** preset 可编辑键的中文名（UI 的 `FIELD_LABELS`）。 */
@@ -409,7 +420,11 @@ export function describeConfig(presetConfig = {}) {
  *
  * 变更纪律：只加不改。新增键追加到末尾；删除或重排键必须让版本号 +1 并同步发布说明。
  */
-export const CONFIG_SCHEMA_VERSION = 2;
+/**
+ * 配置面版本号（对外契约）。加键 = +1，删键/重排 = +1 并同步发布说明。
+ * C709：2 → 3（新增 `foreignPresets`，追加在末尾 —— 不改动既有键序）。
+ */
+export const CONFIG_SCHEMA_VERSION = 3;
 
 export function validatePatch(patch = {}) {
   const editable = new Set(Object.keys(configDefaults()));
