@@ -47,6 +47,9 @@ import { accumulateCacheUsage, createCacheUsage, summarizeCacheUsage } from "./c
 import { presetsWithCompaction } from "./install.mjs";
 import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
 import { planHomePatch } from "../src/rooms/user-patch.mjs";
+// ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
+//   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
+import { extractPresetBlocks, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -939,17 +942,7 @@ mark('节点文档一致');
         //   单独放在 `presets/*.patch.yml`（真机：`presets/ops-ptc.patch.yml:85-86` 声明了
         //   compaction-basic）。只扫包根会漏掉它 ⇒ 用户看 doctor 也不知情。
         const pkgDir = nodePath.join(profileDir, "node_modules", name);
-        const patchFiles = [];
-        const rootPatch = nodePath.join(pkgDir, "cordis.patch.yml");
-        if (nodeFs.existsSync(rootPatch)) patchFiles.push(rootPatch);
-        try {
-          for (const f of nodeFs.readdirSync(nodePath.join(pkgDir, "presets")).sort()) {
-            if (f.endsWith(".patch.yml") || f.endsWith(".yml")) patchFiles.push(nodePath.join(pkgDir, "presets", f));
-          }
-        } catch {
-          /* 没有 presets/ 目录是常态 */
-        }
-        for (const patch of patchFiles) {
+        for (const patch of listBundlePatchFiles(pkgDir)) {
           let text;
           try {
             text = nodeFs.readFileSync(patch, "utf8");
@@ -957,15 +950,10 @@ mark('节点文档一致');
             continue;
           }
           scanned += 1;
-          // 逐个 preset 块看：块内是否出现 `- id: compaction-basic`
-          // ★ preset 行可能缩进（第三方 patch 常放在 insert: 块里），所以允许前导空白
-          const ids = [...text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)].map((m) => ({ id: m[1], at: m.index }));
-          for (let i = 0; i < ids.length; i += 1) {
-            const end = i + 1 < ids.length ? ids[i + 1].at : text.length;
-            if (/- id:\s*compaction-basic/.test(text.slice(ids[i].at, end))) {
-              const label = `${name}:${ids[i].id}`;
-              if (!foreign.includes(label)) foreign.push(label);
-            }
+          for (const block of extractPresetBlocks(text)) {
+            if (!hasNativeCompaction(block.text)) continue;
+            const label = `${name}:${block.id}`;
+            if (!foreign.includes(label)) foreign.push(label);
           }
         }
       }

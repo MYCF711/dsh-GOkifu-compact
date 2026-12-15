@@ -146,6 +146,30 @@ export function buildOverrideRow(block) {
 }
 
 /**
+ * 一个 bundle 包里的全部 patch 文件：包根 `cordis.patch.yml` + `presets/*.patch.yml|*.yml`
+ * （`dsh-ops` 的布局把 preset 单独塞在 `presets/` 下）。doctor 的 C94 也读这一份清单，
+ * 避免两边各写一遍、其中一边漏掉 presets/。
+ * @param {string} pkgDir
+ * @returns {string[]} 排序稳定的绝对路径
+ */
+export function listBundlePatchFiles(pkgDir) {
+  const files = [];
+  const dir = String(pkgDir ?? "");
+  if (dir === "") return files;
+  const rootPatch = nodePath.join(dir, "cordis.patch.yml");
+  if (nodeFs.existsSync(rootPatch)) files.push(rootPatch);
+  const presetsDir = nodePath.join(dir, "presets");
+  try {
+    for (const f of nodeFs.readdirSync(presetsDir).sort()) {
+      if (f.endsWith(".patch.yml") || f.endsWith(".yml")) files.push(nodePath.join(presetsDir, f));
+    }
+  } catch {
+    /* 没有 presets 目录是常态 */
+  }
+  return files;
+}
+
+/**
  * 扫描一个 profile 里所有第三方 preset 源。
  *
  * 扫两处（真机两种都存在）：
@@ -169,18 +193,7 @@ export function scanForeignPresetSources(profileDir, options = {}) {
   }
   /** 处理一个包目录（`pkgName` 是展示用的全名，scoped 包要带 `@scope/` 前缀）。 */
   const scanPackage = (name, pkgDir) => {
-    const files = [];
-    const rootPatch = nodePath.join(pkgDir, "cordis.patch.yml");
-    if (nodeFs.existsSync(rootPatch)) files.push(rootPatch);
-    const presetsDir = nodePath.join(pkgDir, "presets");
-    try {
-      for (const f of nodeFs.readdirSync(presetsDir)) {
-        if (f.endsWith(".patch.yml") || f.endsWith(".yml")) files.push(nodePath.join(presetsDir, f));
-      }
-    } catch {
-      /* 没有 presets 目录是常态 */
-    }
-    for (const file of files) {
+    for (const file of listBundlePatchFiles(pkgDir)) {
       let text;
       try {
         text = nodeFs.readFileSync(file, "utf8");

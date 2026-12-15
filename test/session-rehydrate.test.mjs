@@ -328,3 +328,44 @@ tests["R8 日志里已经写了当前事件：seq 过滤保证只回放历史，
     clearFlushTimers(engine);
   });
 };
+
+tests["R9 本地日志缺失时退回宿主 session.snapshotEvents 快照回放（只取 seq < 当前）"] = async (t) => {
+  await withHome("r9", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "host-snapshot-only";
+    const ctx = makeCtx();
+    const infos = [];
+    ctx.logger.info = (m) => infos.push(String(m));
+    const calls = [];
+    const session = sessionStub(sid, 11);
+    session.snapshotEvents = (from, to) => {
+      calls.push([from, to]);
+      // 故意多给一条 seq=10（当前事件），验证 cutoff 过滤
+      return [...oldEvents(), userMessageEvent(10, "不该被回放")];
+    };
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    const g = engine.graphs.get(sid);
+    const users = nodeList(g).filter((n) => n.kind === "user");
+    t.eq(calls.join("|"), "0,10", "按 (0, cutoff) 向宿主取快照");
+    t.eq(users.map((n) => n.seq).join(","), "2,6,10", "快照补回历史两条，当前事件落一条");
+    t.eq(users[2].text, "当前问题", "seq=10 的快照条目不重复消费");
+    t.eq(infos.some((m) => m.includes("snapshotEvents") && m.includes("10 条")), true, "日志点名来源与条数");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R10 日志索引：按会话目录名精确建表，候选名去重且前缀不撞车"] = async (t) => {
+  const { buildSessionLogIndex, sessionDirNameKeys } = await import("../src/rooms/zstd-log.mjs");
+  await withHome("r10", async (home) => {
+    const f1 = writeLog(home, "abc", oldEvents(), { dirName: "abc" });
+    const f2 = writeLog(home, "abcd", oldEvents(), { dirName: "session-abcd" });
+    const idx = buildSessionLogIndex(home);
+    t.eq(idx.get("abc"), f1, "精确命中 abc 自己的日志");
+    t.eq(idx.get("session-abcd"), f2, "老前缀写法也进索引");
+    t.eq(idx.has("ab"), false, "前缀不能命中任何日志");
+    t.eq(sessionDirNameKeys("abc").join(","), "abc,session-abc", "无前缀 id 的两代候选");
+    t.eq(sessionDirNameKeys("session-abc").join(","), "session-abc,abc", "带前缀 id 也会试裸名且去重");
+    t.eq(sessionDirNameKeys("").length, 0, "空 id 不给候选");
+  });
+};

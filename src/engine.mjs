@@ -43,7 +43,7 @@ import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
 import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, toolDigestLine } from "./rooms/offline-fold.mjs";
-import { findSessionLog, listSessionLogs, readSessionEvents, streamSessionEvents } from "./rooms/zstd-log.mjs";
+import { findSessionLog, listSessionLogs, readSessionEvents, streamSessionEvents, buildSessionLogIndex, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
 import { annotateManualCompactError } from "./rooms/manual-compact.mjs";
@@ -730,15 +730,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const now = Date.now();
     const cached = this.sessionLogIndexCache.get(home);
     if (cached !== undefined && now - cached.at < 30_000) return cached.byDir;
-    const byDir = new Map();
+    let byDir;
     try {
-      for (const file of listSessionLogs(home)) {
-        // <home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd
-        const dirName = nodePath.basename(nodePath.dirname(file));
-        if (dirName !== "" && !byDir.has(dirName)) byDir.set(dirName, file);
-      }
+      byDir = buildSessionLogIndex(home);
     } catch {
-      /* 读不到 = 空索引，不影响主流程 */
+      byDir = new Map();
     }
     this.sessionLogIndexCache.set(home, { at: now, byDir });
     return byDir;
@@ -749,10 +745,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * @returns {string|null}
    */
   #findLocalSessionLog(session) {
-    const id = String(session?.id ?? "");
-    if (id === "") return null;
-    const bare = id.startsWith("session-") ? id.slice("session-".length) : id;
-    const keys = [...new Set([id, `session-${bare}`])];
+    const keys = sessionDirNameKeys(session?.id);
+    if (keys.length === 0) return null;
     for (const home of this.#historyHomes()) {
       const idx = this.#sessionLogIndex(home);
       for (const k of keys) {
@@ -761,6 +755,54 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
     }
     return null;
+  }
+
+  /**
+   * 本地日志找不到时的兜底：0.3 宿主 session 自带完整追加日志快照 `snapshotEvents(from, to)`。
+   * 不用两代都有的 `eventAt` 逐条取 —— 那在宿主的旧记录里可能夹着未广播的种子事件，且每次都要扫全段索引。
+   * @returns {Array<object>|null} 没有该接口 / 抛错时返回 null
+   */
+  #historyFromSnapshot(session, cutoff) {
+    if (typeof session?.snapshotEvents !== "function") return null;
+    try {
+      const arr = session.snapshotEvents(0, cutoff);
+      return Array.isArray(arr) ? arr : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把一批历史事件按 seq 顺序喂给 observeEvent。只吃 `seq < cutoff`；返回 `false` 时调用方应停止供给。
+   * 回放期把 `worldHashOf` 临时换成「触碰集合哈希」：真实 `hash()` 每个 step/end 要 stat 最多 200 个
+   * 文件，旧会话两三千个 step/end 就是几十万次 stat，同步卡住事件循环好几秒；集合哈希确定性、零 IO。
+   */
+  #replayHistoryIntoGraph(g, st, cutoff, feed) {
+    let replayed = 0;
+    let changed = 0;
+    const realWorldHashOf = st.worldHashOf;
+    st.worldHashOf = () => hashSet(Array.isArray(st.touched) ? st.touched : []);
+    const take = (event) => {
+      if (event === null || typeof event !== "object") return undefined;
+      // 文件头 `{type:"session",version,id…}` 没有 seq：不是事件，跳过。
+      const seq = Number(event.seq);
+      if (!Number.isFinite(seq)) return undefined;
+      // 日志按 seq 追加：碰到当前事件（或更晚）就停，后面的不用再读。
+      if (seq >= cutoff) return false;
+      replayed += 1;
+      try {
+        if (observeEvent(g, event, st).changed) changed += 1;
+      } catch {
+        /* 单条坏事件不毁整次回放 */
+      }
+      return undefined;
+    };
+    try {
+      feed(take);
+    } finally {
+      st.worldHashOf = realWorldHashOf;
+    }
+    return { replayed, changed };
   }
 
   /**
@@ -775,8 +817,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *     直接跳过 —— 正常重启绝不会重放。
    *   · **只回放 `seq < beforeSeq`**：触发补账的当前事件由 `session/event` 正常落账（日志里
    *     可能已经写了它——`seq` 过滤保证不重复计数）。
-   *   · **只读本地日志**：宿主接口（`snapshotEvents` / `eventAt`）在 0.2/0.3 两代并不对齐，
-   *     而 `session.v4.jsonl.zstd` 是两代共同的、完整的会话追加日志（含 compaction 前的旧事件）。
+   *   · **本地日志优先，宿主快照兜底**：`session.v4.jsonl.zstd` 是两代共同的、完整的会话追加日志
+   *     （含 compaction 前的旧事件），先读它；日志缺失时才用 0.3 宿主的 `session.snapshotEvents`
+   *     （0.2 没有该接口，所以不用 `eventAt` 逐条取）。
    *   · **单条坏事件吞掉**：一行 JSON 坏了只少一条边，回放继续。
    *   · 补完有变化立即 `#flush(full)` 落基线：大图不靠 1.2s 的 debounce 赌命。
    *
@@ -797,47 +840,35 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (Array.isArray(g.order) && g.order.length > 0) return empty;
       const cutoff = Math.floor(Number(beforeSeq));
       if (!Number.isFinite(cutoff) || cutoff <= 0) return empty;
+
       const logFile = this.#findLocalSessionLog(session);
-      if (logFile === null) return empty;
+      const snapshot = logFile === null ? this.#historyFromSnapshot(session, cutoff) : null;
+      if (logFile === null && (snapshot === null || snapshot.length === 0)) return empty;
+
       const t0 = Date.now();
       const beforeNodes = g.order.length;
       const beforeEdges = Object.keys(g.edges ?? {}).length;
-      let replayed = 0;
-      let changed = 0;
-      // ★ 回放期把 worldHashOf 换成「触碰集合哈希」：真实 hash() 每个 step/end 要 stat 最多 200 个文件，
-      //   旧会话两三千个 step/end ⇒ 几十万次 stat，同步卡住事件循环好几秒。集合哈希确定性、O(n) 且零 IO，
-      //   回放结束后立刻换回真函数（之后的新事件照旧走 stat 口径）。
-      const realWorldHashOf = st.worldHashOf;
-      st.worldHashOf = () => hashSet(Array.isArray(st.touched) ? st.touched : []);
-      try {
-        streamSessionEvents(logFile, (event) => {
-          if (event === null || typeof event !== "object") return;
-          // 文件头 `{type:"session",version,id…}` 没有 seq：不是事件，跳过。
-          const seq = Number(event.seq);
-          if (!Number.isFinite(seq)) return;
-          // 日志按 seq 追加：碰到当前事件（或更晚）就停，后面的不用读。
-          if (seq >= cutoff) return false;
-          replayed += 1;
-          try {
-            if (observeEvent(g, event, st).changed) changed += 1;
-          } catch {
-            /* 单条坏事件不毁整次回放 */
-          }
-          return undefined;
-        });
-      } finally {
-        st.worldHashOf = realWorldHashOf;
-      }
+      const { replayed, changed } =
+        logFile !== null
+          ? this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
+              streamSessionEvents(logFile, take);
+            })
+          : this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
+              for (const event of snapshot) {
+                if (take(event) === false) break;
+              }
+            });
       if (replayed > 0) {
         st.events = (Number(st.events) || 0) + replayed;
         const nodes = g.order.length - beforeNodes;
         const edges = Object.keys(g.edges ?? {}).length - beforeEdges;
+        const sourceLabel = logFile !== null ? "本地会话日志" : "宿主 session.snapshotEvents";
         this.ctx.logger?.info?.(
-          `chess-context: 接管旧会话，从本地会话日志回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
+          `chess-context: 接管旧会话，从${sourceLabel}回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
         );
         if (changed > 0) this.#flush(session, { full: true });
       }
-      return { replayed, changed, source: logFile };
+      return { replayed, changed, source: logFile ?? "session.snapshotEvents" };
     } catch (error) {
       this.ctx?.logger?.warn?.(`chess-context: 旧会话历史回放失败（不影响新事件落账）：${String(error)}`);
       return empty;

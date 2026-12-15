@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C713 | 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛 |
 | C712 | 接管旧会话时从本地完整会话记录回放并编入棋谱 |
 | C711 | `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字） |
 | C710 | doctor 的 C94 也扫第三方 preset 子目录 `presets/*.patch.yml` |
@@ -646,6 +647,17 @@
 # 更新记录
 
 ## 未发布
+
+### C713 · 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛
+
+**PR 提交前把 1.21.0 新增代码过了一遍重复实现与热路径，功能只增不减（回放兜底 + 目录名兼容），行为与既有测试保持一致。**
+
+- **zstd-log 单一解析路径**：抽出 `zstdFrameStarts(buf)` 供 `decodeMultiFrameZstd` 与 `streamSessionEvents` 共用；`readSessionEvents` 改为收集 `streamSessionEvents` 的回调结果，不再维护「整份解压 + split + parse」的第二套实现；新增导出 `sessionDirNameKeys(id)`（`<id>` / `session-<id>` / 去前缀裸名，去重）与 `buildSessionLogIndex(home)`（按会话目录名精确建索引，避免 `findSessionLog` 的 `includes` 前缀撞车）。
+- **engine 回放核心收敛**：`#sessionLogIndex` 直接复用 `buildSessionLogIndex`，`#findLocalSessionLog` 复用 `sessionDirNameKeys`；回放循环抽成 `#replayHistoryIntoGraph(g, st, cutoff, feed)`（同一份 `seq` 过滤 + `observeEvent` + 回放期零 IO 哈希），本地日志与快照两条来源共用。**功能增强**：本地会话日志缺失时退回 0.3 宿主的 `session.snapshotEvents(0, cutoff)` 快照回放（0.2 没有该接口，仍不用 `eventAt`）；日志/快照都缺则安静跳过。
+- **doctor C94 去重**：`foreign-presets.mjs` 导出 `listBundlePatchFiles(pkgDir)`（包根 `cordis.patch.yml` + `presets/*.patch.yml|*.yml` 稳定排序），`scanForeignPresetSources` 与 doctor 的 C94 共用；C94 改用 `extractPresetBlocks` + `hasNativeCompaction`，不再自己写一套正则（`dsh-ops` 子目录夹具照旧命中）。
+- **UI 读配置少读盘**：`readForeignPresetsSpec` 先只读用户层 patch，命中 `foreignPresets` 立即返回，不再无条件把 `findPresetFiles` 的全部 preset 文本读进数组；抽 `matchForeignPresetsSpec` 统一标量抓取。
+- **link-path 判据收敛**：tarball 扩展名收敛为 `TARBALL_RE` 常量，`packageNameHint` 分支化简，不改变原有失败文案。
+- **测试**：`test/session-rehydrate.test.mjs` 加 R9（无本地日志时用宿主 `snapshotEvents` 回放，验证 cutoff 过滤与日志来源）与 R10（日志索引精确匹配、前缀不撞车、目录名候选去重）；基线 `session-rehydrate` 8→10，总数 2212→2214。全量 **2616 passed / 25 skipped / 6 failed**（6 条 Linux 平台性既有失败）。
 
 ### C712 · 接管旧会话时从本地完整会话记录回放并编入棋谱
 

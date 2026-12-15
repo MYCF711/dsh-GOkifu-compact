@@ -1,5 +1,5 @@
 {
- "total": 2212,
+ "total": 2214,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -258,7 +258,7 @@
   "weak-success.test.mjs": 22,
   "worldhash.test.mjs": 0,
   "ws-install.test.mjs": 20,
-  "session-rehydrate.test.mjs": 8
+  "session-rehydrate.test.mjs": 10
  },
  "passed": 2608,
  "passedAt": "2026-12-01T05:53:17.155Z"

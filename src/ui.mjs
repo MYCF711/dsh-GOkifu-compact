@@ -1489,26 +1489,37 @@ let homePatchHealScheduled = false;
  * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里只抓**同一行**的标量值，
  * 抓不到就当关闭 —— 语义与引擎侧 `resolveChess` 一致（只认字符串、trim、空串=关）。
  */
+const FOREIGN_PRESETS_RE = /^\s*foreignPresets:\s*['"]?([^'"\n#]*?)['"]?\s*$/m;
+
+/** 从任一 patch/preset 文本抓 `foreignPresets` 标量（抓不到返回 null）。 */
+function matchForeignPresetsSpec(text) {
+  const m = FOREIGN_PRESETS_RE.exec(String(text ?? ""));
+  return m === null ? null : m[1].trim();
+}
+
 export function readForeignPresetsSpec(home, profile = "desktop") {
   // ① 用户层 patch 优先：手写配置最常落在这里（doctor 的「用户层 patch 遮蔽」说的就是它）。
-  //    ② 再扫 bundle 里的 preset（安装器 / make-preset 生成的那份）。
+  //    ★ 命中就不再看 preset —— 之前先把 findPresetFiles 全读进数组，等于每次启动都白扫一遍
+  //    bundle 里的 preset 文本（小文件但几十个），而用户层有配置时根本用不上。
+  // ② 用户层没写才扫 bundle 里的 preset（安装器 / make-preset 生成的那份）。
   //    **不读机器级 `$DSH_HOME/cordis.patch.yml`**：那是本插件自己写的产物（覆盖行是从别人的
   //    preset 整块抄来的），拿它当配置源会自举污染。
-  const texts = [];
-  const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
   try {
-    if (nodeFs.existsSync(userPatch)) texts.push(nodeFs.readFileSync(userPatch, "utf8"));
+    const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
+    if (nodeFs.existsSync(userPatch)) {
+      const hit = matchForeignPresetsSpec(nodeFs.readFileSync(userPatch, "utf8"));
+      if (hit !== null) return hit;
+    }
   } catch {
     /* 读不到就当没有：开关保持关闭比炸掉启动好 */
   }
   try {
-    for (const file of findPresetFiles(home, profile)) texts.push(String(file?.text ?? ""));
+    for (const file of findPresetFiles(home, profile)) {
+      const hit = matchForeignPresetsSpec(file?.text);
+      if (hit !== null) return hit;
+    }
   } catch {
     /* 同上 */
-  }
-  for (const text of texts) {
-    const m = /^\s*foreignPresets:\s*['"]?([^'"\n#]*?)['"]?\s*$/m.exec(text);
-    if (m !== null) return m[1].trim();
   }
   return "";
 }

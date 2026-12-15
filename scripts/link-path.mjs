@@ -24,6 +24,8 @@ const WIN = process.platform === "win32";
 
 /** `link:` / `file:` 前缀（pnpm 的两种本地协议；`portal:` 语义不同，不收）。 */
 const LOCAL_SPEC_RE = /^(link|file):(.*)$/i;
+/** 本地 tarball 依赖（`file:.../pkg.tgz` / `.tar.gz`）—— 目标可以是普通文件而不是目录。 */
+const TARBALL_RE = /\.(tgz|tar\.gz)$/i;
 
 /**
  * 把一条依赖规格拆成「协议 + 路径文本」。
@@ -177,7 +179,7 @@ export function inspectSpec(spec, baseDir) {
       //   pnpm 把 tarball 解进 `node_modules/<pkg>/`（真目录，不在 profile 外）。旧判据要求
       //   「目标必须是目录」⇒ 把每个用 tgz 装的人都报成「依赖解析到的不是目录」（doctor 唯一红字）。
       //   这里认成「包文件」，其余判据（包名 / 指向一致性）改看 node_modules 那一侧。
-      isTarball = st.isFile() && /\.(tgz|tar\.gz)$/i.test(real);
+      isTarball = st.isFile() && TARBALL_RE.test(real);
     } catch {
       isDirectory = false;
       isTarball = false;
@@ -253,7 +255,7 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
   const specPackageNameHint = local && !specIsTarball && specPackageName === null && spec.target.isDirectory
     ? describePackageNameFailure(spec.target.realPath)
     : null;
-  const packageNameHint = local ? (specIsTarball ? linkedPackageNameHint : specPackageNameHint) : linkedPackageNameHint;
+  const packageNameHint = local && !specIsTarball ? specPackageNameHint : linkedPackageNameHint;
   const packageMatches = specPackageName === pkgName;
   const linkConsistent = local
     ? specIsTarball

@@ -12,6 +12,20 @@ import path from "node:path";
 /** zstd 帧 magic（小端 u32 = 0xFD2FB528）。 */
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
 
+/** 多帧 zstd 里每一帧的起始偏移（C463：`Buffer.indexOf` 找 magic，不要逐字节 for）。 */
+function zstdFrameStarts(b) {
+  const magic = Buffer.from(ZSTD_MAGIC);
+  const starts = [];
+  let from = 0;
+  for (;;) {
+    const at = b.indexOf(magic, from);
+    if (at < 0) break;
+    starts.push(at);
+    from = at + magic.length;
+  }
+  return starts;
+}
+
 /**
  * 把多帧 zstd 拆成逐帧解压后的文本。
  *
@@ -23,16 +37,7 @@ const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
  */
 export function decodeMultiFrameZstd(buf) {
   const b = buf;
-  const starts = [];
-  // ★ C463：用 Buffer.indexOf 找 magic，不要逐字节 for（35MB 文件 = 3500 万次 JS 迭代）
-  const magic = Buffer.from(ZSTD_MAGIC);
-  let from = 0;
-  for (;;) {
-    const at = b.indexOf(magic, from);
-    if (at < 0) break;
-    starts.push(at);
-    from = at + magic.length;
-  }
+  const starts = zstdFrameStarts(b);
   const parts = [];
   let okFrames = 0;
   for (let k = 0; k < starts.length; k += 1) {
@@ -82,6 +87,36 @@ export function listSessionLogs(home) {
   return out;
 }
 
+/**
+ * ★ 1.21.0：会话目录名的**两代写法**候选。
+ * 0.3 JSONL 布局是 `<home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd`，
+ * 目录名 = `encodeSegment(id)`（UUID 字符原样）；老 id 策略还会多一层 `session-` 前缀。
+ * @param {string} sessionId
+ * @returns {string[]}
+ */
+export function sessionDirNameKeys(sessionId) {
+  const id = String(sessionId ?? "");
+  if (id === "") return [];
+  const bare = id.startsWith("session-") ? id.slice("session-".length) : id;
+  return [...new Set([id, `session-${bare}`, bare].filter(Boolean))];
+}
+
+/**
+ * ★ 1.21.0：扫一遍 `<home>/sessions/`，建「会话目录名 → `*.zstd` 日志路径」索引。
+ * 精确按目录名匹配（不用 `findSessionLog` 的 `path.includes(id)`：那是全树遍历 + 前缀撞车）。
+ * @param {string} home DSH_HOME
+ * @returns {Map<string,string>}
+ */
+export function buildSessionLogIndex(home) {
+  const byDir = new Map();
+  for (const file of listSessionLogs(home)) {
+    // <home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd
+    const dirName = path.basename(path.dirname(file));
+    if (dirName !== "" && !byDir.has(dirName)) byDir.set(dirName, file);
+  }
+  return byDir;
+}
+
 export function findSessionLog(home, sessionId) {
   const want = String(sessionId ?? "");
   if (want === "") return null;
@@ -125,15 +160,7 @@ export function streamSessionEvents(logFile, onEvent) {
   } catch {
     return out;
   }
-  const magic = Buffer.from(ZSTD_MAGIC);
-  const starts = [];
-  let from = 0;
-  for (;;) {
-    const at = buf.indexOf(magic, from);
-    if (at < 0) break;
-    starts.push(at);
-    from = at + magic.length;
-  }
+  const starts = zstdFrameStarts(buf);
   out.frames = starts.length;
   let carry = "";
   const feed = (line) => {
@@ -181,24 +208,14 @@ export function streamSessionEvents(logFile, onEvent) {
 
 /**
  * 读会话日志 → 事件数组（坏行跳过；读不到就是空数组，调用方自己判断）。
+ * 与 `streamSessionEvents` 共用同一套解帧 / 切行 / 解析逻辑（1.21.0 起不再各写一份）。
  * @param {string} logFile
  * @returns {Array<object>}
  */
 export function readSessionEvents(logFile) {
-  let text;
-  try {
-    text = decodeMultiFrameZstd(fs.readFileSync(logFile)).text;
-  } catch {
-    return [];
-  }
   const out = [];
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
-    try {
-      out.push(JSON.parse(line));
-    } catch {
-      /* 坏行跳过 */
-    }
-  }
+  streamSessionEvents(logFile, (event) => {
+    out.push(event);
+  });
   return out;
 }
