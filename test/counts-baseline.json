@@ -1,5 +1,5 @@
 {
- "total": 2188,
+ "total": 2190,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -14,7 +14,7 @@
   "auto-backfill-switch.test.mjs": 4,
   "axiom-fact-integration.test.mjs": 9,
   "axiom-shadow.test.mjs": 24,
-  "backfill-button.test.mjs": 11,
+  "backfill-button.test.mjs": 13,
   "backfill-e2e.test.mjs": 1,
   "backfill-forecast.test.mjs": 9,
   "backfill-idle.test.mjs": 9,

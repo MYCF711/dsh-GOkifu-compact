@@ -73,10 +73,34 @@ function summaryResult(text = `## 目标\n- 归档补折\n\n## 已建立事实\n
   return { stopReason: "completed", structured: { text } };
 }
 
+/**
+ * 假宿主按**真实形状**造：`0.2.2-rc.2` 与 `0.3.0-rc.1` 的 `SubagentService`
+ * 都没有 `list()`，注册表是类字段 `providers: Map<string, provider>`；
+ * `startActivation(spec)` 从**顶层**取 `parent` / `prompt` / `outputSchema`。
+ *
+ * 早先这个 fixture 给了 `list: () => ["spawn"]` 且 `startActivation` 只把 spec 存起来，
+ * 于是「枚举不到后端」「spec 多包了一层 request」两个真缺口都被它盖住 ——
+ * 用户点按钮才看见「宿主没有可用的子代理后端」。这里按宿主真会做的事校验一遍。
+ */
 function runtimeFixture(calls, result = summaryResult()) {
+  const providers = new Map([
+    ["spawn", { name: "spawn", continuable: false }],
+    ["fork", { name: "fork", continuable: false }],
+  ]);
   return {
-    list: () => ["spawn"],
+    providers,
+    getProvider(name) {
+      return providers.get(name);
+    },
     async startActivation(spec) {
+      // 宿主侧的同款取值：`manager.startExternal` 里 `const { delivery, name, parent } = spec`，
+      // 随后 `agents.get(spec.parent.id)` 必须对得上同一个活对象。
+      if (spec === null || typeof spec !== "object") throw new Error("startActivation: spec 不是对象");
+      if (typeof spec.provider !== "string" || spec.provider === "") throw new Error("startActivation: spec.provider 缺失");
+      if (spec.parent === null || typeof spec.parent !== "object") throw new Error("startActivation: spec.parent 缺失（宿主从顶层取，不读 spec.request）");
+      if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new Error("startActivation: spec.prompt 缺失");
+      if (spec.outputSchema === undefined) throw new Error("startActivation: spec.outputSchema 缺失");
+      if (spec.request !== undefined) throw new Error("startActivation: spec.request 是旧形状，宿主不读它");
       calls.push(spec);
       return { childId: "session-child-backfill", result: Promise.resolve(result), dispose: async () => {} };
     },
@@ -235,9 +259,9 @@ tests["② 子代理直接生成真实离线 prompt；免费路由与落盘 fold
     t.eq(report.segments, 1);
     t.eq(calls.length, 1, "一次点击只能 startActivation 一次");
     t.eq(calls[0].delivery, "caller");
-    t.eq(calls[0].request.agentOptions.provider, "free-provider");
-    t.eq(calls[0].request.agentOptions.model, "free-model");
-    const prompt = calls[0].request.prompt[0].text;
+    t.eq(calls[0].agentOptions.provider, "free-provider");
+    t.eq(calls[0].agentOptions.model, "free-model");
+    const prompt = calls[0].prompt[0].text;
     t.includes(prompt, "goal-debt", "子代理必须拿到真实离线折叠 prompt，不是 CLI 任务书");
     t.includes(prompt, "全是待压缩数据", "归档内容不得变成子代理的新任务");
     t.includes(prompt, "不读写文件", "摘要子代理不得借工具执行归档里的行动请求");
@@ -259,8 +283,8 @@ tests["③ 留空固定父 agent 当前路由到本次子代理，不改全局 s
     t.eq(report.inheritedRoute, true);
     t.eq(report.provider, "current-provider");
     t.eq(report.model, "current-model");
-    t.eq(calls[0].request.agentOptions.provider, "current-provider");
-    t.eq(calls[0].request.agentOptions.model, "current-model");
+    t.eq(calls[0].agentOptions.provider, "current-provider");
+    t.eq(calls[0].agentOptions.model, "current-model");
     t.eq(diskMarks(home, "debt")[0].route, { provider: "current-provider", model: "current-model" });
     t.eq(engine.chess.summarizationProvider, "saved-provider", "按钮不得改写已保存 provider");
     t.eq(engine.chess.summarizationModel, "saved-model", "按钮不得改写已保存 model");
@@ -485,9 +509,53 @@ tests["⑪ 生产服务发现优先使用 registry 中同一个最近活跃 pare
     const report = await engine.runBackfillSubagentOnce({});
     t.eq(report.ok, true, report.error);
     t.eq(calls.length, 1);
-    t.eq(calls[0].request.parent === parent, true, "startActivation 必须收到 registry 中的同一个对象");
-    t.eq(calls[0].request.parent === other, false, "不得退回其它 root 的路由");
-    t.eq(calls[0].request.agentOptions.provider, "current-provider");
-    t.eq(calls[0].request.agentOptions.model, "current-model");
+    t.eq(calls[0].parent === parent, true, "startActivation 必须收到 registry 中的同一个对象");
+    t.eq(calls[0].parent === other, false, "不得退回其它 root 的路由");
+    t.eq(calls[0].agentOptions.provider, "current-provider");
+    t.eq(calls[0].agentOptions.model, "current-model");
+  });
+};
+
+tests["⑫ 后端枚举按宿主真实形状：服务没有 list()，注册表是 providers Map"] = async (t) => {
+  const { mod } = await load();
+  const { listSubagentBackends } = mod;
+
+  // 真实形状（0.2.2-rc.2 / 0.3.0-rc.1 都长这样）：没有 list，只有 providers。
+  // 只认 list 的实现会返回 []，按钮于是恒报「没有可用的子代理后端」。
+  const real = { providers: new Map([["spawn", {}], ["fork", {}]]), getProvider: (n) => (n === "spawn" ? {} : undefined) };
+  t.eq(listSubagentBackends(real).join(","), "spawn,fork", "必须从 providers 注册表读出后端名");
+
+  // 将来宿主补上 list() 就用它，不多依赖内部字段。
+  t.eq(listSubagentBackends({ list: () => ["spawn"], providers: new Map([["fork", {}]]) }).join(","), "spawn", "list() 存在时优先");
+
+  // list() 抛错或返回非字符串，不许把它当「没有后端」，要落到下一路。
+  t.eq(listSubagentBackends({ list: () => { throw new Error("boom"); }, providers: new Map([["fork", {}]]) }).join(","), "fork", "list 坏掉要降级而不是归零");
+  t.eq(listSubagentBackends({ list: () => [{ name: "spawn" }], getProvider: (n) => (n === "fork" ? {} : undefined) }).join(","), "fork", "list 返回对象数组时不许直接当名字用");
+
+  // 连注册表字段都改名了，还能靠 getProvider 探到已知名。
+  t.eq(listSubagentBackends({ getProvider: (n) => (n === "spawn" ? {} : undefined) }).join(","), "spawn", "getProvider 兜底");
+
+  // 什么都没有就是空，调用方负责报错；不许在这里编一个后端出来。
+  t.eq(listSubagentBackends({}).length, 0);
+  t.eq(listSubagentBackends(null).length, 0);
+};
+
+tests["⑬ 派发 spec 必须是扁平的：宿主从顶层取 parent/prompt/outputSchema"] = async (t) => {
+  await withFixture("gokifu-backfill-flat-spec-", async ({ engine }) => {
+    const calls = [];
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(report.ok, true, report.error);
+    t.eq(calls.length, 1);
+    const spec = calls[0];
+    // runtimeFixture 的 startActivation 已经按宿主语义读过一遍；这里再把形状写死一次，
+    // 让「多包一层 request」在测试名上就看得见，而不是等用户点按钮才发现。
+    t.eq(spec.request, undefined, "不许再出现 spec.request 这层包装");
+    t.eq(typeof spec.provider, "string", "provider 在顶层");
+    t.eq(typeof spec.label, "string", "label 在顶层");
+    t.eq(spec.delivery, "caller", "delivery 在顶层");
+    t.eq(spec.parent === undefined, false, "parent 在顶层");
+    t.eq(Array.isArray(spec.prompt), true, "prompt 在顶层");
+    t.eq(spec.outputSchema?.type, "object", "outputSchema 在顶层（宿主用它校验 structured 回传）");
+    t.eq(spec.agentOptions?.provider, "current-provider", "agentOptions 在顶层");
   });
 };

@@ -2,6 +2,8 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C707 | 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类 |
+| C708 | 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的 |
 | C706 | 压力行整段删除：模型不再看见容量、阈值与占用百分比 |
 | C705 | 不让模型看见容量与预算：清掉 AGENTS 里的阈值说明与热清单里的 budget 泄漏 |
 | C704 | 既定策略：旧会话不补档，从新会话生效 |
@@ -638,6 +640,77 @@
 <!-- C-INDEX:END -->
 
 # 更新记录
+
+## 未发布
+
+### C707 · 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类
+
+**上一版把 `engines.dsh` 从 `^0.2.0-rc.2` 抬到 `^0.3.0-rc.1`，等于把 0.2 用户关在门外。caret 不跨界：`^0.2.0-rc.2` 的上界是 `<0.3.0-0`，`0.3.0-rc.1` 落在窗口外。**
+
+## 一、并集，不是一个点
+
+`engines.dsh` 与 4 条 `@deepseek-ai/dsh-*` peer 改为 `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`，`schemastery` 为 `^3.18.4 || ^3.20.0`。
+
+## 二、让「一份包两代可用」成立的是注入面
+
+| 宿主 | `BasicCompactionEngine.inject` |
+|---|---|
+| `0.2.2-rc.2` | `["llm","tokenMeter","sessions"]` |
+| `0.3.0-rc.1` | `[…前三项, "sessionProjections"]` |
+
+差异在父类里，所以子类 `static inject = [...BasicCompactionEngine.inject]` 即可 —— 这个值**运行时从实际装的父类读**，在 0.2 上只声明三项，不会多要一个不存在的服务。不必判断版本、不必双引擎类；把 default export 改成容器对象也不走（测试里几十处 `new Engine(...)` 会全崩）。
+
+## 三、安装自检也要跟上
+
+`test/verify-install.mjs` 的 `satisfies` / `rangeLowerBound` 原来只认 `^a.b.c` 与精确版，遇到并集报「不是本判定支持的范围写法」—— 也就是**它会把正确的声明判成坏的**，改完 `package.json` 后 `npm run verify` 立刻红。现在认 `>=` / `>` / `<=` / `<` 与 `||`，caret 语义（含 0.x 抬起规则与 `-0` 上界）原样保留，并集下界取各段最小值 —— 这样 `engines.dsh` 的下界 `0.2.0-rc.2` 落在每条 peer 的并集内，「两处闸门口径一致」才判得对。项目零依赖不引 `semver`，这份自己写的子集由 H1b 的 7 条断言守边界。判据只留一份：`host-baseline` 直接 import 它，不再各留一套。
+
+## 四、验证
+
+```
+同一份 tgz：
+  0.2.2-rc.2   安装通过（改前是拒装）、build.json / ui-route.json 都写出、日志零 inject
+  0.3.0-rc.1   同上
+node test/run.mjs   → 2592 passed / 25 skipped / 6 failed（6 条均为 Linux 平台性用例，与改前逐条相同）
+```
+
+代价写在 PR #74 里，三条：声明面大于实测面（只实测两个点）；注入面从此跟随父类漂（若某代把**可选**服务也列进 `inject`，照抄会把可选变必需）；依赖父类确实声明该静态字段。
+
+### C708 · 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的
+
+**截图里的红字「失败：宿主没有可用的子代理后端」，根因不在宿主装配（`dsh-base/cordis.patch.yml` 里 `spawn` / `fork` 都注册着），在这个按钮读接口的方式 —— 它按想象写了两处宿主 API，而测试用的假对象把两处都盖住了。**
+
+## 一、后端枚举：`list()` 两代都不存在
+
+`src/engine.mjs` 原来写 `runtime.list?.() ?? []`。而 `0.2.2-rc.2` 与 `0.3.0-rc.1` 的 `SubagentService` **都没有 `list()`**（方法表里只有 `registerProvider` / `getProvider` / `expectProvider` / `startActivation` / `capacityOf` / `rootOf` …）。真正的注册表是类字段 `providers`（`Map<string, provider>`），实例上可读。
+
+于是 `backends` 恒为空数组、`backend` 恒为 null，**任何宿主上点按钮都报同一句话**；测试里的假对象恰好带着 `list: () => ["spawn"]`。
+
+新增 `listSubagentBackends(runtime)`（`src/rooms/backfill-route.mjs`），三条路按公开程度降序：`list()`（将来宿主补上就用）→ `providers` 的 keys（两代真实形状）→ `getProvider(name)` 逐个探已知名（连字段改名也撑得住）。全空才返回 `[]`，由调用方报错，**不许在枚举层编一个后端出来**。错误文案也分开：服务不在 vs 服务在但注册表空，后者带探测到的个数与名字。
+
+## 二、派发 spec：宿主从顶层取，没有 `request` 这一层
+
+原来把 `parent` / `prompt` / `agentOptions` / `outputSchema` 包在 `spec.request` 里。而两代的 `startActivation(spec)` 都从**顶层**取 —— `manager.startExternal` 第一行就是 `const { delivery, name, parent } = spec`，接着 `agents.get(spec.parent.id)` 必须对得上同一个活对象。`spec.parent` 恒为 undefined，那里直接抛。
+
+改成扁平 spec。`outputSchema` 在顶层这一条尤其关键：宿主用它校验子代理回传的 `structured`，放错层等于摘要永远拿不回来。
+
+## 三、测试不再按想象造假宿主
+
+`test/backfill-button.test.mjs` 的 `runtimeFixture` 改成真实形状：`providers` 是 Map、**没有 `list()`**；`startActivation` 像宿主一样校验 `provider` / `parent` / `prompt` / `outputSchema` 都在顶层，且出现 `spec.request` 直接抛。原 11 条断言里的 `calls[0].request.xxx` 一并改成 `calls[0].xxx`。
+
+新增两条：⑫ 枚举三条路逐条验证（含 `list()` 抛错要降级而不是归零、返回对象数组不许当名字用）；⑬ 扁平形状逐字段钉住。
+
+## 四、验证
+
+```
+隔离 DSH_HOME + 真宿主，POST /gokifu/api {"action":"backfill-subagent"}：
+  0.2.2-rc.2   → 没有可作为补折父级的活跃 agent
+  0.3.0-rc.1   → 同上
+  改前两代都停在「宿主没有可用的子代理后端」—— 错误前移即证明枚举这一关已通。
+node test/run.mjs backfill-button   → 13 passed / 0 failed
+node test/run.mjs                   → 2592 passed / 25 skipped / 6 failed
+```
+
+**未验证**：真正派出去并拿回摘要（要 API key 与真实会话）。这条链路的第三道 —— 模型调用与 `structured` 回传 —— 还没有真机证据，只有假宿主上的形状断言。
 
 ## 1.20.1（2026-12-01，稳定版）
 
