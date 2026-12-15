@@ -113,11 +113,15 @@ export function compareVersion(left, right) {
  * 把范围文本展开成**区间并集**（`||` 并联，空格并列取交集）。
  *
  * 为什么需要 union：预发布宿主不能靠 caret 跨界 —— `^0.2.0-rc.2` 的上界是 `<0.3.0-0`，
- * 而 `0.3.0-rc.1` 落在窗口外（AGENTS.md §19）。一份包同时覆盖 0.2/0.3 只能写
- * `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`。
+ * 而 `0.3.0-rc.1` 落在窗口外（AGENTS.md §19）。一份包同时覆盖 0.2/0.3 只能写并集。
  *
  * 支持：精确版、`^a.b.c`（按 0.x 语义展开）、`>=` / `>` / `<=` / `<`。
- * @returns {Array<{lower:string|null, lowerInclusive:boolean, upper:string|null, upperInclusive:boolean}>|null}
+ *
+ * 每段同时保留**原始比较子**：`{op, version}`。归并出的 lower/upper 够判「在不在窗口里」，
+ * 但 semver 还有一条 prerelease 规则要按比较子逐个数（见 `satisfies` 的 strict 模式），
+ * 只留归并值就判不了。
+ *
+ * @returns {Array<{comparators:{op:string,version:string}[], lower:string|null, lowerInclusive:boolean, upper:string|null, upperInclusive:boolean}>|null}
  *   不认识的写法返回 null（调用方按「不认识」报出来，不猜）
  */
 export function parseRange(range) {
@@ -128,7 +132,8 @@ export function parseRange(range) {
   for (const clause of text.split("||")) {
     const parts = clause.trim().split(/\s+/).filter(Boolean);
     if (parts.length === 0) return null;
-    const bounds = { lower: null, lowerInclusive: true, upper: null, upperInclusive: false };
+    const bounds = { comparators: [], lower: null, lowerInclusive: true, upper: null, upperInclusive: false };
+    const push = (op, version) => bounds.comparators.push({ op, version });
     for (const term of parts) {
       const caret = /^\^(.+)$/.exec(term);
       if (caret !== null) {
@@ -143,6 +148,8 @@ export function parseRange(range) {
             : base.minor > 0
               ? `0.${base.minor + 1}.0-0`
               : `0.0.${base.patch + 1}-0`;
+        push(">=", lower);
+        push("<", upper);
         bounds.lower = lower;
         bounds.upper = upper;
         continue;
@@ -152,6 +159,7 @@ export function parseRange(range) {
       const op = m[1] ?? "=";
       const ver = m[2].trim();
       if (parseVersion(ver) === null) return null;
+      push(op, ver);
       if (op === "=") {
         bounds.lower = ver;
         bounds.lowerInclusive = true;
@@ -184,28 +192,63 @@ export function parseRange(range) {
   return out;
 }
 
+/** 版本落在某一段的窗口里（只看归并出的上下界）。 */
+function inWindow(version, { lower, lowerInclusive, upper, upperInclusive }) {
+  if (lower !== null) {
+    const c = compareVersion(version, lower);
+    if (Number.isNaN(c)) return false;
+    if (lowerInclusive ? c < 0 : c <= 0) return false;
+  }
+  if (upper !== null) {
+    const c = compareVersion(version, upper);
+    if (Number.isNaN(c)) return false;
+    if (upperInclusive ? c > 0 : c >= 0) return false;
+  }
+  return true;
+}
+
 /**
  * 版本是否落在范围内（精确版 / caret / `>=x <y` / `||` 并集）。
+ *
+ * **两种语义，别混用**（C707 的教训，由维护者实测指出）：
+ *
+ *   · `includePrerelease: true`（默认）—— 宿主安装闸用的就是它。预发布版本直接按数值比，
+ *     不需要 core 对齐。`0.2.2-rc.2` 落在 `>=0.2.0-rc.2 <0.3.0-0` 里 ⇒ 装得上。
+ *
+ *   · `includePrerelease: false`（strict，标准 semver 默认）—— **预发布版本只有在某个比较子的
+ *     core 与它完全相同、且那个比较子自身带预发布时**才可被接纳。所以
+ *     `satisfies('0.2.2-rc.2', '>=0.2.0-rc.2 <0.3.0-0')` 是 **false**：两个比较子的 core
+ *     分别是 0.2.0 / 0.3.0，都不是 0.2.2。任何按标准语义读 `engines` 的工具都会判「不支持当前宿主」。
+ *
+ * 两个语义都要过，元数据才算准；只过前者 ⇒ 装得上但声明面有洞。`evaluateManifest` 会把
+ * 这种「loose 过、strict 不过」单列出来。
+ *
  * @param {string} version
  * @param {string} range
+ * @param {{includePrerelease?:boolean}} [options]
  * @returns {boolean}
  */
-export function satisfies(version, range) {
-  if (typeof range !== "string" || parseVersion(version) === null) return false;
+export function satisfies(version, range, options = {}) {
+  if (typeof range !== "string") return false;
+  const v = parseVersion(version);
+  if (v === null) return false;
   const ranges = parseRange(range);
   if (ranges === null || ranges.length === 0) return false;
-  return ranges.some(({ lower, lowerInclusive, upper, upperInclusive }) => {
-    if (lower !== null) {
-      const c = compareVersion(version, lower);
-      if (Number.isNaN(c)) return false;
-      if (lowerInclusive ? c < 0 : c <= 0) return false;
-    }
-    if (upper !== null) {
-      const c = compareVersion(version, upper);
-      if (Number.isNaN(c)) return false;
-      if (upperInclusive ? c > 0 : c >= 0) return false;
-    }
-    return true;
+  const includePrerelease = options.includePrerelease !== false;
+  const hasPre = v.pre.length > 0;
+  return ranges.some((clause) => {
+    if (!inWindow(version, clause)) return false;
+    if (includePrerelease || !hasPre) return true;
+    return clause.comparators.some(({ version: bound }) => {
+      const b = parseVersion(bound);
+      return (
+        b !== null &&
+        b.pre.length > 0 &&
+        b.major === v.major &&
+        b.minor === v.minor &&
+        b.patch === v.patch
+      );
+    });
   });
 }
 
@@ -254,7 +297,7 @@ export function resolveHostDshVersion(options = {}) {
  * 对一个包清单做版本闸的结构性判定。
  * @param {any} manifest 插件自己的 package.json（已解析）
  * @param {{hostVersion?:string|null}} [options]
- * @returns {{ok:boolean, hostVersion:string|null, peersMissing:string[], rangeProblems:string[], enginesProblems:string[], enginesDetail:string}}
+ * @returns {{ok:boolean, hostVersion:string|null, peersMissing:string[], rangeProblems:string[], enginesProblems:string[], metadataWarnings:string[], enginesDetail:string}}
  */
 export function evaluateManifest(manifest, options = {}) {
   const hostVersion = options.hostVersion ?? null;
@@ -262,6 +305,8 @@ export function evaluateManifest(manifest, options = {}) {
   const engines = manifest?.engines ?? {};
   const peersMissing = DSH_PEERS.filter((name) => typeof peers[name] !== "string" || peers[name].trim() === "");
   const rangeProblems = [];
+  // 装得上但按**标准 semver**读不成立 ⇒ 声明面有洞。不阻塞安装，单列出来（C707）。
+  const metadataWarnings = [];
   for (const name of DSH_PEERS) {
     const range = peers[name];
     if (typeof range !== "string") continue; // 缺条目由 peersMissing 报，不重复计
@@ -273,7 +318,13 @@ export function evaluateManifest(manifest, options = {}) {
       rangeProblems.push(`${name}=${range} 不是本判定支持的范围写法（只认 ^a.b.c 与精确版）`);
       continue;
     }
-    if (hostVersion !== null && !satisfies(hostVersion, range)) rangeProblems.push(`${name}=${range} 不满足宿主 ${hostVersion}`);
+    if (hostVersion !== null && !satisfies(hostVersion, range)) {
+      rangeProblems.push(`${name}=${range} 不满足宿主 ${hostVersion}`);
+    } else if (hostVersion !== null && !satisfies(hostVersion, range, { includePrerelease: false })) {
+      metadataWarnings.push(
+        `${name}=${range} 在标准 semver（不带 includePrerelease）下判 ${hostVersion} 不满足：没有 core 相同的比较子。装得上，但按默认语义读它的工具会认为不支持`,
+      );
+    }
   }
   const enginesProblems = [];
   const engineRange = typeof engines.dsh === "string" ? engines.dsh.trim() : "";
@@ -287,6 +338,11 @@ export function evaluateManifest(manifest, options = {}) {
         if (typeof range !== "string" || rangeLowerBound(range) === null) continue;
         if (!satisfies(lower, range)) enginesProblems.push(`engines.dsh 下界 ${lower} 不在 ${name}=${range} 内（两处闸门口径不一致）`);
       }
+    if (hostVersion !== null && satisfies(hostVersion, engineRange) && !satisfies(hostVersion, engineRange, { includePrerelease: false })) {
+      metadataWarnings.push(
+        `engines.dsh 在标准 semver 下判 ${hostVersion} 不满足（缺 core 相同的比较子）。宿主闸用 includePrerelease 所以装得上，但声明面有洞`,
+      );
+    }
   }
   return {
     ok: peersMissing.length === 0 && rangeProblems.length === 0 && enginesProblems.length === 0,
@@ -294,6 +350,7 @@ export function evaluateManifest(manifest, options = {}) {
     peersMissing,
     rangeProblems,
     enginesProblems,
+    metadataWarnings,
     enginesDetail: `${engineRange === "" ? "engines.dsh=(无)" : `engines.dsh=${engineRange}`}${hostVersion === null ? "｜宿主版本未知" : `｜host=${hostVersion}`}${enginesProblems.length === 0 ? "" : `；${enginesProblems.join("；")}`}`,
   };
 }
@@ -345,6 +402,18 @@ export function verifyInstall(options = {}) {
       gate.rangeProblems.join("；") || (hostVersion === null ? "宿主版本未知，已校验：范围不是精确钉死" : `host=${hostVersion}`),
     );
     add("engines.dsh 存在且与 peer 口径一致", gate.enginesProblems.length === 0, gate.enginesDetail);
+    // C707：宿主闸用 includePrerelease 判，所以「装得上」不等于「声明面准确」。
+    // 这里把两种语义的差单列成 warn，不算失败（装得上），但要看得见。
+    if (gate.metadataWarnings.length > 0) {
+      add(
+        "范围在标准 semver 下也成立（声明面没有洞）",
+        false,
+        gate.metadataWarnings.join("；"),
+        "warn",
+      );
+    } else {
+      add("范围在标准 semver 下也成立（声明面没有洞）", true, hostVersion === null ? "宿主版本未知，跳过" : `host=${hostVersion}`);
+    }
   } else {
     // 包不在时也把这 7 条显式判红 —— 检查项数量恒定（18），门禁才好比对；
     // 悄悄少几条 = 「看着全过其实没查」的另一种假绿。

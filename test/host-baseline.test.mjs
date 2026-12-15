@@ -40,8 +40,14 @@ const PATCH = read("cordis.patch.yml");
  * 为什么不是单条 `^0.3.0-rc.1`：那会把 0.2 用户全拒在安装闸外（维护者自己也跑 0.2.2-rc.2）。
  * 为什么不是 `^0.2.0-rc.2`：caret 上界是 `<0.3.0-0`，0.3.0-rc.1 落在窗口外。
  * 预发布不能靠 caret 跨界（AGENTS.md §19），只能显式 union。
+ *
+ * **为什么是三段，不是两段**：标准 semver（不带 `includePrerelease`）有一条 prerelease 规则 ——
+ * 预发布版本只有在某个比较子的 **core 与它完全相同**时才可被接纳。两段版的两个比较子 core 是
+ * 0.2.0 / 0.3.0，于是 `0.2.2-rc.2` 在严格语义下判 **false**（维护者实测指出）。宿主安装闸用的是
+ * `includePrerelease: true`，所以装得上；但任何按默认语义读 `engines` 的工具都会判「不支持当前宿主」。
+ * 第二段把 core 落在 0.2.2，专门盖住这条现在还活着的 rc 线。
  */
-const HOST_RANGE = ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0";
+const HOST_RANGE = ">=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0";
 const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
   "@deepseek-ai/dsh-compaction-basic",
@@ -69,6 +75,13 @@ tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.
   t.eq(satisfies("0.3.0", HOST_RANGE), true, "0.3 正式版要在窗口内");
   t.eq(satisfies("0.1.9", HOST_RANGE), false, "0.1 线不支持");
   t.eq(satisfies("0.4.0", HOST_RANGE), false, "0.4 线未验证，不许静默接纳");
+
+  // 两种语义都要过：宿主闸用 includePrerelease，别的工具用默认语义。
+  // 只过前者 = 装得上但声明面有洞（C707 就是被维护者的实测挑出这一处）。
+  for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.2.1"]) {
+    t.eq(satisfies(v, HOST_RANGE, { includePrerelease: false }), true, `${v} 在标准 semver 下也必须满足（缺 core 相同的比较子会判 false）`);
+  }
+  t.eq(satisfies("0.4.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.4 线同样不许进");
 };
 
 tests["H1b semver 自检：prerelease 比较按 semver 规则（防「永远绿」）"] = (t) => {
@@ -78,6 +91,19 @@ tests["H1b semver 自检：prerelease 比较按 semver 规则（防「永远绿�
   // 判据与安装校验器共用同一份实现，所以 caret 也认（旧版只认 >=/<）：
   t.eq(satisfies("0.3.0-rc.1", "^0.3.0-rc.1"), true, "caret 下界含预发布时，rc 应落在范围内");
   t.eq(satisfies("0.3.0-rc.1", "^0.2.0-rc.2"), false, "caret 上界 <0.3.0-0 挡得住 0.3 的 rc —— 这正是要写 union 的原因");
+  // semver 的 prerelease 规则：没有 core 相同的比较子 ⇒ 标准语义下不接纳。
+  // 这条断言就是维护者实测出的那个洞，钉在这里防止有人把第二段删掉。
+  t.eq(
+    satisfies("0.2.2-rc.2", ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0", { includePrerelease: false }),
+    false,
+    "两段区间在标准 semver 下判 0.2.2-rc.2 不满足（两个比较子 core 都不是 0.2.2）",
+  );
+  t.eq(
+    satisfies("0.2.2-rc.2", ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"),
+    true,
+    "同一条区间在 includePrerelease 下满足 —— 宿主闸用的就是它，所以能装",
+  );
+  t.eq(satisfies("0.2.2-rc.2", ">=0.2.2-rc.0 <0.3.0-0", { includePrerelease: false }), true, "core 对齐后严格语义才过");
   t.eq(rangeLowerBound(HOST_RANGE), "0.2.0-rc.2", "union 的下界取各段最小值，不许当成最高段的下界");
   t.eq(satisfies("0.3.0-rc.1", "~0.3.0"), false, "不认识的写法判否，不猜");
 };

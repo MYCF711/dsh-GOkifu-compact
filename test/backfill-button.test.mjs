@@ -97,6 +97,9 @@ function runtimeFixture(calls, result = summaryResult()) {
       // 随后 `agents.get(spec.parent.id)` 必须对得上同一个活对象。
       if (spec === null || typeof spec !== "object") throw new Error("startActivation: spec 不是对象");
       if (typeof spec.provider !== "string" || spec.provider === "") throw new Error("startActivation: spec.provider 缺失");
+      // ★ 把「枚举后端」与「构造 spec」两道真正串起来：宿主就是这样拿 spec.provider 去注册表查的。
+      // 枚举一旦给出一个不存在的名字（例如拿包名当 provider 名），这里立刻炸 —— 不必等真派发。
+      if (providers.get(spec.provider) === undefined) throw new Error(`startActivation: 注册表里没有 provider "${spec.provider}"（枚举与派发用了两套名字）`);
       if (spec.parent === null || typeof spec.parent !== "object") throw new Error("startActivation: spec.parent 缺失（宿主从顶层取，不读 spec.request）");
       if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new Error("startActivation: spec.prompt 缺失");
       if (spec.outputSchema === undefined) throw new Error("startActivation: spec.outputSchema 缺失");
@@ -557,5 +560,8 @@ tests["⑬ 派发 spec 必须是扁平的：宿主从顶层取 parent/prompt/out
     t.eq(Array.isArray(spec.prompt), true, "prompt 在顶层");
     t.eq(spec.outputSchema?.type, "object", "outputSchema 在顶层（宿主用它校验 structured 回传）");
     t.eq(spec.agentOptions?.provider, "current-provider", "agentOptions 在顶层");
+    // 串联：runtimeFixture 的 startActivation 已按写死宿主的方式查过注册表，
+    // 走到这里说明「枚举出的名字」与「派发用的名字」是同一个。
+    t.eq(spec.provider, "spawn", "首选 spawn，且必须是注册表里真有的名字（不是包名 subagent-spawn-in-process）");
   });
 };
