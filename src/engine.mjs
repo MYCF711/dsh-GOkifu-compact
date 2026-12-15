@@ -399,11 +399,16 @@ import { backfillSubagentOutcome, backfillSubagentRoute } from "./rooms/backfill
 export { backfillSubagentOutcome, backfillSubagentRoute };
 
 export default class ChessCompactionEngine extends BasicCompactionEngine {
-  // ★ 0.3.0-rc.1：官方 `BasicCompactionEngine` 构造期要 `ctx.sessionProjections.register(...)`
-  //   （它把 answered-route 投影登记进 0.3 拆出的 session projection registry）。
-  //   Cordis 只允许**显式注入**的服务被读取；少这一条，引擎构造即抛
-  //   `cannot get property "sessionProjections" without inject`。见 `test/host-inject.test.mjs`。
-  static inject = ["llm", "tokenMeter", "sessions", "sessionProjections"];
+  // ★ 注入清单**照抄父类**，不硬写（C707）：0.3.0-rc.1 的 `BasicCompactionEngine` 构造期要
+  //   `ctx.sessionProjections.register(...)`，它自己的 `static inject` 已经是
+  //   `["llm","tokenMeter","sessions","sessionProjections"]`；0.2.2-rc.2 的父类只要前三项。
+  //
+  //   写死 4 项 ⇒ 0.2 用户永远等一个不存在的服务（cordis 的 inject 是**必需**语义，
+  //   服务不来插件就不加载，且不报错）；写死 3 项 ⇒ 0.3 上 `super(ctx)` 一读就抛
+  //   `cannot get property "sessionProjections" without inject`，整层 compaction 被跳过。
+  //   两代的差异在父类里已经说清楚了，跟着它走就不必判断版本。
+  //   见 `test/host-baseline.test.mjs` H2（防回退）与 PR #74 的双宿主真机验证。
+  static inject = [...BasicCompactionEngine.inject];
 
   static Config = Config;
 

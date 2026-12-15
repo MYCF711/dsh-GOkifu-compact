@@ -23,6 +23,10 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
+// 范围判据只留一份：直接用安装校验器里的实现（它也是 install-link / E1 的判据），
+// 免得测试与校验器对「union 算什么」各有一套口径。
+import { compareVersion, rangeLowerBound, satisfies } from "./verify-install.mjs";
+
 const ROOT = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => nodeFs.readFileSync(nodePath.join(ROOT, rel), "utf8");
 
@@ -30,8 +34,14 @@ const PKG = JSON.parse(read("package.json"));
 const ENGINE = read("src/engine.mjs");
 const PATCH = read("cordis.patch.yml");
 
-/** 本仓库只服务这一条宿主线（AGENTS.md：一个构建只服务一条宿主线，不写运行时兼容层）。 */
-const HOST_BASELINE = "^0.3.0-rc.1";
+/**
+ * 宿主接纳面：**两代同时覆盖**，各自开区间。
+ *
+ * 为什么不是单条 `^0.3.0-rc.1`：那会把 0.2 用户全拒在安装闸外（维护者自己也跑 0.2.2-rc.2）。
+ * 为什么不是 `^0.2.0-rc.2`：caret 上界是 `<0.3.0-0`，0.3.0-rc.1 落在窗口外。
+ * 预发布不能靠 caret 跨界（AGENTS.md §19），只能显式 union。
+ */
+const HOST_RANGE = ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0";
 const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
   "@deepseek-ai/dsh-compaction-basic",
@@ -41,24 +51,55 @@ const DSH_PEERS = [
 
 export const tests = {};
 
-tests["H1 宿主基线：engines.dsh 与 4 条 dsh peer 同一条 0.3.0-rc.1 线，schemastery 跟 3.20"] = (t) => {
-  t.eq(PKG.engines?.dsh, HOST_BASELINE, "engines.dsh 必须是 0.3.0-rc.1 线（旧线 caret 上界 <0.3.0-0，宿主装不上）");
+tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.3，两代实测版本都进得来"] = (t) => {
+  t.eq(PKG.engines?.dsh, HOST_RANGE, "engines.dsh 必须是显式 union（预发布不能用 caret 跨界）");
   for (const name of DSH_PEERS) {
-    t.eq(PKG.peerDependencies?.[name], HOST_BASELINE, `${name} 必须与 engines.dsh 同批抬`);
+    t.eq(PKG.peerDependencies?.[name], HOST_RANGE, `${name} 必须与 engines.dsh 同一条接纳面`);
   }
-  t.eq(PKG.peerDependencies?.["@deepseek-ai/schemastery"], "^3.20.0", "0.3 宿主带 schemastery ~3.20.0");
+  t.eq(
+    PKG.peerDependencies?.["@deepseek-ai/schemastery"],
+    "^3.18.4 || ^3.20.0",
+    "0.2 带 ~3.18.4、0.3 带 ~3.20.0，两边都要能解析",
+  );
+
+  // 真判断，不是字面量比对：维护者当前跑的宿主与本次适配目标都必须满足。
+  t.eq(satisfies("0.2.2-rc.2", HOST_RANGE), true, "0.2.2-rc.2（维护者当前宿主）必须装得上");
+  t.eq(satisfies("0.2.0-rc.2", HOST_RANGE), true, "原下限不许悄悄抬高");
+  t.eq(satisfies("0.3.0-rc.1", HOST_RANGE), true, "本次适配目标");
+  t.eq(satisfies("0.3.0", HOST_RANGE), true, "0.3 正式版要在窗口内");
+  t.eq(satisfies("0.1.9", HOST_RANGE), false, "0.1 线不支持");
+  t.eq(satisfies("0.4.0", HOST_RANGE), false, "0.4 线未验证，不许静默接纳");
 };
 
-tests["H2 注入面：static inject 必须含 sessionProjections（0.3 构造 BasicCompactionEngine 的前置）"] = (t) => {
-  const match = /static\s+inject\s*=\s*\[([^\]]*)\]/.exec(ENGINE);
-  t.ok(match !== null, "src/engine.mjs 里找得到 static inject = [...]");
-  const injected = (match?.[1] ?? "")
-    .split(",")
-    .map((part) => part.trim().replace(/^["']|["']$/g, ""))
-    .filter(Boolean);
-  for (const name of ["llm", "tokenMeter", "sessions", "sessionProjections"]) {
-    t.includes(injected, name, `static inject 少 ${name} 会在真宿主上整层跳过`);
-  }
+tests["H1b semver 自检：prerelease 比较按 semver 规则（防「永远绿」）"] = (t) => {
+  t.eq(compareVersion("0.3.0-rc.1", "0.3.0-0"), 1, "rc.1 > 0");
+  t.eq(compareVersion("0.3.0", "0.3.0-rc.9"), 1, "正式版 > 预发布");
+  t.eq(compareVersion("0.2.2-rc.2", "0.3.0-0"), -1, "0.2 线低于 0.3 线");
+  // 判据与安装校验器共用同一份实现，所以 caret 也认（旧版只认 >=/<）：
+  t.eq(satisfies("0.3.0-rc.1", "^0.3.0-rc.1"), true, "caret 下界含预发布时，rc 应落在范围内");
+  t.eq(satisfies("0.3.0-rc.1", "^0.2.0-rc.2"), false, "caret 上界 <0.3.0-0 挡得住 0.3 的 rc —— 这正是要写 union 的原因");
+  t.eq(rangeLowerBound(HOST_RANGE), "0.2.0-rc.2", "union 的下界取各段最小值，不许当成最高段的下界");
+  t.eq(satisfies("0.3.0-rc.1", "~0.3.0"), false, "不认识的写法判否，不猜");
+};
+
+tests["H2 注入面跟随父类：子类照抄 BasicCompactionEngine.inject，不硬写清单"] = (t) => {
+  // 硬写 4 项 ⇒ 0.2 上插件永远不加载（cordis 的 inject 是必需语义，服务不来就挂起，且不报错）；
+  // 硬写 3 项 ⇒ 0.3 上 super() 读 sessionProjections 直接抛，整层 compaction 被跳过。
+  t.ok(
+    /static\s+inject\s*=\s*\[\s*\.\.\.\s*BasicCompactionEngine\.inject\s*\]/.test(ENGINE),
+    "src/engine.mjs 必须是 `static inject = [...BasicCompactionEngine.inject]`",
+  );
+  t.ok(
+    !/static\s+inject\s*=\s*\[[^\]]*["']sessionProjections["']/.test(ENGINE),
+    "不许再出现写死的清单（这是 0.2 装不上的根因）",
+  );
+
+  // 把两代父类的真实清单喂给同一条派生规则，各自必须正确
+  const derive = (parent) => [...parent];
+  const V2 = ["llm", "tokenMeter", "sessions"];
+  const V3 = ["llm", "tokenMeter", "sessions", "sessionProjections"];
+  t.eq(derive(V2), V2, "0.2：不多要一个永远不来的服务");
+  t.eq(derive(V3), V3, "0.3：不丢 sessionProjections");
 };
 
 tests["H3 补丁快照：cordis.patch.yml 必须是 0.3.0-rc.1 生成的（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {

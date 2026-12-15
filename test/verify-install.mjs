@@ -110,38 +110,118 @@ export function compareVersion(left, right) {
 }
 
 /**
- * 最小满足判定：只认本包实际会用到的两种范围写法 —— `^a.b.c[-pre]` 与精确 `a.b.c[-pre]`。
- * 语义对齐宿主：`semver.satisfies(runtime, range, { includePrerelease: true })`（预发布参与比较）。
- * 其它写法（`~` / `>=` / `||` / 通配）一律判「不认识」→ false，让清单回到可判形态，不静默放行。
- * @param {string} version 待判版本（宿主运行时版本）
- * @param {string} range package.json 里声明的范围
+ * 把范围文本展开成**区间并集**（`||` 并联，空格并列取交集）。
+ *
+ * 为什么需要 union：预发布宿主不能靠 caret 跨界 —— `^0.2.0-rc.2` 的上界是 `<0.3.0-0`，
+ * 而 `0.3.0-rc.1` 落在窗口外（AGENTS.md §19）。一份包同时覆盖 0.2/0.3 只能写
+ * `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`。
+ *
+ * 支持：精确版、`^a.b.c`（按 0.x 语义展开）、`>=` / `>` / `<=` / `<`。
+ * @returns {Array<{lower:string|null, lowerInclusive:boolean, upper:string|null, upperInclusive:boolean}>|null}
+ *   不认识的写法返回 null（调用方按「不认识」报出来，不猜）
  */
-export function satisfies(version, range) {
-  if (typeof range !== "string" || parseVersion(version) === null) return false;
+export function parseRange(range) {
+  if (typeof range !== "string") return null;
   const text = range.trim();
-  if (parseVersion(text) !== null) return compareVersion(version, text) === 0;
-  const caret = /^\^(.+)$/.exec(text);
-  if (caret === null) return false;
-  const lower = caret[1].trim();
-  const base = parseVersion(lower);
-  if (base === null || compareVersion(version, lower) < 0) return false;
-  // caret 上界按 semver 的 0.x 语义：0.x 抬 minor，0.0.x 抬 patch，其余抬 major。
-  // 上界写成 `X.Y.Z-0`（semver 的 caret 展开就是 `<0.3.0-0` 这种形式）——
-  // 少了 `-0` 就会把「下一个版本的预发布」（如 0.3.0-rc.1）误判进范围。
-  const upper = base.major > 0 ? `${base.major + 1}.0.0-0` : base.minor > 0 ? `0.${base.minor + 1}.0-0` : `0.0.${base.patch + 1}-0`;
-  return compareVersion(version, upper) < 0;
+  if (text === "") return null;
+  const out = [];
+  for (const clause of text.split("||")) {
+    const parts = clause.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return null;
+    const bounds = { lower: null, lowerInclusive: true, upper: null, upperInclusive: false };
+    for (const term of parts) {
+      const caret = /^\^(.+)$/.exec(term);
+      if (caret !== null) {
+        const lower = caret[1].trim();
+        const base = parseVersion(lower);
+        if (base === null) return null;
+        // caret 上界按 semver 的 0.x 语义（与旧实现一致，别改口径）：
+        // 0.x 抬 minor、0.0.x 抬 patch、其余抬 major；上界带 `-0` 才挡得住下一个预发布。
+        const upper =
+          base.major > 0
+            ? `${base.major + 1}.0.0-0`
+            : base.minor > 0
+              ? `0.${base.minor + 1}.0-0`
+              : `0.0.${base.patch + 1}-0`;
+        bounds.lower = lower;
+        bounds.upper = upper;
+        continue;
+      }
+      const m = /^(>=|<=|>|<|=)?\s*(.+)$/.exec(term);
+      if (m === null) return null;
+      const op = m[1] ?? "=";
+      const ver = m[2].trim();
+      if (parseVersion(ver) === null) return null;
+      if (op === "=") {
+        bounds.lower = ver;
+        bounds.lowerInclusive = true;
+        bounds.upper = ver;
+        bounds.upperInclusive = true;
+      } else if (op === ">=") {
+        if (bounds.lower === null || compareVersion(ver, bounds.lower) > 0) {
+          bounds.lower = ver;
+          bounds.lowerInclusive = true;
+        }
+      } else if (op === ">") {
+        if (bounds.lower === null || compareVersion(ver, bounds.lower) >= 0) {
+          bounds.lower = ver;
+          bounds.lowerInclusive = false;
+        }
+      } else if (op === "<") {
+        if (bounds.upper === null || compareVersion(ver, bounds.upper) < 0) {
+          bounds.upper = ver;
+          bounds.upperInclusive = false;
+        }
+      } else if (op === "<=") {
+        if (bounds.upper === null || compareVersion(ver, bounds.upper) <= 0) {
+          bounds.upper = ver;
+          bounds.upperInclusive = true;
+        }
+      }
+    }
+    out.push(bounds);
+  }
+  return out;
 }
 
 /**
- * 范围里能取到的最低版本（`^1.2.3` → `1.2.3`；精确版原样）。
- * @returns {string|null} 不认识的写法返回 null
+ * 版本是否落在范围内（精确版 / caret / `>=x <y` / `||` 并集）。
+ * @param {string} version
+ * @param {string} range
+ * @returns {boolean}
+ */
+export function satisfies(version, range) {
+  if (typeof range !== "string" || parseVersion(version) === null) return false;
+  const ranges = parseRange(range);
+  if (ranges === null || ranges.length === 0) return false;
+  return ranges.some(({ lower, lowerInclusive, upper, upperInclusive }) => {
+    if (lower !== null) {
+      const c = compareVersion(version, lower);
+      if (Number.isNaN(c)) return false;
+      if (lowerInclusive ? c < 0 : c <= 0) return false;
+    }
+    if (upper !== null) {
+      const c = compareVersion(version, upper);
+      if (Number.isNaN(c)) return false;
+      if (upperInclusive ? c > 0 : c >= 0) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * 范围里能取到的最低版本（`^1.2.3` → `1.2.3`；精确版原样；union 取各段下界的最小值）。
+ * @returns {string|null} 不认识的写法、或某段压根没有下界（如 `<0.4.0`）时返回 null
  */
 export function rangeLowerBound(range) {
-  if (typeof range !== "string") return null;
-  const text = range.trim();
-  const caret = /^\^(.+)$/.exec(text);
-  const candidate = caret === null ? text : caret[1].trim();
-  return parseVersion(candidate) === null ? null : candidate;
+  const ranges = parseRange(range);
+  if (ranges === null || ranges.length === 0) return null;
+  let min = null;
+  for (const { lower } of ranges) {
+    if (lower === null) return null;
+    if (min === null || compareVersion(lower, min) < 0) min = lower;
+  }
+  return min;
 }
 
 /**

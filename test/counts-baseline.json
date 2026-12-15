@@ -1,5 +1,5 @@
 {
- "total": 2187,
+ "total": 2188,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -90,7 +90,7 @@
   "graph-fixtures.test.mjs": 5,
   "graph-invariants.test.mjs": 1,
   "handoff-check.test.mjs": 33,
-  "host-baseline.test.mjs": 5,
+  "host-baseline.test.mjs": 6,
   "hot-inject.test.mjs": 31,
   "human-message.test.mjs": 15,
   "index-fingerprint.test.mjs": 2,

@@ -99,7 +99,9 @@ the peak rates」翻倍），**不含宿主侧的 system / tools 开销**；没�
 
 ## 环境要求
 
-- **DeepSeek Harness** `^0.3.0-rc.1`（`package.json` 的 `engines.dsh`）
+- **DeepSeek Harness** `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`（`package.json` 的 `engines.dsh`）
+  0.2 与 0.3 各开一段：0.3 的 `BasicCompactionEngine` 多要一个 `sessionProjections` 服务，
+  插件不写死注入清单、照父类的走，所以同一份包两代都能装。
 - **Node ≥ 20**（`engines.node`；宿主自带）
 - **零运行时依赖** —— `dependencies` / `devDependencies` 都是空对象；`peerDependencies` 里的
   `@deepseek-ai/*` 由宿主提供，**不装、不发**（见 [SECURITY.md](SECURITY.md)）
