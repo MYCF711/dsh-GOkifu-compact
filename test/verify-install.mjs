@@ -442,6 +442,8 @@ export function verifyInstall(options = {}) {
       if (install.local) {
         const p = install.spec.path ?? "(无法解析)";
         if (!install.spec.target.exists) return `${install.declared} → ${p}（目标目录不存在）`;
+        // ★ 1.21.0：`file:...tgz` 是合法的本地规格（pnpm 解包进 node_modules/<pkg>）
+        if (install.spec.target.isTarball) return `${install.declared} → ${p}（本地 tarball 包）`;
         if (!install.spec.target.isDirectory) return `${install.declared} → ${p}（目标不是目录）`;
         return `${install.declared} → ${p}`;
       }
@@ -454,7 +456,9 @@ export function verifyInstall(options = {}) {
       ? install.spec.target.exists
         ? install.spec.target.isDirectory
           ? `${install.spec.target.packageName ?? `(包名读不出：${install.specPackageNameHint ?? "原因未知"})`}（目标 ${install.spec.target.realPath ?? install.spec.path}）`
-          : `(未核对：目标不是目录：${install.spec.path ?? "(无法解析)"})`
+          : install.spec.target.isTarball
+            ? `${install.specPackageName ?? "(包名读不出)"}（本地 tarball 解包在 ${install.linked.realPath ?? install.linkedPath}）`
+            : `(未核对：目标不是目录：${install.spec.path ?? "(无法解析)"})`
         : `(未核对：目标目录不存在：${install.spec.path ?? "(无法解析)"})`
       : install.linked.targetExists
         ? `${install.linkedPackageName ?? `(包名读不出：${install.linkedPackageNameHint ?? "原因未知"})`}`

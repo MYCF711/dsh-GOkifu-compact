@@ -2,6 +2,9 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C712 | 接管旧会话时从本地完整会话记录回放并编入棋谱 |
+| C711 | `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字） |
+| C710 | doctor 的 C94 也扫第三方 preset 子目录 `presets/*.patch.yml` |
 | C709 | 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch |
 | C707 | 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类 |
 | C708 | 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的 |
@@ -643,6 +646,38 @@
 # 更新记录
 
 ## 未发布
+
+### C712 · 接管旧会话时从本地完整会话记录回放并编入棋谱
+
+**换 preset / 装插件之前就聊了很久的旧会话，本插件第一次收到它的新事件时棋谱是空的 —— 历史上千步从没落过账。现在从本地会话日志把完整记录流式读回来，一次补齐。**
+
+## 一、触发条件与边界
+
+`#maybeRehydrateHistory(session, g, st, beforeSeq)`：每个 runtime state 只过一次（`st.rehydrated` 闸门），且仅在**图是空的**（`g.order.length === 0`）且会话已有历史（`beforeSeq > 0`）时动手。已有棋谱（正常重启从 `graph.json` 读回 / 冷图回收后重载）直接跳过。挂在两处入口：`session/event` 落账前（`beforeSeq = event.seq`）与 `agent/pre-step` 注入前（`beforeSeq = session.seq`，防「继续上一轮」时没经过 `session/event`）。
+
+## 二、从哪读、怎么读
+
+只读本地会话日志：`<home>/sessions/` 下按**会话目录名精确匹配**（两代命名 `<id>` 与老策略 `session-<id>`，不走 `findSessionLog` 的 `path.includes(id)` —— 那会遍历整棵树且前缀可能撞车），索引按 home 缓存 30s。`<home>` 从 `graphDir` 反推（与离线补折同一套规则）再退回 `DSH_HOME`。
+
+新增 `streamSessionEvents(logFile, onEvent)`（`src/rooms/zstd-log.mjs`）：逐帧 `zstdDecompressSync`、行缓冲切行、逐行 `JSON.parse`、逐条回调 —— 真机旧会话日志 38 MB，`readSessionEvents` 整份解压 + split + 全部 parse 驻留会是一次大 GC 尖峰。回调返回 `false` 立刻停（日志按 seq 追加，碰到当前事件就不再读后面）。文件头 `{type:"session",version,id…}` 没有 seq，跳过；坏行跳过。
+
+**只回放 `seq < beforeSeq`**：触发补账的当前事件由 `session/event` 正常落账（日志里可能已经写了它），seq 过滤保证不算两遍。
+
+## 三、回放期不 stat 文件
+
+每个 `step/end` 的 `worldHashOf` 会 stat 最多 200 个触碰文件（`worldHashMaxFiles` 默认 200）——旧会话两三千个 step/end ⇒ 几十万次 stat，同步卡死事件循环。回放期把 `st.worldHashOf` 临时换成 `hashSet(st.touched)`（确定性、零 IO），`finally` 立即换回真函数；回放后照旧走 stat 口径。补完有变化立即 `#flush(session, {full:true})` 落基线（不赌 1.2s debounce），并打一行：「接管旧会话，从本地会话日志回放 N 条事件（seq < X）编入棋谱：+a 节点 / +b 边（耗时）」。
+
+## 四、测试
+
+`test/session-rehydrate.test.mjs` 8 条（R1–R8）：完整历史回放（节点/边/原话/`manual` 带 `rpcId` 恢复/基线立即落盘/日志行）、只补一次不重放、已有棋谱跳过、无日志只落当前事件且不报错、`agent/pre-step` 路径也补、`session-<id>` 老目录命名、流式读取与整份读取结果一致且坏行跳过/回调 `false` 立即停、日志已含当前事件时只落一次。全量 **2614 passed / 25 skipped / 6 failed**（6 条均为 Linux 平台性既有失败）。
+
+### C711 · `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字）
+
+`inspectSpec` 原来只认「解析到的必须是目录」：profile 依赖写 `file:C:/…/dsh-gokifu-compact-1.20.1.tgz` 时目标是普通文件 ⇒ 判成坏链接。现在 `inspectSpec` 增 `isFile` / `isTarball`（stat 是普通文件且 realPath 匹配 `\.(tgz|tar\.gz)$`），`ok = real !== null && (isDirectory || isTarball)`；`inspectProfileInstall` 增 `specIsTarball` 分支 —— 包名与一致性改看 `node_modules` 侧（pnpm 解包出的真目录）。`verify-install.mjs` 的详情写「本地 tarball 包」与解包路径。普通文件（非 `.tgz`）仍按「解析到的不是目录」判红（不放水，S10c-4 ④ 原断言不动）。新增 `ws-install.test.mjs` TGZ-1（20 passed）。
+
+### C710 · doctor 的 C94 也扫第三方 preset 子目录 `presets/*.patch.yml`
+
+C94 原来只读每个 bundle 包根的 `cordis.patch.yml`，漏了 `presets/` 子目录 —— `dsh-ops` 的 `ops-ptc` 就在 `presets/ops-ptc.patch.yml` 里，于是 doctor 不告警。现在对每个 bundle 收集包根 + `presets/` 下全部 `.patch.yml|.yml` 排序逐个读，`foreign` 标签去重为 `<bundle>:<presetId>`；warn 文案追加「要接管就配 foreignPresets，见 docs/配置总表.md」。`test/doctor-cli.test.mjs` 的 `makeHome` 支持 `entry.file`，C94 测试加 `dsh-ops@presets/ops-ptc.patch.yml` 夹具（47 passed）。
 
 ### C709 · 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch
 

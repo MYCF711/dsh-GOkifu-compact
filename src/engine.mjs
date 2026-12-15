@@ -43,7 +43,7 @@ import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
 import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, toolDigestLine } from "./rooms/offline-fold.mjs";
-import { findSessionLog, listSessionLogs, readSessionEvents } from "./rooms/zstd-log.mjs";
+import { findSessionLog, listSessionLogs, readSessionEvents, streamSessionEvents } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
 import { annotateManualCompactError } from "./rooms/manual-compact.mjs";
@@ -524,6 +524,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     /** ★ P3：每会话基线 graph.json 的内容哈希（16 位）；delta 帧用它做 generation 保护。 */
     /** ★ P3：已进入 graph.json/delta 但还没写过 nodes/<id>.md 的节点（fold 时补写）。 */
     this.runtime = new Map();
+    /** ★ 1.21.0：`<home>/sessions/**` 的会话日志索引缓存（给「接管旧会话」找本地完整记录用）。
+     *  key = home，value = { at, byDir: Map<会话目录名, 日志路径> }；30s 后过期重扫。 */
+    this.sessionLogIndexCache = new Map();
     /* ── ★ C656：冷图安全回收（「会话回收」切片）───────────────────────────────
      * 背景：`graphs` / `runtime` 是按会话常驻的，**从来没有清理路径**（A1 F17，见
      *   `docs/架构-房间契约.md` §R09「状态归属」）。真机实测：一台机器 1547 个会话、
@@ -689,6 +692,158 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.graphs.set(key, g);
     return g;
   }
+
+  /* ──────────────── 接管旧会话：本地完整会话记录 → 棋谱（★ 1.21.0） ──────────────── */
+
+  /**
+   * 候选 DSH_HOME（找 `<home>/sessions/**` 用）：
+   *   ① 从 `graphDir` 反推（生产默认 `graphDir=<home>/chess-context` ⇒ 上一层就是 home；
+   *      测试/自定义布局里按离线补折同一套规则，非 `chess-context` 时退两层）；
+   *   ② `resolveHome()`（`DSH_HOME` 环境变量 / `~/.dsh`）。
+   * 顺序即优先级；去重。
+   * @returns {string[]}
+   */
+  #historyHomes() {
+    const homes = [];
+    const push = (h) => {
+      if (typeof h === "string" && h !== "" && h !== "." && h !== nodePath.sep && !homes.includes(h)) homes.push(h);
+    };
+    try {
+      const root = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
+      const base = nodePath.basename(root);
+      push(base === "chess-context" ? nodePath.dirname(root) : nodePath.dirname(nodePath.dirname(root)));
+    } catch {
+      /* 推不出就只靠 resolveHome() */
+    }
+    push(resolveHome());
+    return homes;
+  }
+
+  /**
+   * `<home>/sessions/**` 的日志索引：会话目录名 → `*.zstd` 路径。
+   * 为什么按目录名精确匹配而不是 `findSessionLog` 的 `path.includes(id)`：
+   *   后者会遍历整棵树（真机 110ms+）且前缀撞车（短 id 可能命中别的会话）。
+   * 缓存 30s：接管只发生在一瞬间，且新会话写出日志是毫秒级。
+   * @returns {Map<string,string>}
+   */
+  #sessionLogIndex(home) {
+    const now = Date.now();
+    const cached = this.sessionLogIndexCache.get(home);
+    if (cached !== undefined && now - cached.at < 30_000) return cached.byDir;
+    const byDir = new Map();
+    try {
+      for (const file of listSessionLogs(home)) {
+        // <home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd
+        const dirName = nodePath.basename(nodePath.dirname(file));
+        if (dirName !== "" && !byDir.has(dirName)) byDir.set(dirName, file);
+      }
+    } catch {
+      /* 读不到 = 空索引，不影响主流程 */
+    }
+    this.sessionLogIndexCache.set(home, { at: now, byDir });
+    return byDir;
+  }
+
+  /**
+   * 按会话 id 找本地会话日志。会话目录名两代策略：`<id>` 与老策略的 `session-<id>`。
+   * @returns {string|null}
+   */
+  #findLocalSessionLog(session) {
+    const id = String(session?.id ?? "");
+    if (id === "") return null;
+    const bare = id.startsWith("session-") ? id.slice("session-".length) : id;
+    const keys = [...new Set([id, `session-${bare}`])];
+    for (const home of this.#historyHomes()) {
+      const idx = this.#sessionLogIndex(home);
+      for (const k of keys) {
+        const hit = idx.get(k);
+        if (typeof hit === "string") return hit;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ★ 1.21.0：**接管旧会话时把本地完整会话记录编入棋谱**。
+   *
+   * 场景：会话是旧会话（换 preset / 装插件之前就聊了一堆），本进程第一次见到它的「新事件」
+   * 时棋谱是空的 —— 之前的事件本插件一条都没落过账。此时从 `<home>/sessions/` 树下该会话的 `session.v4.jsonl.zstd`
+   * 流式读回 `seq < beforeSeq` 的全部历史事件，按序喂 `observeEvent`，一次补齐节点/边。
+   *
+   * 边界（每条都是刻意的）：
+   *   · **每个会话只补一次**：`st.rehydrated` 闸门；已有棋谱（磁盘读回来的 / 本进程已落过账）
+   *     直接跳过 —— 正常重启绝不会重放。
+   *   · **只回放 `seq < beforeSeq`**：触发补账的当前事件由 `session/event` 正常落账（日志里
+   *     可能已经写了它——`seq` 过滤保证不重复计数）。
+   *   · **只读本地日志**：宿主接口（`snapshotEvents` / `eventAt`）在 0.2/0.3 两代并不对齐，
+   *     而 `session.v4.jsonl.zstd` 是两代共同的、完整的会话追加日志（含 compaction 前的旧事件）。
+   *   · **单条坏事件吞掉**：一行 JSON 坏了只少一条边，回放继续。
+   *   · 补完有变化立即 `#flush(full)` 落基线：大图不靠 1.2s 的 debounce 赌命。
+   *
+   * @param {object} session 宿主 session（读 id）
+   * @param {object} g 棋谱（调用方保证是 `#graph(session)`）
+   * @param {object} st 运行时 state（调用方保证是 `#runtimeFor(session)`）
+   * @param {number} beforeSeq 当前事件 seq（或 `session.seq`）；只回放严格小于它的历史
+   * @returns {{replayed:number, changed:number, source:string|null}}
+   */
+  #maybeRehydrateHistory(session, g, st, beforeSeq) {
+    const empty = { replayed: 0, changed: 0, source: null };
+    try {
+      if (session === null || typeof session !== "object" || !g || !st) return empty;
+      if (st.rehydrated === true) return empty;
+      // 闸门只过一次：哪怕这次没补成（没有日志 / 新会话），之后也不再试。
+      st.rehydrated = true;
+      // 已有棋谱（正常重启、冷图回收后重载）⇒ 不重放。
+      if (Array.isArray(g.order) && g.order.length > 0) return empty;
+      const cutoff = Math.floor(Number(beforeSeq));
+      if (!Number.isFinite(cutoff) || cutoff <= 0) return empty;
+      const logFile = this.#findLocalSessionLog(session);
+      if (logFile === null) return empty;
+      const t0 = Date.now();
+      const beforeNodes = g.order.length;
+      const beforeEdges = Object.keys(g.edges ?? {}).length;
+      let replayed = 0;
+      let changed = 0;
+      // ★ 回放期把 worldHashOf 换成「触碰集合哈希」：真实 hash() 每个 step/end 要 stat 最多 200 个文件，
+      //   旧会话两三千个 step/end ⇒ 几十万次 stat，同步卡住事件循环好几秒。集合哈希确定性、O(n) 且零 IO，
+      //   回放结束后立刻换回真函数（之后的新事件照旧走 stat 口径）。
+      const realWorldHashOf = st.worldHashOf;
+      st.worldHashOf = () => hashSet(Array.isArray(st.touched) ? st.touched : []);
+      try {
+        streamSessionEvents(logFile, (event) => {
+          if (event === null || typeof event !== "object") return;
+          // 文件头 `{type:"session",version,id…}` 没有 seq：不是事件，跳过。
+          const seq = Number(event.seq);
+          if (!Number.isFinite(seq)) return;
+          // 日志按 seq 追加：碰到当前事件（或更晚）就停，后面的不用读。
+          if (seq >= cutoff) return false;
+          replayed += 1;
+          try {
+            if (observeEvent(g, event, st).changed) changed += 1;
+          } catch {
+            /* 单条坏事件不毁整次回放 */
+          }
+          return undefined;
+        });
+      } finally {
+        st.worldHashOf = realWorldHashOf;
+      }
+      if (replayed > 0) {
+        st.events = (Number(st.events) || 0) + replayed;
+        const nodes = g.order.length - beforeNodes;
+        const edges = Object.keys(g.edges ?? {}).length - beforeEdges;
+        this.ctx.logger?.info?.(
+          `chess-context: 接管旧会话，从本地会话日志回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
+        );
+        if (changed > 0) this.#flush(session, { full: true });
+      }
+      return { replayed, changed, source: logFile };
+    } catch (error) {
+      this.ctx?.logger?.warn?.(`chess-context: 旧会话历史回放失败（不影响新事件落账）：${String(error)}`);
+      return empty;
+    }
+  }
+
   #runtimeFor(session) {
     const key = session.id;
     let st = this.runtime.get(key);
@@ -985,6 +1140,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         this.#markSeen(session.id);
         const g = this.#graph(session);
         const st = this.#runtimeFor(session);
+        // ★ 1.21.0：空图 + 这个会话已经有历史事件 ⇒ 旧会话被接管：先把本地完整记录回放进棋谱。
+        this.#maybeRehydrateHistory(session, g, st, event?.seq);
         st.events += 1;
         const result = observeEvent(g, event, st);
         if (!result.changed) return;
@@ -1512,7 +1669,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (decision.kind !== "enter") return decision;
       try {
         const session = payload.agent.session;
+        const g0 = this.#graph(session);
         const st = this.#runtimeFor(session);
+        // ★ 1.21.0：若这一回合没经过 session/event（例如「继续」上一轮），也在这里补一次旧会话历史。
+        this.#maybeRehydrateHistory(session, g0, st, session?.seq);
         // ★ A2-3：注入策略全在 R08（hot-inject）。engine 只负责端口注入与预算消费。
         // ★ C441：自愈的**边界** —— 它只在"引擎还活着、但 UI fiber 被销毁"时有效。
         //   宿主 HMR 走的是 `delete(plugin) → fiber dispose`（asar 原文）⇒ 整个插件都被卸了的情况下，

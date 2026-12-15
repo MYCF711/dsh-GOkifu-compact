@@ -107,6 +107,79 @@ export function findSessionLog(home, sessionId) {
 }
 
 /**
+ * ★ 1.21.0：**流式**读会话日志 —— 逐帧解压、逐行 JSON.parse、逐条回调。
+ *
+ * 为什么不能用 `readSessionEvents`：真机旧会话的 `session.v4.jsonl.zstd` 可以有 38 MB
+ * （解压后数百 MB 文本 + 十几万行事件）。整份解压 + split + 全部 JSON.parse 驻留内存，
+ * 在 `session/event` 回调里做一次就是一次大 GC 尖峰。这里一次只拿一帧、一行。
+ *
+ * @param {string} logFile
+ * @param {(event: object) => (void|boolean)} onEvent 返回 `false` 表示提前停止（日志按 seq 追加，后面的不用再读）
+ * @returns {{events: number, frames: number, okFrames: number, stopped: boolean}}
+ */
+export function streamSessionEvents(logFile, onEvent) {
+  const out = { events: 0, frames: 0, okFrames: 0, stopped: false };
+  let buf;
+  try {
+    buf = fs.readFileSync(logFile);
+  } catch {
+    return out;
+  }
+  const magic = Buffer.from(ZSTD_MAGIC);
+  const starts = [];
+  let from = 0;
+  for (;;) {
+    const at = buf.indexOf(magic, from);
+    if (at < 0) break;
+    starts.push(at);
+    from = at + magic.length;
+  }
+  out.frames = starts.length;
+  let carry = "";
+  const feed = (line) => {
+    if (out.stopped) return;
+    const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (raw === "") return;
+    let event;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return; /* 坏行跳过 */
+    }
+    out.events += 1;
+    let keep;
+    try {
+      keep = onEvent(event);
+    } catch {
+      /* 回调抛错不打断读日志 */
+    }
+    if (keep === false) out.stopped = true;
+  };
+  for (let k = 0; k < starts.length && !out.stopped; k += 1) {
+    const end = starts[k + 1] ?? buf.length;
+    let text;
+    try {
+      text = zlib.zstdDecompressSync(buf.subarray(starts[k], end)).toString("utf8");
+      out.okFrames += 1;
+    } catch {
+      continue; /* 误切的 magic：跳过这一帧 */
+    }
+    const joined = carry + text;
+    let idx = 0;
+    for (;;) {
+      const nl = joined.indexOf("\n", idx);
+      if (nl < 0) break;
+      feed(joined.slice(idx, nl));
+      idx = nl + 1;
+      if (out.stopped) break;
+    }
+    carry = out.stopped ? "" : joined.slice(idx);
+  }
+  if (!out.stopped && carry.trim() !== "") feed(carry);
+  return out;
+}
+
+/**
  * 读会话日志 → 事件数组（坏行跳过；读不到就是空数组，调用方自己判断）。
  * @param {string} logFile
  * @returns {Array<object>}

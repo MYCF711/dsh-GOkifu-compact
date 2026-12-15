@@ -935,16 +935,38 @@ mark('节点文档一致');
       const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
       for (const name of bundles) {
         if (name.includes("gokifu")) continue; // 自己的 patch 不参与
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        // 逐个 preset 块看：块内是否出现 `- id: compaction-basic`
-        // ★ preset 行可能缩进（第三方 patch 常放在 insert: 块里），所以允许前导空白
-        const ids = [...text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)].map((m) => ({ id: m[1], at: m.index }));
-        for (let i = 0; i < ids.length; i += 1) {
-          const end = i + 1 < ids.length ? ids[i + 1].at : text.length;
-          if (/- id:\s*compaction-basic/.test(text.slice(ids[i].at, end))) foreign.push(`${name}:${ids[i].id}`);
+        // ★ 1.21.0：preset 不只在包根的 `cordis.patch.yml` 里 —— `dsh-ops` 那种写法把 preset
+        //   单独放在 `presets/*.patch.yml`（真机：`presets/ops-ptc.patch.yml:85-86` 声明了
+        //   compaction-basic）。只扫包根会漏掉它 ⇒ 用户看 doctor 也不知情。
+        const pkgDir = nodePath.join(profileDir, "node_modules", name);
+        const patchFiles = [];
+        const rootPatch = nodePath.join(pkgDir, "cordis.patch.yml");
+        if (nodeFs.existsSync(rootPatch)) patchFiles.push(rootPatch);
+        try {
+          for (const f of nodeFs.readdirSync(nodePath.join(pkgDir, "presets")).sort()) {
+            if (f.endsWith(".patch.yml") || f.endsWith(".yml")) patchFiles.push(nodePath.join(pkgDir, "presets", f));
+          }
+        } catch {
+          /* 没有 presets/ 目录是常态 */
+        }
+        for (const patch of patchFiles) {
+          let text;
+          try {
+            text = nodeFs.readFileSync(patch, "utf8");
+          } catch {
+            continue;
+          }
+          scanned += 1;
+          // 逐个 preset 块看：块内是否出现 `- id: compaction-basic`
+          // ★ preset 行可能缩进（第三方 patch 常放在 insert: 块里），所以允许前导空白
+          const ids = [...text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)].map((m) => ({ id: m[1], at: m.index }));
+          for (let i = 0; i < ids.length; i += 1) {
+            const end = i + 1 < ids.length ? ids[i + 1].at : text.length;
+            if (/- id:\s*compaction-basic/.test(text.slice(ids[i].at, end))) {
+              const label = `${name}:${ids[i].id}`;
+              if (!foreign.includes(label)) foreign.push(label);
+            }
+          }
         }
       }
     } catch {
@@ -957,7 +979,7 @@ mark('节点文档一致');
     add(
       "第三方 preset 的压缩后端（C94）",
       "warn",
-      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（不强行覆盖，属设计边界）`,
+      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）`,
     );
   } else {
     add("第三方 preset 的压缩后端（C94）", "ok", `扫了 ${scanned} 个第三方 bundle patch，没有 preset 自带压缩后端`);

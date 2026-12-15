@@ -48,8 +48,10 @@ function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, for
   if (patches.length > 0) {
     const profDir = nodePath.join(root, "profiles", "desktop");
     for (const entry of patches) {
-      nodeFs.mkdirSync(nodePath.join(profDir, "node_modules", entry.bundle), { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(profDir, "node_modules", entry.bundle, "cordis.patch.yml"), entry.text, "utf8");
+      // ★ C94 修补：`file` 可选 —— 第三方 preset 不只写在包根，`dsh-ops` 那种放在 presets/ 子目录
+      const target = nodePath.join(profDir, "node_modules", entry.bundle, entry.file ?? "cordis.patch.yml");
+      nodeFs.mkdirSync(nodePath.dirname(target), { recursive: true });
+      nodeFs.writeFileSync(target, entry.text, "utf8");
     }
     nodeFs.writeFileSync(
       nodePath.join(profDir, "package.json"),
@@ -340,6 +342,23 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
     t.includes(row.detail, "不经过棋谱压缩", "要说明后果");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+
+  // ★ 1.21.0：preset 单独放在包内 `presets/*.patch.yml`（dsh-ops 的布局）也要被点名 ——
+  //   只扫包根 `cordis.patch.yml` 会把 `ops-ptc` 整条漏掉（真机就是这么漏的）。
+  const homeSub = makeHome({
+    foreignPatch: {
+      bundle: "dsh-ops",
+      file: nodePath.join("presets", "ops-ptc.patch.yml"),
+      text: patchText,
+    },
+  });
+  try {
+    const row = runDoctor(homeSub).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `presets/ 子目录里的 preset 也要被点名：${JSON.stringify(row)}`);
+    t.includes(row.detail, "dsh-ops:preset-design", "要点名到包:preset");
+  } finally {
+    nodeFs.rmSync(homeSub, { recursive: true, force: true });
   }
 
   // 没有第三方 bundle ⇒ 「未采集」ok（不是失败）

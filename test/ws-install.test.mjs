@@ -892,3 +892,46 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
     fixture.cleanup();
   }
 };
+
+/* ═════════════════════ 1.21.0 · file:*.tgz 本地 tarball ═════════════════════ */
+
+tests["TGZ-1 file:…tgz 本地 tarball 规格：目标是个 .tgz 文件也是合法安装（pnpm 解包进 node_modules）"] = (t) => {
+  const fixture = makeHealthyHome("tgz");
+  try {
+    const { home, profileDir } = fixture;
+    // 把「链接安装」改成「tgz 安装」：依赖写 file:*.tgz（绝对路径 + 正斜杠），node_modules 里是解包后的真目录
+    const tgz = nodePath.join(home, "packages", "dsh-gokifu-compact-1.20.1.tgz");
+    write(tgz, "pretend-tarball");
+    const nm = nodePath.join(profileDir, "node_modules", PKG);
+    nodeFs.rmSync(nm, { recursive: true, force: true });
+    writePkg(nm); // 真目录（pnpm 解包结果），不是 junction
+    const pkgFile = nodePath.join(profileDir, "package.json");
+    const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
+    pkg.dependencies[PKG] = `file:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+
+    const st = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(st.local, true, "file: 按本地规格处理");
+    t.eq(st.spec.target.isTarball, true, "目标认成 tarball");
+    t.ok(st.checks.specResolves, "tgz 解析成功（旧判据要求「必须是目录」在这里是红的）");
+    t.eq(st.checks.packageMatches, true, "包名改看 node_modules 那一侧");
+    t.eq(st.checks.linkConsistent, true, "解包目录在 profile 内、包名对 ⇒ 一致");
+    t.eq(st.failure, null, `不该有失败原因：${st.failure}`);
+
+    const r = verify(home);
+    const resolveCheck = named(r, "依赖规格解析后目标存在");
+    t.ok(resolveCheck?.ok === true, `verify-install 的解析检查必须绿：${resolveCheck?.detail}`);
+    t.includes(resolveCheck.detail, "tarball", "详情要说清是本地 tarball");
+
+    // 负例：普通文件（不是 .tgz）仍按「解析到的不是目录」判红 —— 不放水
+    const plain = nodePath.join(home, "packages", "不是包.txt");
+    write(plain, "x");
+    pkg.dependencies[PKG] = `file:${plain.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    const bad = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(bad.checks.specResolves, false, "非 .tgz 的普通文件仍不可解析");
+    t.includes(bad.failure, "解析到的不是目录");
+  } finally {
+    fixture.cleanup();
+  }
+};

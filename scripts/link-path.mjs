@@ -168,19 +168,27 @@ export function inspectSpec(spec, baseDir) {
   const abs = parsed.kind === "link" || parsed.kind === "file" ? resolveSpecPath(parsed.pathText, baseDir) : null;
   const real = realPathOrNull(abs);
   let isDirectory = false;
+  let isTarball = false;
   if (real !== null) {
     try {
-      isDirectory = nodeFs.statSync(real).isDirectory();
+      const st = nodeFs.statSync(real);
+      isDirectory = st.isDirectory();
+      // ★ 1.21.0：`file: .../x.tgz` 是**合法**的本地规格（`dsh plugin add file:<tgz>` 的产物）：
+      //   pnpm 把 tarball 解进 `node_modules/<pkg>/`（真目录，不在 profile 外）。旧判据要求
+      //   「目标必须是目录」⇒ 把每个用 tgz 装的人都报成「依赖解析到的不是目录」（doctor 唯一红字）。
+      //   这里认成「包文件」，其余判据（包名 / 指向一致性）改看 node_modules 那一侧。
+      isTarball = st.isFile() && /\.(tgz|tar\.gz)$/i.test(real);
     } catch {
       isDirectory = false;
+      isTarball = false;
     }
   }
   const packageName = isDirectory ? readPackageName(real) : null;
   return {
     ...parsed,
     path: abs,
-    target: { exists: real !== null, isDirectory, realPath: real, packageName },
-    ok: real !== null && isDirectory,
+    target: { exists: real !== null, isDirectory, isTarball, realPath: real, packageName },
+    ok: real !== null && (isDirectory || isTarball),
   };
 }
 
@@ -238,15 +246,19 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
 
   const hasDependency = declared !== null && String(declared).trim().length > 0;
   const specResolves = local ? spec.ok : linked.targetExists;
-  const specPackageName = local ? spec.target.packageName : linkedPackageName;
+  // ★ 1.21.0：tarball 规格（`file:...tgz`）没有可读的目录 —— 包名与「指向一致」都改看 node_modules 那一侧。
+  const specIsTarball = local && spec?.target?.isTarball === true;
+  const specPackageName = local ? (specIsTarball ? linkedPackageName : spec.target.packageName) : linkedPackageName;
   /** 本地目录读不到包名时的**具体**原因（目录里的 package.json 缺失 / 不是 JSON / 没有 name）；读到了为 null。 */
-  const specPackageNameHint = local && specPackageName === null && spec.target.isDirectory
+  const specPackageNameHint = local && !specIsTarball && specPackageName === null && spec.target.isDirectory
     ? describePackageNameFailure(spec.target.realPath)
     : null;
-  const packageNameHint = local ? specPackageNameHint : linkedPackageNameHint;
+  const packageNameHint = local ? (specIsTarball ? linkedPackageNameHint : specPackageNameHint) : linkedPackageNameHint;
   const packageMatches = specPackageName === pkgName;
   const linkConsistent = local
-    ? linked.targetExists && spec.ok && samePath(linked.realPath, spec.target.realPath)
+    ? specIsTarball
+      ? linked.targetExists && linkedInsideProfile && linkedPackageName === pkgName
+      : linked.targetExists && spec.ok && samePath(linked.realPath, spec.target.realPath)
     : linked.targetExists && linkedInsideProfile;
 
   return {
