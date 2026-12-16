@@ -3042,7 +3042,7 @@ export async function runAutoBackfillTickFixture({
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const graphDir = nodePath.join(home, "chess-context");
   const specs = sessions.map((spec) => ({ eventChars: offlineMaxChars <= 600 ? 550 : 24, fail: false, missingLog: false, ...spec }));
-  const envKeys = ["DSH_HOME", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_MAX", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC"];
+  const envKeys = ["DSH_HOME", "DSH_PROFILE", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_MAX", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC"];
   const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
   const previousSummary = globalThis.__D460_SUMMARY_TEXT__;
   let engine = null;
@@ -3098,6 +3098,7 @@ export async function runAutoBackfillTickFixture({
     }
 
     process.env.DSH_HOME = home;
+    process.env.DSH_PROFILE = "desktop"; // 夹具默认模型固定写在 profiles/desktop，禁止继承外部 profile
     process.env.DSH_GOKIFU_NO_HEAL = "1";
     process.env.DSH_GOKIFU_AUTO_BACKFILL_ROUNDS = String(rounds);
     process.env.DSH_GOKIFU_AUTO_BACKFILL_MAX = String(max);
@@ -3169,7 +3170,11 @@ export async function runAutoBackfillTickFixture({
       }
       report = await engine.closeoutNow({ session, options: {} });
     }
-    const graphs = Object.fromEntries(specs.map((spec) => [spec.id, engine.graphs.get(spec.id)]));
+    // 折痕/收尾断言一律读 flush 后的磁盘 graph.json，不用驻留内存图自证落盘。
+    const graphs = Object.fromEntries(specs.map((spec) => [
+      spec.id,
+      JSON.parse(nodeFs.readFileSync(nodePath.join(graphDir, "sessions", spec.id, "graph.json"), "utf8")),
+    ]));
     return { report, calls, requestTargets, requestOptions, requestHasSessionId, requestPurposes, maxActive, graphs };
   } finally {
     clearTimeout(engine?._autoBackfill?.first);

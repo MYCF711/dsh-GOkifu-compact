@@ -49,7 +49,7 @@ import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
 import { extractForeignRows, planHomePatch } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { buildOverrideRow, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
+import { buildOverrideRow, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -254,10 +254,10 @@ add(
   add(
     "机器级层与用户层一致（未漂移）",
     layoutError !== null ? "warn" : !drift ? "ok" : "warn",
-    checked === false
-      ? "没有需要复核的机器级层登记（用户层未遮蔽）"
-      : layoutError !== null
-        ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
+    layoutError !== null
+      ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
+      : checked === false
+        ? "没有需要复核的机器级层登记（用户层未遮蔽）"
         : drift
           ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
           : "home 层与用户层一致（只差 compaction 成员）",
@@ -962,7 +962,7 @@ mark('节点文档一致');
   const profileDir = nodePath.join(home, "profiles", "desktop");
   const native = [];
   const seen = new Set();
-  let scanned = 0;
+  const c94Errors = [];
   // 机器级 patch 是宿主最后应用的一层；其中已换成棋谱引擎、且与源块逐字对齐的 preset 才是最终生效后端。
   const effectiveEngineBlocks = new Map();
   const homePatchFile = nodePath.join(home, "cordis.patch.yml");
@@ -973,36 +973,36 @@ mark('节点文档一致');
         if (hasEngineCompaction(block.text)) effectiveEngineBlocks.set(block.id, [block.text.trim()]);
         else if (hasNativeCompaction(block.text)) effectiveEngineBlocks.set(block.id, []);
       }
-    } catch {
-      /* 读不出机器级 patch 时按未接管处理 */
+    } catch (error) {
+      c94Errors.push(`无法读取机器级 patch：${String(error?.message ?? error)}`);
     }
   }
-  for (const name of bundlesOfProfile(profileDir)) {
-    if (name.includes("gokifu")) continue; // 自己的 patch 不参与
-    // ★ 1.21.0：preset 不只在包根的 `cordis.patch.yml` 里 —— `dsh-ops` 那种写法把 preset
-    //   单独放在 `presets/*.patch.yml`（真机：`presets/ops-ptc.patch.yml:85-86` 声明了
-    //   compaction-basic）。只扫包根会漏掉它 ⇒ 用户看 doctor 也不知情。
-    const pkgDir = nodePath.join(profileDir, "node_modules", name);
-    for (const patch of listBundlePatchFiles(pkgDir)) {
-      const text = cachedPatchText(patch);
-      if (text === null) continue;
-      scanned += 1;
-      for (const block of extractPresetBlocks(text)) {
-        if (!hasNativeCompaction(block.text)) continue;
-        const label = `${name}:${block.id}`;
-        if (seen.has(label)) continue;
-        seen.add(label);
-        const expectedText = buildOverrideRow(block)?.text?.trim() ?? null;
-        native.push({ id: block.id, label, expectedText });
-      }
-    }
+  // 与 foreignPresets 接管共用同一份扫描：listBundlePatchFiles/清单读取失败都进 errors（如实报检查未完成），
+  // 同 ID 后续 config 替换/禁用遮蔽的原生 preset 已由 scan 的 shadowedByLater 标记排除。
+  const profileBundles = readProfileBundlesState(profileDir);
+  if (!profileBundles.ok && profileBundles.missing !== true) c94Errors.push(profileBundles.reason ?? "无法读取 profile 清单");
+  const c94Scan = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: profileBundles.ok ? profileBundles.bundles : [] });
+  for (const error of c94Scan.errors) c94Errors.push(error);
+  const scanned = c94Scan.scanned ?? 0;
+  for (const source of c94Scan.sources) {
+    if (source?.shadowedByLater === true) continue; // 后来的同 ID 配置整块替换/禁用：最终不再走这个原生 preset
+    const label = `${source.pkg}:${source.id}`;
+    if (seen.has(label)) continue;
+    seen.add(label);
+    native.push({ id: source.id, label, expectedText: buildOverrideRow(source)?.text?.trim() ?? null });
   }
+  const c94Incomplete = c94Errors.length > 0 ? `检查未完成：${[...new Set(c94Errors)].slice(0, 3).join(" / ")}` : "";
   const overridden = native.filter(
     (entry) => entry.expectedText !== null && (effectiveEngineBlocks.get(entry.id) ?? []).includes(entry.expectedText),
   );
   const overriddenSet = new Set(overridden);
   const foreign = native.filter((entry) => !overriddenSet.has(entry)).map((entry) => entry.label);
-  if (scanned === 0) {
+  if (c94Errors.length > 0) {
+    const found = foreign.length > 0
+      ? `已发现 ${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）`
+      : (scanned === 0 ? "已扫部分未采集到第三方 bundle patch" : `已扫 ${scanned} 个第三方 bundle patch，未发现问题`);
+    add("第三方 preset 的压缩后端（C94）", "warn", `${c94Incomplete}；${found}`);
+  } else if (scanned === 0) {
     add("第三方 preset 的压缩后端（C94）", "ok", "未采集（profile 里没有其它带 bundle patch 的插件）");
   } else if (foreign.length > 0) {
     const taken = overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
@@ -1051,6 +1051,9 @@ mark('节点文档一致');
         if (state.missing !== true) readErrors.push(`${entry.name}: ${state.reason ?? "无法读取 profile 清单"}`);
         continue;
       }
+      // 只有同一 profile 同时启用了 GOkifu 与竞争包才存在“叠加接管”；仅装 nano/billion 的 profile 不报。
+      const hasGokifu = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name) || String(name).includes("gokifu"));
+      if (!hasGokifu) continue;
       for (const name of state.bundles) {
         for (const known of COMPETING) {
           if (!known.match.test(name)) continue;

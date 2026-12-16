@@ -14,7 +14,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { findPresetFiles, findPresetFilesDetailed, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
+import { findPresetFiles, findPresetFilesDetailed, resolveHome, BACKUP_MARK, PENDING_SUFFIX, PENDING_META_SUFFIX, pendingTextSha256, findSecretLike, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
 import { parseEngineBlock, ENTRY_ID } from "../src/rooms/preset-format.mjs";
 import { acquireHomePatchLock } from "../src/rooms/user-patch.mjs";
 import { isSafeProfileName } from "../src/rooms/profile-io.mjs";
@@ -29,13 +29,25 @@ function flagValue(name) {
 }
 
 /** 校验 pending 能否替换实时文件。 */
-export function validatePending(livePath, pendingText) {
+export function validatePending(livePath, pendingText, metaPath = null) {
   if (typeof pendingText !== "string" || pendingText.trim() === "") return { ok: false, reason: "pending 是空的（面板写坏了？）" };
   if (!pendingText.includes(ENTRY_ID)) return { ok: false, reason: `pending 里没有 ${ENTRY_ID}（不是本插件的 preset）` };
   if (parseEngineBlock(pendingText) === null) return { ok: false, reason: "pending 解析不出 engine 块（结构坏了，拒绝替换）" };
-  let live = "";
-  try { live = nodeFs.readFileSync(livePath, "utf8"); } catch { /* 实时文件不存在也允许 */ }
+  let live = null;
+  try { live = nodeFs.readFileSync(livePath, "utf8"); } catch { /* 实时文件不存在也允许，但基线核验会判为已变化 */ }
   if (live === pendingText) return { ok: false, reason: "与实时文件逐字相同，无需应用" };
+  const resolvedMeta = metaPath ?? `${livePath}${PENDING_SUFFIX}${PENDING_META_SUFFIX}`;
+  if (nodeFs.existsSync(resolvedMeta)) {
+    let meta;
+    try { meta = JSON.parse(nodeFs.readFileSync(resolvedMeta, "utf8")); } catch { return { ok: false, reason: "暂存基线记录损坏，无法确认实时文件是否仍与暂存时一致" }; }
+    if (meta?.version !== 1 || typeof meta.liveSha256 !== "string" || typeof meta.pendingSha256 !== "string") {
+      return { ok: false, reason: "暂存基线记录格式无效，无法确认实时文件是否仍与暂存时一致" };
+    }
+    if (pendingTextSha256(pendingText) !== meta.pendingSha256) return { ok: false, reason: "暂存文件与面板写入时的基线记录不一致（可能被改写）" };
+    if (live === null || pendingTextSha256(live) !== meta.liveSha256) {
+      return { ok: false, reason: "实时 preset 在面板暂存后已变化（安装更新/停机维护或其它修改），拒绝用旧快照覆盖；请重新保存生成新的暂存" };
+    }
+  }
   return { ok: true };
 }
 
@@ -98,6 +110,7 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
   }
   let applied = 0, skipped = 0, conflicts = 0;
   let scanFailed = false;
+  let lockAbortedAt = 0;
   try {
     let scan;
     try {
@@ -146,11 +159,13 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
         if (!lease.ok) {
           console.error(`apply-pending-preset · home patch 锁失效（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；中止应用`);
           process.exitCode = 1;
+          lockAbortedAt = batch.length;
           break;
         }
         const backup = nodeFs.existsSync(preset.file) ? backupLive(preset.file) : { skipped: true, reason: "实时文件不存在" };
         atomicReplace(preset.file, pendingText);
         nodeFs.rmSync(pendingPath, { force: true });
+        nodeFs.rmSync(`${pendingPath}${PENDING_META_SUFFIX}`, { force: true });
         console.log(`  ✓ 已应用 ${nodePath.basename(preset.file)}${backup.skipped ? `（备份跳过：${backup.reason}）` : `（备份 ${nodePath.basename(backup.file)}）`}`);
         applied += 1;
       }
@@ -158,7 +173,9 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
   } finally {
     if (lock !== null && lock.ok) lock.release();
   }
-  if (!scanFailed && applied === 0 && skipped === 0 && conflicts === 0) console.log("  没有待应用的 .pending —— 面板没存过东西，或已经应用过。");
+  if (!scanFailed && lockAbortedAt > 0) {
+    console.log(`  已中止：锁失效前只处理了部分批次，仍有 ${Math.max(0, lockAbortedAt - applied - skipped - conflicts)} 份待应用 .pending 保留在主目录，请关闭 DSH 后重试。`);
+  } else if (!scanFailed && applied === 0 && skipped === 0 && conflicts === 0) console.log("  没有待应用的 .pending —— 面板没存过东西，或已经应用过。");
   else if (!scanFailed) {
     console.log(`  合计：${applied} 份${WRITE ? "已应用" : "待应用"} / ${skipped} 份跳过${conflicts > 0 ? ` / ${conflicts} 份冲突` : ""}`);
     if (WRITE && applied > 0) console.log("  ⇒ **重启 DSH 后才生效**（插件在 boot 时读 preset）。");

@@ -125,7 +125,7 @@ export function main(argv = process.argv.slice(2)) {
   }
   if (argv.includes("--json")) {
     console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: badFrames === 0, unsupported: false, bytes: text.length, ...stats }, null, 2));
-    return 0;
+    return badFrames > 0 ? 1 : 0;
   }
   console.log(`== 会话扫描 · ${nodePath.basename(nodePath.dirname(file))} ==`);
   console.log(`  帧 ${frames}（解压成功 ${okFrames}，坏帧 ${badFrames}${badFrames > 0 ? "，日志不完整" : ""}）· 解压后 ${(text.length / 1e6).toFixed(1)} MB`);
@@ -136,7 +136,7 @@ export function main(argv = process.argv.slice(2)) {
   console.log(
     `  清单消息 **${stats.ledgers}** 份（疑似占位 ${stats.placeholderLike}）· 最大 ${stats.maxChars} 字 · 中位 ${stats.medianChars} 字 · 合计 ${stats.totalChars} 字`,
   );
-  return 0;
+  return badFrames > 0 ? 1 : 0; // 坏帧=日志不完整，与 unsupported 一样非零退出
 }
 
 const invokedDirectly =

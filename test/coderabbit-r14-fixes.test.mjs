@@ -268,12 +268,12 @@ tests["R14-07 session-scan：JSON 与文本输出显式暴露 badFrames/complete
     nodeFs.writeFileSync(file, Buffer.concat([good, bad]));
     const script = nodePath.join(ROOT, "scripts", "session-scan.mjs");
     const jsonRun = spawnSync(process.execPath, [script, "--file", file, "--json"], { encoding: "utf8" });
-    t.eq(jsonRun.status, 0, `JSON 模式应成功退出：${jsonRun.stderr}`);
+    t.eq(jsonRun.status, 1, `不完整日志（坏帧）必须非零退出，供脚本判断：${jsonRun.stderr}`);
     const payload = JSON.parse(jsonRun.stdout);
     t.ok(payload.badFrames >= 1, "JSON 显式包含 badFrames≥1");
     t.eq(payload.complete, false, "存在坏帧时 complete=false");
     const textRun = spawnSync(process.execPath, [script, "--file", file], { encoding: "utf8" });
-    t.eq(textRun.status, 0, `文本模式应成功退出：${textRun.stderr}`);
+    t.eq(textRun.status, 1, `文本模式遇到坏帧也应非零退出：${textRun.stderr}`);
     t.includes(textRun.stdout, "坏帧 1", "文本输出显示坏帧数");
     t.includes(textRun.stdout, "日志不完整", "文本输出显式提示日志不完整");
   } finally {

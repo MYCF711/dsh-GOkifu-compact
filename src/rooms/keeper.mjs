@@ -365,25 +365,18 @@ export function extractToolResultEvidence(event) {
       errorSnippet: "",
       ...(raw.weak ? { weak: raw.weak } : {}),
     };
-    const facts = extractValueFacts({
-      tool,
-      result: text,
-      resultKind: resultKindForValueFacts(raw, tool, undefined),
-      evidenceSeq: seq,
-    });
-    return { verdict, facts };
+    return verdict;
   };
-  const shell = verdictFor("bash");
-  const write = verdictFor("write");
-  const read = verdictFor("read");
-  const local = verdictFor("todo_write");
-  const other = verdictFor("x");
-  return {
-    callId,
-    seq,
-    verdicts: { shell: shell.verdict, write: write.verdict, read: read.verdict, local: local.verdict, other: other.verdict },
-    valueFacts: { shell: shell.facts, write: write.facts, read: read.facts, local: local.facts, other: other.facts },
+  const verdicts = {
+    shell: verdictFor("bash"),
+    write: verdictFor("write"),
+    read: verdictFor("read"),
+    local: verdictFor("todo_write"),
+    other: verdictFor("x"),
   };
+  // 只保留无正文的结算结论；值事实可能含原文短值/引文，绝不预计算或持久化，
+  // 恢复时必须从原会话日志取回原始 tool/result 后按真实工具名/参数现场抽取。
+  return { callId, seq, verdicts };
 }
 
 function evidenceBucket(toolName) {
@@ -416,26 +409,8 @@ export function settleToolResultFromEvidence(g, state, evidence) {
   });
   const seq = Number(evidence.seq);
   if (edge.evidence && typeof edge.evidence === "object" && Number.isFinite(seq)) edge.evidence.end = seq;
-  // 恢复预计算的值事实（只保留最小六字段）；旧证据没有该字段时清掉陈旧值。
-  const bucket = evidenceBucket(toolName);
-  const storedFacts = Array.isArray(evidence?.valueFacts?.[bucket]) ? evidence.valueFacts[bucket] : [];
-  const restoredFacts = storedFacts.filter((fact) =>
-    fact && typeof fact === "object" && !Array.isArray(fact) &&
-    typeof fact.kind === "string" && (typeof fact.value === "string" || typeof fact.value === "number" || typeof fact.value === "boolean") &&
-    typeof fact.quote === "string" && fact.quote !== "" &&
-    Number.isSafeInteger(fact.evidenceSeq) && fact.evidenceSeq >= 0 &&
-    Number.isSafeInteger(fact.validAtSeq) && fact.validAtSeq >= 0 &&
-    typeof fact.source === "string" && fact.source !== ""
-  ).slice(0, 8).map((fact) => ({
-    kind: fact.kind,
-    value: fact.value,
-    quote: fact.quote.slice(0, 320),
-    evidenceSeq: fact.evidenceSeq,
-    validAtSeq: fact.validAtSeq,
-    source: fact.source,
-  }));
-  if (restoredFacts.length > 0) edge.valueFacts = restoredFacts;
-  else delete edge.valueFacts;
+  // 证据只结算结果状态，不恢复值事实（旧版预计算 valueFacts 已废弃）；旧值清掉避免陈旧。
+  delete edge.valueFacts;
   return { changed: true, note: `${edgeId} → ${verdict.result}` };
 }
 
@@ -495,6 +470,7 @@ export function observeEvent(g, event, state) {
       state.lastUserNodeId = id;
       // 用户的新消息开启一条新的主路径：把当前 agent 节点挂到最近的 user 节点下
       state.lastNodeId = id;
+      state.lastNodeFromGraph = false;
       // 用户纠正 ⇒ 约束集变化 ⇒ 之后的节点必然是新状态
       state.constraintDirty = true;
       return { changed: true, note: `user node ${id}` };
@@ -615,6 +591,7 @@ export function observeEvent(g, event, state) {
         });
         for (const edge of edges) edge.to = node.id;
         state.lastNodeId = node.id;
+        state.lastNodeFromGraph = false; // 游标由实时 step/end 推进，delta 恢复时不得用图推导值盖掉
         state.stepEdges = [];
         changed = true;
       }

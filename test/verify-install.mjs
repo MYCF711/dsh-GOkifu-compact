@@ -278,23 +278,26 @@ function versionSuccessor(v) {
   return `${v.major}.${v.minor}.${v.patch}-${v.pre.join(".")}.0`;
 }
 
-function clauseIsEmpty({ lower, lowerInclusive, upper, upperInclusive }) {
-  // 找下界允许的最小版本，再看它是否落在上界内；相邻边界（如 >0.2.0 <0.2.1-0）
-  // 之间没有任何合法版本，不能只靠端点比较判成非空。
-  if (lower === null) {
-    const minimum = parseVersion("0.0.0-0");
-    if (upper === null) return false;
-    const c = compareVersion(`${minimum.major}.${minimum.minor}.${minimum.patch}-${minimum.pre.join(".")}`, upper);
-    return c > 0 || (c === 0 && !upperInclusive);
-  }
-  const parsedLower = parseVersion(lower);
-  if (parsedLower === null) return false;
-  const candidate = lowerInclusive ? lower : versionSuccessor(parsedLower);
-  if (upper === null) return false;
-  const c = compareVersion(candidate, upper);
-  if (c > 0) return true;
-  if (c === 0) return !upperInclusive;
-  return false;
+function clauseRangeText(clause) {
+  return clause.comparators.map(({ op, version }) => `${op}${version}`).join(" ");
+}
+
+/** 当前段允许的最低候选（排他下界取其版本后继），无下界从 0.0.0-0 起。 */
+function clauseMinimalCandidate(clause) {
+  if (clause.lower === null) return "0.0.0-0";
+  const parsedLower = parseVersion(clause.lower);
+  if (parsedLower === null) return null;
+  return clause.lowerInclusive ? clause.lower : versionSuccessor(parsedLower);
+}
+
+function clauseIsEmpty(clause) {
+  // 找下界允许的最小版本，再交给公开 satisfies（与 evaluateManifest 同一 includePrerelease 语义）
+  // 检查它是否真的能落进该段；不能用 compareVersion 手写端点比较，否则会漏掉预发布区间。
+  const rangeText = clauseRangeText(clause);
+  if (rangeText === "") return false;
+  const candidate = clauseMinimalCandidate(clause);
+  if (candidate === null) return false;
+  return !satisfies(candidate, rangeText, { includePrerelease: true });
 }
 
 /** 范围文本是否可解析但全部由空分段组成（矛盾/不可满足）。 */
@@ -310,11 +313,15 @@ export function rangeExactVersion(range) {
   let exact = null;
   for (const clause of ranges) {
     if (clauseIsEmpty(clause)) continue;
-    const { lower, lowerInclusive, upper, upperInclusive } = clause;
-    if (lower === null || upper === null) return null;
-    if (compareVersion(lower, upper) !== 0 || !lowerInclusive || !upperInclusive) return null;
-    if (exact === null) exact = lower;
-    else if (compareVersion(exact, lower) !== 0) return null;
+    const rangeText = clauseRangeText(clause);
+    const candidate = clauseMinimalCandidate(clause);
+    const parsedCandidate = candidate === null ? null : parseVersion(candidate);
+    if (candidate === null || parsedCandidate === null) return null;
+    // 最小可行版必须真的被该段接纳；它的紧邻后继若也落在段内，说明不止一个可行版本。
+    if (!satisfies(candidate, rangeText, { includePrerelease: true })) return null;
+    if (satisfies(versionSuccessor(parsedCandidate), rangeText, { includePrerelease: true })) return null;
+    if (exact === null) exact = candidate;
+    else if (compareVersion(exact, candidate) !== 0) return null;
   }
   return exact;
 }
@@ -351,13 +358,10 @@ export function rangeLowerBound(range) {
 /** 下界边界本身是否被某个范围接纳（排他下界按「紧邻其上的版本」检查）。 */
 function lowerBoundAcceptedByRange(lowerBound, range) {
   if (lowerBound.inclusive) return satisfies(lowerBound.version, range);
-  const ranges = parseRange(range);
-  if (ranges === null) return false;
-  return ranges.some((clause) => {
-    const lowerOk = clause.lower === null || compareVersion(clause.lower, lowerBound.version) <= 0;
-    const upperOk = clause.upper === null || compareVersion(clause.upper, lowerBound.version) > 0;
-    return lowerOk && upperOk;
-  });
+  // 排他下界本身不被接纳；检查其紧邻后继，并复用公开 satisfies 以免漏掉预发布比较子规则。
+  const parsed = parseVersion(lowerBound.version);
+  if (parsed === null) return false;
+  return satisfies(versionSuccessor(parsed), range, { includePrerelease: true });
 }
 
 /**
@@ -701,7 +705,8 @@ export function verifyInstall(options = {}) {
   const failed = checks.filter((c) => !c.ok && c.severity !== "warn").length;
   const warnings = checks.filter((c) => c.severity === "warn").length;
   // presetName 给 CLI 头部展示用（两代发现到的真实名字；没有就是 null）——**仅展示，不参与判据/退出码**。
-  return { checks, failed, warnings, install, profileDir: PROFILE_DIR, presetFile: preset?.file ?? LEGACY_PRESET_FILE, presetName: preset?.name ?? null };
+  const failedNames = checks.filter((c) => !c.ok && c.severity !== "warn").map((c) => c.name);
+  return { checks, failed, failedNames, warnings, install, profileDir: PROFILE_DIR, presetFile: preset?.file ?? LEGACY_PRESET_FILE, presetName: preset?.name ?? null };
 }
 
 /** 命令行入口：打印 + 退出码。 */

@@ -268,17 +268,16 @@ export function sanitizeSummaryIds(text, graph, range) {
     while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
     const trimUnmatchedClose = (text, open, close) => {
       let opens = 0;
-      let closes = 0;
       for (let k = 0; k < text.length; k += 1) {
         if (text[k] === open) opens += 1;
-        else if (text[k] === close) closes += 1;
+        else if (text[k] === close) {
+          // 第一个没有内部配对的开括号对应的右括号就是 Markdown 链接/括注的结束边界；
+          // 后面紧跟的 `,n999` 等普通文本不能再并进受保护 URL。
+          if (opens === 0) return text.slice(0, k);
+          opens -= 1;
+        }
       }
-      let end = text.length;
-      while (end > 0 && text[end - 1] === close && closes > opens) {
-        end -= 1;
-        closes -= 1;
-      }
-      return text.slice(0, end);
+      return text;
     };
     token = trimUnmatchedClose(token, "(", ")");
     token = trimUnmatchedClose(token, "[", "]");

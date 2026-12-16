@@ -550,7 +550,7 @@ export function toJSON(g) {
 }
 
 /** 只接受安全的十进制正截止序号；对象/自有 toString/NaN/负数/小数一律视为非法。 */
-function normalizeHistoryPending(raw) {
+export function normalizeHistoryPending(raw) {
   if (typeof raw === "number") {
     return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
   }
@@ -598,28 +598,8 @@ function sanitizeHistoryOrphans(raw) {
       verdicts[bucket] = cleanVerdict;
     }
     if (Object.keys(verdicts).length === 0) continue;
-    const rawFacts = entry.valueFacts && typeof entry.valueFacts === "object" && !Array.isArray(entry.valueFacts) ? entry.valueFacts : null;
-    const valueFacts = {};
-    if (rawFacts !== null) {
-      for (const bucket of ["shell", "write", "read", "local", "other"]) {
-        const list = rawFacts[bucket];
-        if (!Array.isArray(list)) continue;
-        const clean = [];
-        for (const fact of list) {
-          if (!fact || typeof fact !== "object" || Array.isArray(fact)) continue;
-          if (typeof fact.kind !== "string") continue;
-          if (!(typeof fact.value === "string" || typeof fact.value === "number" || typeof fact.value === "boolean")) continue;
-          if (typeof fact.quote !== "string" || fact.quote === "") continue;
-          if (!Number.isSafeInteger(fact.evidenceSeq) || fact.evidenceSeq < 0) continue;
-          if (!Number.isSafeInteger(fact.validAtSeq) || fact.validAtSeq < 0) continue;
-          if (typeof fact.source !== "string" || fact.source === "") continue;
-          clean.push({ kind: fact.kind, value: fact.value, quote: fact.quote.slice(0, 320), evidenceSeq: fact.evidenceSeq, validAtSeq: fact.validAtSeq, source: fact.source });
-          if (clean.length >= 8) break;
-        }
-        if (clean.length > 0) valueFacts[bucket] = clean;
-      }
-    }
-    out.push({ callId: entry.callId, seq, verdicts, ...(Object.keys(valueFacts).length > 0 ? { valueFacts } : {}) });
+    // 旧版把含原文短值/引文的 valueFacts 写进图；加载边界直接丢弃，恢复时从原会话日志重新抽取。
+    out.push({ callId: entry.callId, seq, verdicts });
   }
   return out.slice(-100);
 }
@@ -634,6 +614,13 @@ export function fromJSON(text, { heal = false } = {}) {
     if (obj[key] === null || typeof obj[key] !== "object") throw new Error(`graph: corrupt ${key}`);
   }
   if (!Array.isArray(obj.order)) throw new Error("graph: corrupt order");
+  if (Object.prototype.hasOwnProperty.call(obj, "historyPending")) {
+    // 基线/恢复/flush 统一边界：对象（含 {"toString":null}）不是 Number() 可安全强转的值，
+    // 不能用 Number() 触发 TypeError；非法类型直接丢弃待补标记，由调用方按无待补继续。
+    const pending = normalizeHistoryPending(obj.historyPending);
+    if (pending === null) delete obj.historyPending;
+    else obj.historyPending = pending;
+  }
   if (Object.prototype.hasOwnProperty.call(obj, "historyOrphans")) {
     const clean = sanitizeHistoryOrphans(obj.historyOrphans);
     if (clean.length > 0) obj.historyOrphans = clean;
@@ -1657,10 +1644,18 @@ export function decodeDeltaFrames(text, baseHash) {
     }
     const frameBase = line.slice(0, p1);
     if (frameBase !== baseHash) {
-      // 基线已重写（压缩后留下的旧帧）⇒ 整段忽略，**且这不是坏帧**。
-      // ★ C695：这里以前置 `badTail = true`，调用方于是把「基线换了」当「文件坏了」——
-      //   既打误导日志（"delta 尾部有坏帧"），又把 delta 文件**重写成空**。
-      //   现在单列成 `staleBase`：`badTail` 只表示"校验和/格式坏了"，语义不再混。
+      // 只有**结构完整且校验/JSON 都合法**的异基线帧才是「基线已重写留下的旧帧」；
+      // 半写/乱码尾部恰好带不同前缀时必须判 badTail（截断并报历史不完整），不能当旧帧静默吞掉。
+      const staleSum = Number(line.slice(p1 + 1, p2));
+      const staleBody = line.slice(p2 + 1);
+      let completeStaleFrame = Number.isFinite(staleSum) && checksum31(staleBody) === staleSum;
+      if (completeStaleFrame) {
+        try { JSON.parse(staleBody); } catch { completeStaleFrame = false; }
+      }
+      if (!completeStaleFrame) {
+        badTail = true;
+        break;
+      }
       staleBase = true;
       break;
     }

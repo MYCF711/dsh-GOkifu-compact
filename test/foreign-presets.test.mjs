@@ -924,11 +924,21 @@ tests["F22c 节点属性匹配线性：恶意连续 & 不触发指数回溯"] = 
     "  - id: compaction-basic",
     "    name: '@deepseek-ai/dsh-compaction-basic'",
   ].join("\n");
-  const started = Date.now();
-  t.eq(blockScalarHeaderIndent(evil), null, "恶意属性串不是块标量头");
-  t.eq(hasNativeCompaction(block), true, "后续真实压缩成员仍应被扫描到");
-  const elapsed = Date.now() - started;
-  t.ok(elapsed < 200, `属性解析必须线性完成，实际耗时 ${elapsed}ms`);
+  // 在子进程里按 CPU 时间（user+system）衡量：进程被暂停/调度饥饿不会把线性实现误报成指数回溯。
+  const modUrl = pathToFileURL(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "rooms", "foreign-presets.mjs")).href;
+  const probe = [
+    `const mod = await import(${JSON.stringify(modUrl)});`,
+    `const evil = "suffix: !" + "&".repeat(26) + " x";`,
+    `const block = ["plugins:", "  " + evil, "  - id: compaction-basic", "    name: '@deepseek-ai/dsh-compaction-basic'"].join(String.fromCharCode(10));`,
+    `let good = true; const started = process.cpuUsage();`,
+    `for (let i = 0; i < 100; i += 1) { if (mod.blockScalarHeaderIndent(evil) !== null) good = false; if (mod.hasNativeCompaction(block) !== true) good = false; }`,
+    `const cpu = process.cpuUsage(started); console.log(JSON.stringify({ good, micros: cpu.user + cpu.system }));`,
+  ].join(String.fromCharCode(10));
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8", timeout: 5000 });
+  t.eq(run.status, 0, `性能探针子进程必须正常退出：${run.stderr ?? ""}`);
+  const measured = JSON.parse((run.stdout ?? "").trim());
+  t.eq(measured.good, true, "恶意属性串不是块标量头，且后续真实压缩成员仍应被扫描到");
+  t.ok(measured.micros < 200_000, `属性解析必须线性完成，实际 CPU 时间 ${measured.micros}µs`);
 };
 
 tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时文件不读 .pending"] = async (t) => {

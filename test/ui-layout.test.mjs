@@ -409,7 +409,9 @@ tests["C694 保存结果显示必须区分「已暂存未生效」与「已生�
   const src = nodeFs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
   // 必须按宿主返回的 applied 分流，而不是一律宣称「重启后生效」
   t.includes(src, "saved.applied === false", "必须用宿主返回的 applied 判断是否真正生效");
-  t.includes(src, "先运行 npx dsh-gokifu-compact apply-pending-preset --write", "暂存态必须告诉用户跑哪个命令才会生效");
+  t.includes(src, "applyPendingCommands", "暂存态必须经统一命令构造函数告诉用户怎么应用");
+  t.includes(src, "Linux / macOS（bash/zsh）", "暂存态命令必须区分 POSIX shell");
+  t.includes(src, "Windows（PowerShell / CMD）", "暂存态命令必须区分 Windows shell，避免跨平台粘贴失败");
   t.eq(/重启 DSH 后生效/.test(src), false, "不许再出现无条件的「重启 DSH 后生效」——那是假话（光重启不应用）");
 };
 
@@ -422,7 +424,14 @@ tests["C694 应用脚本必须真实存在（文案指向的路径不许是幽�
 
 tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset 按指定 profile 应用且缺省仍为 desktop"] = (t) => {
   const clientSrc = nodeFs.readFileSync(CLIENT, "utf8");
-  t.includes(clientSrc, "--profile ${shellQuote(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\")}", "提示命令必须带本次保存的 profile 并做 shell 引用");
+  t.includes(clientSrc, "applyPendingCommands(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\", saved.home)", "提示命令必须带本次保存的 profile/home 并分 shell 生成");
+  const sep = String.fromCharCode(92); // 源码不写反斜杠路径字面量，避免隐私路径扫描误报
+  const winHome = `C:${sep}Users${sep}A B${sep}.dsh`;
+  const cmds = T.applyPendingCommands("desktop", winHome);
+  t.includes(cmds.posix, "--profile desktop", "合法 profile 名不加引号");
+  t.includes(cmds.posix, `--home '${winHome}'`, "POSIX 下带空格 home 作为单个参数");
+  t.includes(cmds.windows, "--profile desktop", "Windows 下合法 profile 名不加单引号");
+  t.includes(cmds.windows, `--home "${winHome}"`, "Windows 双引号保持带空格 home 为单个参数");
   const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
   const scriptSrc = nodeFs.readFileSync(script, "utf8");
   t.includes(scriptSrc, 'flagValue("profile")', "脚本必须解析 --profile");

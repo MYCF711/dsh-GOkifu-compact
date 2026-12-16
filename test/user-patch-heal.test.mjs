@@ -422,7 +422,6 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
     Math.random = () => 0.25;
     const nonce = Math.floor(0.25 * 0x7fffffff).toString(16);
     const collisionExisting = nodePath.join(home, `${prefix}${process.pid}-${fixedTs}-${nonce}0`);
-    nodeFs.writeFileSync(collisionExisting, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
     const originalOpen = nodeFs.openSync;
     const injectedOpenPaths = [];
     let collisionRealOpen = null;
@@ -439,6 +438,8 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
           collisionRealAttempt = 1;
           collisionOpenArgs = args;
           try {
+            // 模拟恰好同时落盘的另一个创建者：在本次独占打开前让目标文件出现，真实触发 EEXIST。
+            if (!nodeFs.existsSync(file)) originalWrite.call(nodeFs, file, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
             collisionRealOpen = originalOpen.call(this, file, ...args);
             return collisionRealOpen;
           } catch (error) {

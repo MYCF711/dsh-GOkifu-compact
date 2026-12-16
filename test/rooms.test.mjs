@@ -522,12 +522,12 @@ export const tests = {
 
   "A2-1：preset-format 房间的 8 个导出面齐全且 install.mjs 兼容再导一致"(t) {
     const room = nodeFs.readFileSync(nodePath.join(SRC, "rooms", "preset-format.mjs"), "utf8");
-    for (const name of ["PKG_NAME", "ENTRY_ID", "replaceCompactionBlock", "engineBlock", "parseEngineBlock", "renderEngineBlock", "KEY_COMMENTS"]) {
+    for (const name of ["PKG_NAME", "ENTRY_ID", "replaceCompactionBlock", "replaceEngineBlockRaw", "engineBlock", "parseEngineBlock", "renderEngineBlock", "KEY_COMMENTS"]) {
       const declared = room.includes(`export const ${name}`) || room.includes(`export function ${name}`);
       t.eq(declared, true, `房间必须导出 ${name}`);
     }
     const install = nodeFs.readFileSync(nodePath.join(ROOT, "scripts", "install.mjs"), "utf8");
-    t.includes(install, "export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS }", "install.mjs 必须保留兼容再导");
+    t.includes(install, "export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS }", "install.mjs 必须保留兼容再导");
     t.notIncludes(install, "export function replaceCompactionBlock", "install.mjs 不得再有自持实现");
   },
 

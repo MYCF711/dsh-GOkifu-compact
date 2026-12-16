@@ -26,9 +26,11 @@ export const ENTRY_ID = "gokifu-compact";
  * @returns 新文本；找不到返回 null
  */
 export function replaceCompactionBlock(text, blockLines) {
+  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const scalarTracker = createBlockScalarTracker();
-  const inBlockScalar = lines.map((line) => scalarTracker.skipLineKind(line).blockScalar);
+  // 只排除块标量正文里的伪成员；块标量头本身仍参与缩进边界判断（浅缩进的 suffix: | 必须结束组）。
+  const inBlockScalar = lines.map((line, i) => scalarTracker.skipLineKind(line).blockScalar && !isBlockScalarHeader(line.trimStart()));
   const startPattern = /^(\s*)- id: compaction-basic\s*$/;
   let start = -1;
   let foundIndent = "";
@@ -59,7 +61,20 @@ export function replaceCompactionBlock(text, blockLines) {
     }
   }
   const replacement = blockLines.map((line) => foundIndent + line);
-  return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join("\n");
+  return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join(eol);
+}
+
+/** 在保留原始换行符（含 CRLF）的文本里，按 parseEngineBlock 的行范围替换 raw。 */
+export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
+  if (!parsed || typeof parsed.raw !== "string" || !Number.isInteger(parsed.rawStartLine) || !Number.isInteger(parsed.rawEndLine)) return null;
+  const matches = [...String(text).matchAll(/\r?\n/g)];
+  const offsetOf = (line) => (line <= 0 ? 0 : matches[line - 1].index + matches[line - 1][0].length);
+  if (parsed.rawEndLine > matches.length + 1) return null;
+  const start = offsetOf(parsed.rawStartLine);
+  const end = offsetOf(parsed.rawEndLine);
+  if (!(start <= end) || end > text.length) return null;
+  const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(text) ? "\r\n" : "\n");
+  return text.slice(0, start) + rewrittenRaw.replace(/\n/g, eol) + text.slice(end);
 }
 
 /** 我们的引擎块（不含缩进，缩进由 replaceCompactionBlock 加）。 */
@@ -180,6 +195,9 @@ export function parseEngineBlock(text) {
     }
   }
   const raw = lines.slice(first, end).join("\n");
+  // 原始行号：调用方需在带 CRLF 的原文中按同一行范围定位，不能拿归一化后的 raw 做子串替换。
+  const rawStartLine = first;
+  const rawEndLine = end;
   const config = {};
   let configIndent = -1;
   let fieldIndent = -1;
@@ -221,8 +239,8 @@ export function parseEngineBlock(text) {
       break;
     }
     const rawValue = m[2].trim();
-    if (rawValue === "" || rawValue.startsWith("#") || /^(?:[|>])/.test(rawValue)) {
-      configError = `config 字段 ${m[1]} 是嵌套/块标量，无法安全保留`;
+    if (rawValue === "" || rawValue.startsWith("#") || isBlockScalarHeader(rawValue) || /^[!&]/.test(rawValue)) {
+      configError = `config 字段 ${m[1]} 是嵌套/块标量或节点属性，无法安全保留`;
       break;
     }
     // 只有 foreignPresets 保留历史空集合兼容规则（`[]`/`{}` → 空串）；其它字段的 YAML
@@ -263,8 +281,8 @@ export function parseEngineBlock(text) {
     config[m[1]] = value;
   }
   return configError === null
-    ? { indent, raw, config, commentLines: [] }
-    : { indent, raw, config, commentLines: [], configError };
+    ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
+    : { indent, raw, rawStartLine, rawEndLine, config, commentLines: [], configError };
 }
 
 /** 旧版预设迁移：只把引擎块的直接 `name:` 行改为新入口，保留配置与注释原样。 */
@@ -309,14 +327,41 @@ export function rewriteEngineName(raw) {
       if (ch === "#" && k > 0 && /[ \t]/.test(rest[k - 1])) { comment = ` ${rest.slice(k).trim()}`; break; }
     }
     const indent = " ".repeat(lead);
-    lines[i] = `${indent}name: '${PKG_NAME}/engine'${comment}`;
+    const replacement = `${indent}name: '${PKG_NAME}/engine'${comment}`;
+    const bareRest = rest.replace(/\s+#.*$/, "").trim();
+    const isBlock = isBlockScalarHeader(rest) || /^(?:[!&]\S*\s*)+$/.test(bareRest);
+    if (isBlock && isBlockScalarHeader(rest)) {
+      // 块标量/多行节点：连正文一起替换，不能把旧正文留在新单行 name 下面。
+      let end = i + 1;
+      while (end < lines.length) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
+        end += 1;
+      }
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+      lines.splice(i, end - i, replacement);
+    } else if (/^(?:[!&]\S*\s*)+$/.test(bareRest) || /^[|>]/.test(bareRest)) {
+      // 属性行/普通块标量头后面可能另起一行写正文，同样整段替换。
+      let end = i + 1;
+      while (end < lines.length) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
+        end += 1;
+      }
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+      lines.splice(i, end - i, replacement);
+    } else {
+      lines[i] = replacement;
+    }
     return lines.join("\n");
   }
   return null;
 }
 
 /** 解析单行 YAML 标量（引号、转义、行尾注释；不把注释当值）。 */
-function parseScalar(raw) {
+export function parseScalar(raw) {
   const text = String(raw ?? "").replace(/^[ \t]+/, "");
   if (text === "" || text.startsWith("#")) return undefined;
   const quote = text[0];

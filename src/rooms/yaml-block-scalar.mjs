@@ -184,6 +184,22 @@ export function isBlockScalarHeader(content) {
   return blockScalarHeaderIndent(content) !== null;
 }
 
+/** 该行是否是块标量节点属性所在行（标量头或换行书写的 tag/anchor 属性行），用于收集 &锚点 而不扫正文。 */
+export function isBlockScalarPropertyLine(line) {
+  const text = String(line ?? "");
+  if (text.trim() === "" || text.trim().startsWith("#")) return false;
+  const lead = trimStartLength(text);
+  const content = text.slice(lead);
+  if (blockScalarHeaderIndent(content) !== null) return true;
+  if (blockScalarPropertyParentIndent(content) !== null) return true;
+  const { rest } = splitSeqPrefix(content);
+  if (isNodePropertiesOnly(rest)) return true;
+  const km = BLOCK_SCALAR_KEY_RE.exec(rest);
+  if (km === null) return false;
+  const after = rest.slice(km[0].length).replace(/^\s*/, "");
+  return isNodePropertiesOnly(after);
+}
+
 
 /**
  * 按 YAML 层级定位 preset 块里真正的 `config.plugins` 序列成员（只返回成员里 `- id:` 行及其
@@ -282,32 +298,44 @@ export function findCompactionPluginMembers(inputLines) {
         i = nextNonBlank(i + 1);
         continue;
       }
-      const itemContent = raw.slice(lead).replace(/^-[ \t]*/, "");
-      const idEntry = parseKey(itemContent);
-      if (idEntry?.key !== "id") {
-        i = nextNonBlank(i + 1);
-        continue;
-      }
+      // 组成员的直接字段才决定 id/group/config；首键可能是 group: true，不能要求 id 必须在首行。
       const memberFieldIndent = seqIndent + 2;
-      const idIndex = i;
+      const fields = [];
+      const firstRest = raw.slice(lead).replace(/^-[ \t]*/, "");
+      const firstEntry = parseKey(firstRest);
+      if (firstEntry !== null) fields.push({ key: firstEntry.key, rest: firstEntry.rest, index: i });
+      let itemEnd = i + 1;
+      for (; itemEnd < lines.length; itemEnd += 1) {
+        const line = lines[itemEnd];
+        if (line.trim() === "" || line.trim().startsWith("#")) continue;
+        if (skip[itemEnd]) {
+          // 块标量正文：跳过但仍在当前成员范围内；头行本身按缩进参与边界。
+        }
+        const lineLead = leadOf(line);
+        if (lineLead <= seqIndent) break;
+        if (lineLead === memberFieldIndent) {
+          const entry = parseKey(contentOf(line));
+          if (entry !== null) fields.push({ key: entry.key, rest: entry.rest, index: itemEnd });
+        }
+      }
+      let idField = null;
       let nameIndex = null;
       let isGroup = false;
       let configLineIndex = -1;
-      const second = nextVisible(i + 1);
-      for (let j = second; j >= 0; j = nextVisible(j + 1)) {
-        const jLead = leadOf(lines[j]);
-        if (jLead <= seqIndent) break; // 下一个同级成员或退出本序列
-        if (jLead !== memberFieldIndent) continue;
-        const entry = parseKey(contentOf(lines[j]));
-        if (entry === null) continue;
-        if (j === second && entry.key === "name") nameIndex = j;
-        if (entry.key === "group" && /^true(?:\s+#.*)?$/i.test(entry.rest.trim())) isGroup = true;
-        if (entry.key === "name" && scalarValue(entry.rest) === "cordis:group") isGroup = true;
-        if (entry.key === "config" && /^\s*(?:#.*)?$/.test(entry.rest)) configLineIndex = j;
+      for (const field of fields) {
+        if (field.key === "id" && idField === null) idField = field;
+        if (field.key === "name" && nameIndex === null && field === fields.find((f) => f.key === "name")) nameIndex = field.index;
+        if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
+        if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
+        if (field.key === "config" && /^\s*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
       }
-      members.push({ idIndex, nameIndex });
-      if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent);
+      if (idField !== null) {
+        const idIndex = idField.index;
+        members.push({ idIndex, nameIndex });
+        if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent);
+      }
       i = nextNonBlank(i + 1);
+      if (i >= 0 && leadOf(lines[i]) < seqIndent) break;
     }
   };
   scanSequence(pluginsIndex, configChildIndent);

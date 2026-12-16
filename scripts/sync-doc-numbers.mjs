@@ -288,29 +288,18 @@ export const TARGETS = Object.freeze([
     re: new RegExp(`(\`node test\\/run\\.mjs\` → \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
     want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
+  // 历史巡检/快照表（2026-11-01、2026-11-02 的当次实测）记录的是当时事实，绝不随当前基线改写；
+  // 这里只同步各文档里单独标出的「当前全量测试（自动同步）」行。
   {
     file: "docs/压缩的重注入契约.md",
-    what: "§7 端到端复核 · 全量测试（最后一次实测）",
-    re: new RegExp(`(最后一次实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
-    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
-  },
-  {
-    file: "docs/压缩的重注入契约.md",
-    what: "§7 端到端复核 · 步骤①判读",
-    // 判读列必须随当次计数更新：有 failed 就不能继续显示通过；0 failed 才是全绿。
-    re: /(?<=^\| ① \| `node test\/run\.mjs` \|[^\n]*\| )([^|\n]*?)(?= \|$)/gm,
-    want: (m, v) => (v.failed > 0 ? `❌ 未通过（当次含 ${v.failed} failed）` : "✅ 全绿"),
-  },
-  {
-    file: "docs/压缩的重注入契约.md",
-    what: "巡检记录 · 全量测试（最近实测）",
-    re: new RegExp(`(最近实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    what: "当前全量测试基线（单独于历史巡检记录）",
+    re: new RegExp(`(当前全量测试（自动同步）：\\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
     want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "docs/发布就绪-2026-11-02.md",
-    what: "契约表 · 全量测试通过数",
-    re: new RegExp(`(\\| 手写契约 \\| \`node test\\/run\\.mjs\` \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    what: "当前全量测试基线（契约表当前行）",
+    re: new RegExp(`(\\| 当前全量测试（自动同步） \\| \`node test\\/run\\.mjs\` \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
     want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {

@@ -410,6 +410,10 @@ tests["CR2-11 verify-install：空分段不拉低下界；精确版/不可满足
   const { evaluateManifest, rangeExactVersion, rangeIsUnsatisfiable, DSH_PEERS } = await import("./verify-install.mjs");
   t.eq(rangeIsUnsatisfiable(">=0.1.0 <0.1.0 || ^0.2.0"), false, "至少一个非空分段就有解");
   t.eq(rangeIsUnsatisfiable(">=0.2.0 <0.2.0"), true, "空分段并集不可满足");
+  t.eq(rangeIsUnsatisfiable(">0.2.0 <0.2.1-0"), true, "独占下界与下一个预发布上界之间没有合法版本");
+  t.eq(rangeIsUnsatisfiable(">=0.2.0 <0.2.1-0"), false, "包含下界 0.2.0 时范围非空");
+  t.eq(rangeIsUnsatisfiable(">0.2.0-rc.1 <0.2.0-rc.1.1"), false, "预发布独占下界存在最小后继 rc.1.0");
+  t.eq(rangeExactVersion(">0.2.0 =0.2.0"), null, "矛盾范围不是精确版");
   t.eq(rangeExactVersion(">=0.2.0 <=0.2.0"), "0.2.0", "等价精确版识别");
   const peerRange = "^0.2.0";
   const manifest = {

@@ -482,10 +482,13 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     lastEnd = frame.end;
   }
   if (!out.stopped) {
+    // 先把尚未计入的尾部损坏区间算进来：有坏尾时不能把最后一条未换行的 carry 当成干净 EOF 记录。
+    const badBeforeTail = out.badFrames;
+    countBadBefore(Number.POSITIVE_INFINITY);
+    const corruptTail = out.badFrames > badBeforeTail;
     feedText(decoder.end());
-    if (carry.trim() !== "") feed(carry);
-    // 完整读完（没有提前停止）：尾部所有损坏区间都属于本次消费。
-    if (!out.stopped) countBadBefore(Number.POSITIVE_INFINITY);
+    if (!corruptTail && carry.trim() !== "") feed(carry);
+    if (corruptTail) carry = "";
   }
   return out;
 }

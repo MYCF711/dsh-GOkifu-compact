@@ -32,7 +32,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 
-import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, findCompactionPluginMembers } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, findCompactionPluginMembers, isBlockScalarPropertyLine } from "./yaml-block-scalar.mjs";
 export { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent };
 
 /** 我们自己，永不扫描（否则会把自己的四个 preset 当成「第三方」）。 */
@@ -107,7 +107,7 @@ function parseYamlScalarRest(rawRest) {
 
 /** 若该行是 `- id: preset-*` 条目行，按 YAML 标量语义返回 id（忽略引号与行尾注释）。 */
 function parsePresetEntryLine(line) {
-  const m = /^(\s{0,4})-\s+id\s*:(.*)$/.exec(String(line ?? ""));
+  const m = /^(\s{0,4})-\s+(?:id|'id'|"id")\s*:(.*)$/.exec(String(line ?? ""));
   if (m === null) return null;
   const rawId = parseYamlScalarRest(m[2]);
   if (rawId === null || !/^preset-[A-Za-z0-9._-]+$/.test(rawId)) return null;
@@ -320,9 +320,7 @@ export function hasExternalAnchorReference(blockText) {
   const lines = splitLines(blockText);
   const tracker = createBlockScalarTracker();
   const anchors = new Set();
-  for (const line of lines) {
-    if (tracker.skipLine(line)) continue;
-    const clean = stripYamlComment(line);
+  const scanTokens = (clean, allowAlias) => {
     let quote = null;
     for (let i = 0; i < clean.length; i += 1) {
       const ch = clean[i];
@@ -347,12 +345,21 @@ export function hasExternalAnchorReference(blockText) {
       if (m === null) continue;
       if (ch === "&") {
         anchors.add(m[0]);
-      } else if (!anchors.has(m[0])) {
+      } else if (allowAlias && !anchors.has(m[0])) {
         // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
         return true;
       }
       i += m[0].length;
     }
+    return false;
+  };
+  for (const line of lines) {
+    if (tracker.skipLine(line)) {
+      // 块标量正文不扫；但 `suffix: &prompt |` 这类头行上的节点属性定义仍是本块本地锚点。
+      if (isBlockScalarPropertyLine(line) && scanTokens(stripYamlComment(line), false)) return true;
+      continue;
+    }
+    if (scanTokens(stripYamlComment(line), true)) return true;
   }
   return false;
 }
@@ -415,40 +422,61 @@ function hasDirectDisabledTrue(blockText, idIndent = 0) {
 }
 
 /** 把后续同 ID 部分更新里的直接字段合并进原生块；只动源块自己的直接字段层。 */
+function directFieldNodes(lines, fieldIndent) {
+  const scalars = createBlockScalarTracker();
+  const nodes = new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+    const lead = trimStartLength(raw);
+    if (lead !== fieldIndent) continue;
+    const content = raw.slice(lead);
+    const skipped = scalars.skipLine(raw);
+    if (skipped && !isBlockScalarHeader(content)) continue;
+    const entry = directMappingEntry(content);
+    if (entry === null || entry.key === "id") continue;
+    let end = i + 1;
+    // 块标量/后续缩进行都属于这个直接字段节点；只替换完整节点，绝不截断正文。
+    if (isBlockScalarHeader(content)) {
+      while (end < lines.length) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if (trimStartLength(next) <= fieldIndent) break;
+        end += 1;
+      }
+      // 尾部空行留给下一个字段，避免吞掉格式空行。
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+    } else if (/^\s*[\[{|>&!*]/.test(entry.rest) && directMappingEntry(content.split(/:/)[0] + ":") !== null) {
+      // 多行 flow 集合/后续属性：缩进更深的续行并入当前字段。
+      while (end < lines.length) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if (trimStartLength(next) <= fieldIndent) break;
+        end += 1;
+      }
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+    }
+    nodes.set(entry.key, { start: i, end });
+  }
+  return nodes;
+}
+
 function mergePartialDirectFields(blockText, idIndent, updates) {
-  const lines = splitLines(blockText);
+  let lines = splitLines(blockText);
   const fieldIndent = idIndent + 2;
   for (const update of updates) {
     const ulines = splitLines(update.text);
-    const uscalars = createBlockScalarTracker();
-    const uskip = ulines.map((line) => uscalars.skipLine(line));
-    for (let i = 0; i < ulines.length; i += 1) {
-      const raw = ulines[i];
-      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
-      const lead = trimStartLength(raw);
-      const content = raw.slice(lead);
-      if (uskip[i] && !isBlockScalarHeader(content)) continue;
-      if (lead !== update.indent + 2) continue;
-      const entry = directMappingEntry(content);
-      if (entry === null || entry.key === "id") continue;
-      const desired = raw.slice(update.indent); // 去掉块自身缩进，保留字段相对缩进（2 空格）
-      // 源块字段缩进与 update 相同（通常都是 idIndent+2）；如不同则按差值平移。
-      const adjusted = " ".repeat(idIndent) + desired;
-      const scalars = createBlockScalarTracker();
-      let replaced = false;
-      for (let k = 1; k < lines.length; k += 1) {
-        const line = lines[k];
-        if (scalars.skipLine(line)) continue;
-        const kl = trimStartLength(line);
-        const kc = line.slice(kl);
-        if (kl !== fieldIndent) continue;
-        const ke = directMappingEntry(kc);
-        if (ke !== null && ke.key === entry.key) {
-          lines[k] = adjusted;
-          replaced = true;
-        }
+    const unodes = directFieldNodes(ulines, update.indent + 2);
+    for (const [key, span] of unodes) {
+      const adjusted = [];
+      for (let k = span.start; k < span.end; k += 1) {
+        const raw = ulines[k];
+        adjusted.push(raw === "" ? "" : " ".repeat(idIndent) + raw.slice(update.indent));
       }
-      if (!replaced) lines.push(adjusted);
+      const nodes = directFieldNodes(lines, fieldIndent);
+      const target = nodes.get(key);
+      if (target !== undefined) lines.splice(target.start, target.end - target.start, ...adjusted);
+      else lines.push(...adjusted);
     }
   }
   return lines.join(LF);
@@ -533,6 +561,7 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
   const out = [];
   const blocksSeen = [];
   const errors = [];
+  let scannedFiles = 0;
   // 显式空活动清单就是“没有任何活动 bundle”：node_modules 缺失也应完整返回空来源，
   // 让已移除 bundle 的旧覆盖能被清除；非空清单里缺失 bundle 仍在下面逐项报错。
   if (activeBundles !== null && activeBundles.size === 0) return { sources: out, complete: true, errors };
@@ -549,6 +578,7 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
         noteError(`无法读取活动来源 ${file}：${String(error?.message ?? error)}`);
         continue;
       }
+      scannedFiles += 1;
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
         const native = hasNativeCompaction(block.text);
@@ -659,7 +689,7 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates);
     }
   }
-  return { sources: out, complete: errors.length === 0, errors };
+  return { sources: out, complete: errors.length === 0, errors, scanned: scannedFiles };
 }
 
 /** 兼容旧调用：返回扫描到的源（调用方不关心完整性时）；规划路径必须用 Detailed 版本检查 complete。 */
@@ -679,8 +709,8 @@ export function scanForeignPresetSources(profileDir, options = {}) {
  */
 export function selectForeignPresets(spec, sources) {
   const list = (Array.isArray(sources) ? sources : []).filter((source) => source?.shadowedByLater !== true);
-  const raw = String(spec ?? "").trim();
-  if (raw === "") return { selected: [], unknown: [], ambiguous: [] };
+  const raw = String(spec ?? "");
+  if (raw.trim() === "") return { selected: [], unknown: [], ambiguous: [] };
   const byId = new Map();
   for (const source of list) {
     const group = byId.get(source.id);
@@ -688,7 +718,7 @@ export function selectForeignPresets(spec, sources) {
     else group.push(source);
   }
   const ambiguous = [...byId.entries()].filter(([, group]) => group.length > 1).map(([id]) => id);
-  if (raw.toLowerCase() === "all") {
+  if (/^ *all *$/i.test(raw)) {
     const unique = [...byId.values()].filter((group) => group.length === 1).map((group) => group[0]);
     return { selected: unique, unknown: [], ambiguous };
   }

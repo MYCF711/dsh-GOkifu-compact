@@ -23,6 +23,7 @@ import { extractValueFacts, resultKindForValueFacts } from "./tool-value-facts.m
 import { classify } from "./verify.mjs";
 import { resolveProfileName } from "./profile-io.mjs";
 import { createBlockScalarTracker } from "./yaml-block-scalar.mjs";
+import { parseScalar as parseYamlScalar } from "./preset-format.mjs";
 
 /** CJK 判定（与 ledger 的字符分类同口径）。 */
 const CJK_RE = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -267,41 +268,29 @@ export function readDefaultModel(home, profile = "") {
   let provider = null;
   let model = null;
   const parseScalar = (raw) => {
-    const text = String(raw ?? "").replace(/^[ \t]+/, "");
-    if (text === "" || text.startsWith("#")) return null;
-    const quote = text[0];
-    if (quote === "'" || quote === '"') {
-      let value = "";
-      let i = 1;
-      let closed = false;
-      for (; i < text.length; i += 1) {
-        const ch = text[i];
-        if (quote === "'" && ch === "'" && text[i + 1] === "'") { value += "'"; i += 1; continue; }
-        if (quote === '"' && ch === "\\" && i + 1 < text.length) {
-          const esc = text[i + 1];
-          const map = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", "/": "/" };
-          value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
-          i += 1;
-          continue;
-        }
-        if (ch === quote) { closed = true; break; }
-        value += ch;
-      }
-      if (!closed || !/^[ \t]*(?:#.*)?$/.test(text.slice(i + 1))) return null;
-      return value.trim();
-    }
-    const hash = text.search(/[ \t]#/);
-    return (hash >= 0 ? text.slice(0, hash) : text).trim();
+    const value = parseYamlScalar(raw);
+    return typeof value === "string" && value !== "" ? value.trim() : null;
   };
   const scalars = createBlockScalarTracker();
+  // 先确定根列表（甚至整体缩进两格）的缩进列；只在该列识别 agent-default-model。
+  let rootIndent = null;
+  {
+    const probe = createBlockScalarTracker();
+    for (const line of lines) {
+      if (probe.skipLine(line)) continue;
+      const t = line.trim();
+      if (t === "" || t.startsWith("#") || t === "---" || t === "...") continue;
+      if (/^-\s/.test(t)) rootIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+      break;
+    }
+  }
   for (const line of lines) {
     // 块标量正文里的 `- id: agent-default-model` 只是文本，不是真实条目（其正文缩进常被当成更深层）。
     if (scalars.skipLine(line)) continue;
     const trimmed = line.trim();
     const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
-    const targetRow = /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
+    const targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
     if (targetRow) {
-      if (inBlock && lead > blockIndent) continue; // 嵌套子项不是新的顶层默认模型条目
       inBlock = true;
       blockIndent = lead;
       itemIndent = null;

@@ -52,6 +52,7 @@
  *   · 失效规则：mtime 或 size 任一变化即重读；坏图缓存「坏」；会话目录消失时清对应缓存。
  */
 
+import nodeCrypto from "node:crypto";
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1169,6 +1170,11 @@ export const BACKUP_MARK = ".bak-before-ui-";
 
 /** ★ C664：staging 后缀。面板只写它，实时 preset 不碰（运行中写它会热重载 → host exit(1)）。 */
 export const PENDING_SUFFIX = ".pending";
+/** 面板写入 `.pending` 时同目录记录基线摘要（仅哈希，不含正文），应用前用于确认实时文件未被别人替换。 */
+export const PENDING_META_SUFFIX = ".meta.json";
+export function pendingTextSha256(text) {
+  return nodeCrypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
 
 /** ★ C664：preset 的**生效文本** = pending 优先（读路径也要 pending-aware，否则面板存完再读还是旧值）。 */
 function readPresetTextOrNull(file) {
@@ -1464,22 +1470,27 @@ export function sanitizePatch(patch) {
  */
 function resolvePhysicalTarget(target) {
   const full = nodePath.resolve(String(target ?? ""));
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
   try {
     return nodeFs.realpathSync(full);
-  } catch {
+  } catch (error) {
+    if (!missing(error)) throw error;
     try {
       return nodePath.join(nodeFs.realpathSync(nodePath.dirname(full)), nodePath.basename(full));
-    } catch {
+    } catch (parentError) {
+      if (!missing(parentError)) throw parentError;
       return full;
     }
   }
 }
 
 function physicalTargetIdentity(target) {
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
   try {
     const st = nodeFs.statSync(target);
     return `inode:${st.dev}:${st.ino}`;
-  } catch {
+  } catch (error) {
+    if (!missing(error)) throw error;
     return `path:${resolvePhysicalTarget(target)}`;
   }
 }
@@ -1489,8 +1500,9 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
   let entries = [];
   try {
     entries = nodeFs.readdirSync(profilesRoot, { withFileTypes: true });
-  } catch {
-    return null;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw new Error(`无法枚举其它 profile 以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
   }
   for (const entry of entries) {
     if (entry.name === profile || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
@@ -1499,17 +1511,23 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
       // profile 目录别名/符号链接（含 Windows junction）必须纳入隔离检查，不能因 dirent 不是目录就跳过。
       try {
         isReadableDir = nodeFs.statSync(nodePath.join(profilesRoot, entry.name)).isDirectory();
-      } catch {
-        isReadableDir = false;
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") isReadableDir = false;
+        else throw new Error(`无法解析 profile (${entry.name}) 的目录别名以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
       }
     }
     if (!isReadableDir) continue;
-    let otherPresets = [];
+    let detail;
     try {
-      otherPresets = findPresetFilesDetailed(home, entry.name, { includePending: true }).files;
-    } catch {
-      continue;
+      detail = findPresetFilesDetailed(home, entry.name, { includePending: true });
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      throw new Error(`无法扫描 profile (${entry.name}) 以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
     }
+    if (!detail.complete || detail.errors.length > 0) {
+      throw new Error(`无法完整扫描 profile (${entry.name}) 的 preset 目标（${detail.errors[0] ?? "扫描不完整"}）；不能确认目标独立，已拒绝保存`);
+    }
+    const otherPresets = detail.files;
     const wantedTargets = new Set([physicalTargetIdentity(liveTarget), physicalTargetIdentity(pendingTarget)]);
     for (const other of otherPresets) {
       const otherLive = physicalTargetIdentity(other.file);
@@ -1574,7 +1592,6 @@ export function saveConfig(patch, options = {}) {
   }
   const presets = detail.files.filter((p) => p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
-  assertProfilePresetTargetsIndependent(home, profile, presets);
   const changed = [];
   const staged = [];
   const pruned = [];
@@ -1601,10 +1618,13 @@ export function saveConfig(patch, options = {}) {
     if (secretInNew.length > 0) {
       throw new Error(`拒绝写入疑似密钥（${secretInNew.join("、")}）：密钥不得进 preset，也不得进备份`);
     }
-    plans.push({ preset, text, pendingPath, secretInSource });
+    plans.push({ preset, text, pendingPath, secretInSource, liveSha256: pendingTextSha256(preset.text), pendingSha256: pendingTextSha256(text) });
   }
+  // 配置/语法全部校验通过后再做跨 profile 物理目标独立性检查（只读，不写盘）；
+  // 这样非法配置优先报自己的解析错误，不会先被其它 profile 的扫描问题掩盖。
+  if (plans.length > 0) assertProfilePresetTargetsIndependent(home, profile, presets);
   // 全部通过后再备份并写 staging。
-  for (const { preset, text, pendingPath, secretInSource } of plans) {
+  for (const { preset, text, pendingPath, secretInSource, liveSha256, pendingSha256 } of plans) {
     if (secretInSource.length > 0) {
       backupSkipped = {
         file: preset.file,
@@ -1624,7 +1644,8 @@ export function saveConfig(patch, options = {}) {
       pruned.push(...pruneBackups(preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
     nodeFs.writeFileSync(pendingPath, text, "utf8");
-    staged.push({ file: preset.file, pending: pendingPath });
+    nodeFs.writeFileSync(`${pendingPath}${PENDING_META_SUFFIX}`, JSON.stringify({ version: 1, liveSha256, pendingSha256 }), "utf8");
+    staged.push({ file: preset.file, pending: pendingPath, meta: `${pendingPath}${PENDING_META_SUFFIX}` });
     changed.push(preset.file);
   }
   const described = describeConfig(lastConfig ?? {});
@@ -1749,10 +1770,9 @@ function parseForeignPresetValue(rawRest) {
   if (value.startsWith("[") && value.endsWith("]")) {
     const inner = value.slice(1, -1).trim();
     if (inner === "") return "";
-    return splitFlowTopLevel(inner, ",")
-      .map((part) => parseForeignPresetScalar(part))
-      .filter((part) => typeof part === "string" && part !== "")
-      .join(",");
+    const parsedParts = splitFlowTopLevel(inner, ",").map((part) => parseForeignPresetScalar(part));
+    if (parsedParts.some((part) => part === null)) return null; // 任一元素解析失败都报配置错误，绝不退化成空列表
+    return parsedParts.filter((part) => part !== "").join(",");
   }
   return value;
 }
@@ -1965,6 +1985,25 @@ function matchForeignPresetsSpecDetailed(text) {
       let fieldRest = direct.rest;
       // YAML 双引号标量允许跨行：只要还没闭合，就把更深缩进的续行原样并入（保留换行，
       // 由 parseForeignPresetScalarInfo 处理反斜杠续行或普通换行折叠）。
+      const trimmedFieldRest = fieldRest.trim();
+      if ((trimmedFieldRest.startsWith("[") || trimmedFieldRest.startsWith("{")) && !flowCollectionClosed(fieldRest)) {
+        let j = k + 1;
+        while (j < lines.length && !flowCollectionClosed(fieldRest)) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            fieldRest += "\n";
+            j += 1;
+            continue;
+          }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent) break;
+          fieldRest += "\n" + next;
+          j += 1;
+        }
+        if (!flowCollectionClosed(fieldRest)) {
+          return { found: true, value: null, error: "无法解析 config.foreignPresets 列表（flow 集合未闭合）" };
+        }
+      }
       if (/^[ \t]*"/.test(fieldRest) && !doubleQuotedClosed(fieldRest)) {
         let j = k + 1;
         while (j < lines.length && !doubleQuotedClosed(fieldRest)) {
@@ -2231,15 +2270,20 @@ export function scheduleHomePatchHeal(ctx) {
       result = { wrote: false, reason: String(error?.message ?? error) };
     }
     try {
-      if (result.wrote) {
+      if (result.foreignRequestSkipped || result.selfRequestSkipped || result.reason === "self-conflict") {
+        process.exitCode = 1;
+        if (result.foreignRequestSkipped) process.stderr.write(`[gokifu-compact] 部分失败：${result.wrote ? "机器级托管段已更新，" : ""}第三方覆盖请求未应用：${result.foreignNotice ?? (result.foreignConflict ? `归属 profile=${result.foreignConflict} 与当前 profile=${profile} 不一致` : "请求未写入最终托管行")}\n`);
+        if (result.selfRequestSkipped || result.reason === "self-conflict") process.stderr.write(`[gokifu-compact] 部分失败：${result.selfNotice ?? result.detail ?? "自愈登记请求未写入"}\n`);
+        if (result.wrote) {
+          const writtenIds = Array.isArray(result.ids) ? result.ids : [];
+          if (writtenIds.length > 0) process.stderr.write(`[gokifu-compact] 已登记 ${writtenIds.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）\n`);
+        }
+      } else if (result.wrote) {
         const writtenIds = Array.isArray(result.ids) ? result.ids : [];
         if (writtenIds.length > 0) {
           process.stderr.write(`[gokifu-compact] 已登记 ${writtenIds.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）\n`);
         } else {
           process.stderr.write(`[gokifu-compact] 已清理 ${result.path} 中的机器级托管段（不再接管相应压缩引擎）\n`);
-        }
-        if (result.foreignRequestSkipped && result.foreignConflict) {
-          process.stderr.write(`[gokifu-compact] 本次写入的其它托管行已落盘，但第三方覆盖请求未应用：${result.foreignNotice ?? `归属 profile=${result.foreignConflict} 与当前 profile=${profile} 不一致`}\n`);
         }
       } else if (result.reason !== "nothing-to-do" && result.reason !== "no-home") {
         process.stderr.write(`[gokifu-compact] 机器级第三方覆盖未更新（原因：${result.reason}${result.detail ? `：${result.detail}` : ""}）；可关闭 DSH 后重试

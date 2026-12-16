@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C731 | CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接 |
 | C730 | CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-clos… |
 | C729 | CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保… |
 | C728 | CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离 |
@@ -658,6 +659,17 @@
 # 更新记录
 
 ## 未发布
+
+### C731 · CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接
+
+逐项处理 fork PR #2 第十六轮审查（review `6378554876`，commit `5f1b356`；2 Architecture / 22 Major / 3 Minor / 10 Nitpick + issue comment 后续 19 Minor）：
+
+- **隐私与恢复**：`historyOrphans` 只保留无正文结算结论，删除预计算/持久化的 `valueFacts`（旧图加载即丢弃）；重启恢复优先从宿主快照或本地会话日志取回原始 `tool/result`，用真实工具名/参数走实时 `observeEvent` 判据后再抽取值事实，原文不写入图或备份。
+- **暂存与并发**：面板写 `.pending` 时同目录记录实时文件与暂存内容 SHA-256 基线（只有哈希），`apply-pending-preset` 应用前核对实时文件未被更新/改写；锁失效中止时单独报告剩余未处理数；`user-patch` 对非归属 profile 的自愈请求明确拒绝并让退出钩子非零报告，claim 票据按存活最大票据+观察窗口分配，先创建者优先且并发同票据只有唯一赢家。
+- **持久化/恢复**：`staleBase` 旧基线完整帧不再误标历史缺失或 incomplete（结构不完整的异基线半写尾仍判 badTail）；恢复合并按本地存活节点 `superseded[]` 置换记录重接磁盘旧边端点，无可信替代仍拒绝；`historyPending` 在 `fromJSON` 边界类型安全归一化（无效对象不再触发 `Number` TypeError）。
+- **引擎**：历史重放交接前把已由实时 step/end 结束的步骤边补到首个实时边界并移出 pending/stepEdges，只交接未结束步骤；自动补账候选要求至少一条可折消息 seq 真正落在欠账区间内；delta 恢复后区分图推导游标（重新推导）与实时推进游标（保留并 remap）；重接边前驱改二分查找。
+- **YAML/UI/校验**：块标量属性/正文行、引号 id 键、部分更新整节点替换、`group: true` 同列序列扫描；`selectForeignPresets` 只认 `all`；`foreignPresets` flow 列表元素解析失败向上报配置错误、支持多行 flow 列表；profile 独立性检查对目录枚举/别名/扫描不完整 fail-closed，并先完成配置解析再检查独立性避免掩盖语法错误；`verify-install` 精确版/排他下界改用最小可行版与版本后继复用公开 `satisfies`。
+- **工具/文档**：`doctor` C94 复用统一第三方扫描（扫描/清单错误报「检查未完成」并保留已发现问题、排除被后续同 ID config 遮蔽者），漂移检查优先布局错误，共存告警仅报同一 profile 同时启用 GOkifu 与竞争包；`session-scan` 坏帧不完整非零退出；历史巡检计数恢复（重注入契约 2684/0/0、发布就绪 2684/0/0）并与「当前全量测试（自动同步）」分列，同步脚本不再覆盖历史值；发布说明/配置 schema 同步用户层 `foreignPresets` 优先级、`--home` 与快照优先；F22c 改子进程 CPU 时间探针、engine-harness 自动补账读磁盘 graph 并固定/恢复 `DSH_PROFILE`、D1 显式宿主版本并断言 `failedNames` 为空。
 
 ### C730 · CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-closed 组合校验
 

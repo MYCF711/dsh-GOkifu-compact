@@ -66,7 +66,7 @@ function selfOwnerOf(homeText) {
 
 /** 解析顶层 `- id: preset-*` 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
 function parsePresetRowId(line) {
-  const m = /^-\s+id\s*:(.*)$/.exec(String(line ?? ""));
+  const m = /^-\s+(?:id|'id'|"id")\s*:(.*)$/.exec(String(line ?? ""));
   if (m === null) return null;
   const raw = m[1].replace(/^[ \t]+/, "");
   if (raw === "" || raw.startsWith("#")) return null;
@@ -303,13 +303,25 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // 最终保留的自愈行（含其它 profile 的自定义行）优先：本次新第三方请求若同 ID，拒绝该请求，
   // 不生成“自愈行 + 后写默认行”的同 ID 覆盖；不冲突的第三方 ID 仍正常登记。
   const effectiveSelfIds = new Set(effectiveRows.map((row) => row.id));
-  const foreignRequestRejectedIds = keepExistingForeign
-    ? []
-    : requestedForeignBase.filter((row) => effectiveSelfIds.has(row.id)).map((row) => row.id);
+  // 托管段目前保持单一归属：其它 profile 已登记时，本 profile 不冲突的新自愈请求无法写入，
+  // 必须明确记入拒绝列表，退出钩子据此报告而不是当成 nothing-to-do。
+  const selfRequestRejectedIds = ownedSelfByOtherProfile
+    ? rows
+        .filter((row) => !existingSelfRows.some((kept) => kept.id === row.id && kept.text === row.text))
+        .map((row) => row.id)
+    : [];
+  const selfRequestConflict = selfRequestRejectedIds.length > 0;
   const requestedForeignRows = keepExistingForeign
     ? requestedForeignBase
     : requestedForeignBase.filter((row) => !effectiveSelfIds.has(row.id));
   const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
+  // 无论保留他人归属还是过滤自愈冲突，只要本次请求的 ID/内容没有进入最终外来行，都记录为拒绝。
+  const foreignRequestRejectedIds = requestedForeignBase
+    .filter((row) => {
+      const present = foreignRows.some((finalRow) => finalRow.id === row.id && finalRow.text === row.text);
+      return !present;
+    })
+    .map((row) => row.id);
   const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
   const foreignConflict =
     ownedByOtherProfile && requestedForeignBase.length > 0
@@ -395,9 +407,10 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     };
   }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict };
+  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict, selfRequestConflict };
   if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
   if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
+  if (selfRequestRejectedIds.length > 0) plan.selfRequestRejectedIds = selfRequestRejectedIds;
   return plan;
 }
 
@@ -475,9 +488,12 @@ export function acquireHomePatchLock(homePatch) {
     if (m === null) return null;
     return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
   };
+  // 票据顺序：创建 claim 前读取所有存活 claim 的票据并取 max(dateNow, max+1)，后来者票据严格更大，
+  // 因此不会出现“后创建但 inode 更小反而排到前面”的插队；同票据的并发创建者靠稳定唯一键决出唯一赢家，
+  // 且创建后先等待一个观察窗口再判断，保证同一毫秒创建的两个 claim 彼此都能看见。
   const compareClaims = (a, b) => {
-    if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
-    if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
+    if (a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
+    if (a.pid !== b.pid) return a.pid < b.pid ? -1 : 1;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
   };
   const listClaims = () => {
@@ -501,13 +517,8 @@ export function acquireHomePatchLock(homePatch) {
         continue;
       }
       try {
-        const stat = nodeFs.statSync(claim.path, { bigint: true });
-        live.push({
-          ...claim,
-          // 顺序必须来自操作系统在文件创建时打上的时间戳，而不是取时间戳后才发布 claim 的 Date.now。
-          createdNs: stat.birthtimeNs && stat.birthtimeNs > 0n ? stat.birthtimeNs : stat.ctimeNs,
-          ino: stat.ino,
-        });
+        nodeFs.statSync(claim.path, { bigint: true });
+        live.push(claim);
       } catch (error) {
         if (error?.code === "ENOENT") continue; // 刚释放
         return { claims: [], error: `无法读取锁 ${claim.path}：${String(error?.message ?? error)}` };
@@ -538,7 +549,10 @@ export function acquireHomePatchLock(homePatch) {
   let locked = false;
   for (let attempt = 0; attempt < 80; attempt += 1) {
     if (claimPath === null) {
-      claimTs = Date.now();
+      const before = listClaims();
+      if (before.error !== null) return fail({ reason: "lock-read-error", detail: before.error });
+      const maxLiveTs = before.claims.reduce((max, claim) => Math.max(max, claim.ts), 0);
+      claimTs = maxLiveTs >= Date.now() ? maxLiveTs + 1 : Date.now();
       const candidate = `${claimPrefix}${process.pid}-${claimTs}-${nonce}${attempt.toString(16)}`;
       const full = nodePath.join(claimDir, candidate);
       let fd;
@@ -563,6 +577,8 @@ export function acquireHomePatchLock(homePatch) {
         }
         return fail({ reason: "lock-init-failed", detail: String(error?.message ?? error) });
       }
+      // 观察窗口：让同一毫秒内并发创建的其它 claim 落盘，再统一按票据比较，避免双方各自误以为自己最早。
+      sleep(20);
     }
     const legacy = legacyBlocks();
     if (legacy.error !== null) return fail({ reason: "lock-read-error", detail: legacy.error });
@@ -623,7 +639,7 @@ export function healHomePatch({
         foreignConflict: owner,
         conflictingIds: rejected,
         foreignRequestConflict: true,
-        detail: `第三方覆盖请求与保留的自愈行同 ID，已拒绝：${rejected.join(", ")}`,
+        detail: `第三方覆盖请求未应用，已拒绝：${rejected.join(", ")}${owner ? `（归属 profile=${owner}；当前 profile=${profile} 不会覆盖其归属段）` : ""}`,
       };
     }
     if (ids.length > 0) {
@@ -643,9 +659,17 @@ export function healHomePatch({
       detail: `第三方覆盖归属 profile=${owner ?? "?"} 的请求被拒绝（当前 profile=${profile} 不会覆盖/清除其归属段）`,
     };
   };
+  const selfConflictNotice = (plan) => ({
+    wrote: false,
+    reason: "self-conflict",
+    selfRequestSkipped: true,
+    selfRequestRejectedIds: [...(plan?.selfRequestRejectedIds ?? [])],
+    detail: `自愈托管段归属其它 profile，当前 profile=${profile} 请求登记的行未写入：${(plan?.selfRequestRejectedIds ?? []).join(", ")}`,
+  });
   const conflictResult = (plan, resolutionError) => {
     let result;
     if (plan?.foreignConflict || plan?.foreignRequestConflict) result = foreignNotice(plan);
+    else if (plan?.selfRequestConflict) result = selfConflictNotice(plan);
     else result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
     if (resolutionError) result.warning = resolutionError;
     return result;
@@ -757,6 +781,11 @@ export function healHomePatch({
         result.foreignRequestSkipped = true;
         result.foreignNotice = notice.detail;
         if (Array.isArray(notice.conflictingIds) && notice.conflictingIds.length > 0) result.conflictingIds = notice.conflictingIds;
+      }
+      if (finalPlan.selfRequestConflict) {
+        result.selfRequestSkipped = true;
+        result.selfRequestRejectedIds = [...(finalPlan.selfRequestRejectedIds ?? [])];
+        result.selfNotice = `自愈托管段归属其它 profile，当前 profile=${profile} 请求登记的行未写入：${result.selfRequestRejectedIds.join(", ")}`;
       }
       return result;
     }

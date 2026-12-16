@@ -427,11 +427,12 @@ tests["D1 正例：健康夹具必须 20/20 全绿（证明断言不是常量红
   const fixture = makeHome("d1");
   try {
     createDirLink(fixture.pkgSrc, linkDest(fixture.profileDir));
-    const result = verifyFixture(fixture);
-    const failedNames = result.checks.filter((c) => !c.ok).map((c) => `${c.name} — ${c.detail}`);
+    const result = verifyFixture(fixture, { dshVersion: "0.2.1-rc.5" });
+    const failedNames = result.failedNames;
     // 19 = 原 18 项 + 「用户层 patch 不遮蔽压缩引擎」（2026-11-02 实机事故后新增）
     t.eq(result.checks.length, 20, "检查项数量（C707 加了「标准 semver 下也成立」一项）");
     t.eq(result.failed, 0, `健康夹具不该红：\n${failedNames.join("\n")}`);
+    t.eq(failedNames.length, 0, `明确列出宿主版本后 failedNames 应为空：${failedNames.join(" / ")}`);
   } finally {
     fixture.cleanup();
   }

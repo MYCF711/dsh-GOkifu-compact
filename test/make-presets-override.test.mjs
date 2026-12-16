@@ -141,7 +141,7 @@ tests["C84-6 产物口径：现跑生成器得到的 patch 必须与已提交的
       t.skip(`宿主 asar 里读不到 ${name}.patch.yml（宿主版本变了？）；先重跑生成器再验`);
       return;
     }
-    entries.push({ id: `preset-${name}`, configBlock: generator.swapEngineRow(generator.liftConfigBlock(official)) });
+    entries.push({ id: `preset-${name}`, configBlock: generator.addHostCompatGuards(generator.swapEngineRow(generator.liftConfigBlock(official))) });
   }
   // ★ 这条是「preset 输出不许漂」的机器判据：改了文本变换或宿主换版，仓库里的产物就必须重生成。
   t.eq(

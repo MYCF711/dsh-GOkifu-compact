@@ -38,6 +38,7 @@ import {
   encodeDeltaFrame,
   decodeDeltaFrames,
   applyDelta,
+  normalizeHistoryPending,
   markNodeDirty,
   markEdgeDirty,
   markNodeDeleted,
@@ -119,6 +120,8 @@ function isMissingFileError(error) {
  * @param {(level: "warn"|"error"|"info", line: string) => void} [options.onWarn]  日志出口（房间自己不打日志）
  * @param {(step: string) => void} [options.onStep]       测试缝：每个写序阶段回调一次（生产不传）
  */
+const pendingCutoffOf = (graph) => normalizeHistoryPending(graph?.historyPending) ?? 0;
+
 export function createPersistStore({ port = createFsPort(), root = "", onWarn = () => {}, onStep = null } = {}) {
   /** 每会话的基线哈希（16 位）—— delta 帧都带它；基线重写后旧帧自然失效。 */
   const baseHash = new Map();
@@ -244,10 +247,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let graphUnreadable = false;
     let graphUnreadableReason = null;
     let historyTruncated = false;
+    let staleBaseSeen = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
-      if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+      if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       const base = base16(text);
       baseHash.set(key, base);
@@ -283,11 +287,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             port.writeFileSync(p.deltaFile, good, "utf8");
             warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
           } else if (staleBase) {
-            // ★ C695：基线已重写留下的旧帧 —— **不是坏帧**，措辞别再吓人，也别再当"半写"处理。
-            truncatedFrames = 1;
-            historyTruncated = true;
-            // ★ 只保留**本基线**下的好帧（此前误删了它们）：基线之前的有效帧要留，
-            //   被换掉基线之后的旧帧才丢。写回的东西与 badTail 分支同源，只是措辞不同。
+            // 基线已重写留下的旧帧不是坏帧、也不代表历史缺失（重命名成功但清理 delta 失败时会见到）：
+            // 只丢弃旧基线帧并保留下当前基线的好帧，不标 incomplete/historyTruncated，
+            // 保证重载后仍可继续补折并在下一次全量提交时清空 delta。
+            staleBaseSeen = true;
             const keep = frames.map((f) => encodeDeltaFrame(base, f)).join("");
             port.writeFileSync(p.deltaFile, keep, "utf8");
             warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
@@ -316,6 +319,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           }
         }
       }
+      if (staleBaseSeen) needsFullRewrite.add(graph); // 旧基线帧已清理；下次提交全量重写确保干净
       const incomplete = truncatedFrames > 0;
       if (incomplete) {
         incompleteGraphs.add(graph);
@@ -471,7 +475,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       try {
         const decoded = decodeDeltaFrames(deltaText, base16(baseText));
         frames = decoded.frames ?? [];
-        incomplete = decoded.badTail === true || decoded.staleBase === true;
+        // staleBase 只是基线重写后没来得及清的旧帧，不丢历史，不算 incomplete。
+        incomplete = decoded.badTail === true;
       } catch (error) {
         replayError = error;
       }
@@ -619,18 +624,36 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         if (delEdgeSet.has(eid) || disk.edges?.[eid] === undefined) delete merged.edges[eid];
         else merged.edges[eid] = disk.edges[eid];
       }
-      // 合并本地删除与磁盘新边后，端点必须仍然存在；有重映射就改指，否则拒绝整次合并（调用方保持原图与磁盘不动）。
+      // 本地在线折叠已把被吞节点记在存活节点的 superseded[] 里（如 n1.superseded 含 n3）并从活节点表删除。
+      // 恢复出的磁盘旧边仍可能指向 n3：按本地置换记录重接到当前存活节点；找不到可信替代仍拒绝整次合并。
+      const supersededTarget = new Map();
+      for (const [nid, node] of Object.entries(merged.nodes ?? {})) {
+        if (!node || typeof node !== "object" || !Array.isArray(node.superseded)) continue;
+        for (const old of node.superseded) {
+          if (!old || typeof old.id !== "string" || old.id === "" || old.id === nid) continue;
+          if (!supersededTarget.has(old.id)) supersededTarget.set(old.id, nid);
+        }
+      }
+      // 合并本地删除与磁盘新边后，端点必须仍然存在；有重映射/本地置换就改指，否则拒绝整次合并（调用方保持原图与磁盘不动）。
       for (const [eid, edge] of Object.entries(merged.edges ?? {})) {
         if (!edge || typeof edge !== "object") continue;
         for (const field of ["from", "to"]) {
           const endpoint = edge[field];
           if (typeof endpoint !== "string" || endpoint === "") continue;
           if (merged.nodes?.[endpoint] !== undefined) continue;
-          if (nodeRemap.has(endpoint) && merged.nodes?.[nodeRemap.get(endpoint)] !== undefined) {
-            edge[field] = nodeRemap.get(endpoint);
+          let resolved = endpoint;
+          if (nodeRemap.has(resolved)) resolved = nodeRemap.get(resolved);
+          const visited = new Set();
+          while (merged.nodes?.[resolved] === undefined && supersededTarget.has(resolved) && !visited.has(resolved)) {
+            visited.add(resolved);
+            resolved = supersededTarget.get(resolved);
+          }
+          if (merged.nodes?.[resolved] !== undefined) {
+            edge[field] = resolved;
+            if (field === "to") edge.transposition = true;
             continue;
           }
-          throw new Error(`合并后边 ${eid} 的 ${field} 端点不存在：${endpoint}`);
+          throw new Error(`合并后边 ${eid} 的 ${field} 端点不存在且无可信置换替代：${endpoint}`);
         }
       }
       let order = Array.isArray(disk.order) ? [...disk.order] : [];
@@ -741,7 +764,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       for (const id of mappedDirtyEdges) if (graph.edges?.[id]) markEdgeDirty(graph, id);
       for (const id of mappedDelNodes) if (graph.nodes?.[id] === undefined) markNodeDeleted(graph, id);
       for (const id of mappedOrderAppend) if (graph.order?.includes(id)) markOrderAppend(graph, id);
-      if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+      if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       return {
         ok: true,
@@ -818,7 +841,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       needsFullRewrite.add(graph);
     }
-    const graphHasPending = Number(graph.historyPending) > 0;
+    const graphHasPending = pendingCutoffOf(graph) > 0;
     // A1：待补历史标记必须写进基线未知字段（不能只留在 delta），旧版回滚重写基线时才会保留它。
     const mustFull = full === true || needsFullRewrite.has(graph) || graphHasPending || historyPendingOnDisk.has(key);
     // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
@@ -833,7 +856,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       port.renameSync(tmp, p.graphFile); // 提交点
       baselineReplaced = true;
       baseHash.set(key, base16(text));
-      if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+      if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       clearUnreadable(key, graph);
       // 基线替换只清掉“这一次提交已覆盖”的临时不完整；截断历史缺的记录并没有被补回来。
