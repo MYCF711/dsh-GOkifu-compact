@@ -140,10 +140,13 @@ export function blockScalarHeaderIndent(content) {
     seqCount += 1;
   }
   const rest = text.slice(pos);
-  const indicator = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
-  if (indicator.test(rest)) return seqCount > 0 ? 0 : null;
+  // YAML 块标量头允许节点属性前缀（tag/anchor）：`suffix: !!str |-`、`- !!str |`、`&a !!str |`。
+  const props = "(?:[!&]\\S*\\s+)*";
+  const scalar = "[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$";
+  const indicator = new RegExp(`^${props}${scalar}`);
+  if (indicator.test(rest)) return 0;
   const keyWithScalar = new RegExp(
-    `^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\\s*:\\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$`,
+    `^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\\s*:\\s*${props}${scalar}`,
   );
   return keyWithScalar.test(rest) ? pos : null;
 }
@@ -292,6 +295,9 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
   const out = [];
   const blocksSeen = [];
   const errors = [];
+  // 显式空活动清单就是“没有任何活动 bundle”：node_modules 缺失也应完整返回空来源，
+  // 让已移除 bundle 的旧覆盖能被清除；非空清单里缺失 bundle 仍在下面逐项报错。
+  if (activeBundles !== null && activeBundles.size === 0) return { sources: out, complete: true, errors };
   const noteError = (message) => {
     errors.push(String(message));
   };

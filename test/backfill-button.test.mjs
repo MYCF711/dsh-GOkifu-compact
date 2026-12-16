@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { DEFAULT_TREE } from "./panel-layout.test.mjs";
 import { load, makeCtx } from "./engine-harness.test.mjs";
+import { encodeDeltaFrame, sha } from "./graph-fixtures.mjs";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 const CLIENT = nodePath.join(HERE, "..", "lib", "client.js");
@@ -403,15 +404,44 @@ tests["⑥ 落盘提交点：提交前失败保持欠账，提交后清 delta �
     });
   }
   // graph rename 已提交、后段 delta 清理才失败：磁盘可读 mark 就是已提交，按钮按真实状态报成功。
+  // 故障注入落到底层 fs：只在 graph.json rename 之后的 `writeFileSync(deltaFile, "")` 抛错，
+  // 证明引擎确实是靠「基线 rename 已发生」判提交，而不是先完整成功再伪造失败。
   for (const mode of ["return", "throw"]) {
     await withFixture(`gokifu-backfill-post-commit-${mode}-`, async ({ home, engine }) => {
+      const sessionDir = nodePath.join(home, "chess-context", "sessions", "debt");
+      const graphFile = nodePath.join(sessionDir, "graph.json");
+      const deltaFile = `${graphFile}.delta.jsonl`;
+      const beforeText = nodeFs.readFileSync(graphFile, "utf8");
+      const base = sha(beforeText).slice(0, 16);
+      const oldDelta = `${encodeDeltaFrame(base, { v: 1, nodes: {}, edges: {}, scalars: { foldMarks: [] } })}\n`;
+      nodeFs.writeFileSync(deltaFile, oldDelta, "utf8");
+      const originalWrite = nodeFs.writeFileSync;
+      let deltaClearFailures = 0;
+      nodeFs.writeFileSync = function injectedWrite(file, data, ...args) {
+        if (String(file) === deltaFile && data === "") {
+          deltaClearFailures += 1;
+          const error = new Error("post-commit delta explode");
+          error.code = "EIO";
+          throw error;
+        }
+        return originalWrite.call(this, file, data, ...args);
+      };
       const realFlush = engine.persist.flush.bind(engine.persist);
       engine.persist.flush = (...args) => {
-        realFlush(...args);
-        if (mode === "throw") throw new Error("post-commit delta explode");
-        return { ok: false, error: "post-commit delta failed", dirtyKept: true };
+        const result = realFlush(...args);
+        // throw 模式模拟 engine 调用层异常：底层 flush 已经真实返回 baselineReplaced=true。
+        if (mode === "throw" && result?.baselineReplaced === true) throw new Error("post-commit delta explode");
+        return result;
       };
-      const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture([]) });
+      let report;
+      try {
+        report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture([]) });
+      } finally {
+        nodeFs.writeFileSync = originalWrite;
+      }
+      t.eq(deltaClearFailures, 1, `${mode}：故障必须恰好发生在 graph.json rename 之后的 delta 清理`);
+      t.eq(nodeFs.existsSync(deltaFile), true, `${mode}：旧 delta 文件仍存在（提交后清理失败的真实状态）`);
+      t.eq(nodeFs.readFileSync(deltaFile, "utf8"), oldDelta, `${mode}：旧 delta 内容未被失败清理截断`);
       t.eq(report.segments, 1, `${mode}：post-commit 夹具必须先生成折痕`);
       t.eq(report.persisted, true, `${mode}：post-commit 后磁盘确实能回读 mark`);
       t.eq(report.ok, true, `${mode}：折痕已可读不得误报失败`);
@@ -565,5 +595,140 @@ tests["⑬ 派发 spec 必须是扁平的：宿主从顶层取 parent/prompt/out
     // 串联：runtimeFixture 的 startActivation 已按写死宿主的方式查过注册表，
     // 走到这里说明「枚举出的名字」与「派发用的名字」是同一个。
     t.eq(spec.provider, "spawn", "首选 spawn，且必须是注册表里真有的名字（不是包名 subagent-spawn-in-process）");
+  });
+};
+
+tests["⑭ 日志有坏帧：离线补折不调模型、不提交折痕，回报 incomplete-log 保留欠账"] = async (t) => {
+  await withFixture("gokifu-backfill-incomplete-log-", async ({ home, engine }) => {
+    const logFile = nodePath.join(home, "sessions", "--ws--", "session-debt", "session.v4.jsonl.zstd");
+    nodeFs.appendFileSync(logFile, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4]));
+    const stale = (Date.now() - 600_000) / 1000;
+    nodeFs.utimesSync(logFile, stale, stale);
+    const calls = [];
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(calls.length, 0, "日志不完整不得派子代理调模型");
+    t.eq(report.ok, false, "不完整日志不能假装补折成功");
+    t.eq(report.persisted, false, "磁盘不得出现新折痕");
+    t.eq(report.segments, 0, "不得计入产出");
+    t.eq(report.results?.[0]?.stopped, "incomplete-log", `明确回报 incomplete-log：${JSON.stringify(report)}`);
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘零折痕");
+    t.eq((engine.graphs.get("debt")?.foldMarks ?? []).length, 0, "常驻图零折痕，欠账保留");
+  });
+};
+
+tests["⑮ 模型等待期间会话恢复活跃：放弃提交旧结果，回报 session-active"] = async (t) => {
+  await withFixture("gokifu-backfill-session-active-", async ({ home, engine }) => {
+    const calls = [];
+    let settle;
+    const runtime = {
+      providers: new Map([["spawn", {}]]),
+      getProvider(name) { return this.providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        return { childId: "child-active", result: new Promise((resolve) => { settle = resolve; }), dispose: async () => {} };
+      },
+    };
+    const running = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    for (let i = 0; i < 40 && calls.length === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    t.eq(calls.length, 1, "模型阶段已开始");
+    engine.activeSessions.add("debt");
+    settle(summaryResult());
+    const report = await running;
+    engine.activeSessions.delete("debt");
+    t.eq(report.ok, false, "活跃会话不得提交离线结果");
+    t.eq(report.results?.[0]?.stopped, "session-active", "回报 session-active");
+    t.eq(report.segments, 0, "不得计入产出");
+    t.eq(report.persisted, false, "磁盘不得出现折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘仍零折痕");
+    t.eq((engine.graphs.get("debt")?.foldMarks ?? []).length, 0, "常驻图仍零折痕");
+  });
+};
+
+tests["⑯ 模型等待期间常驻图被替换：放弃提交旧结果，回报 graph-changed"] = async (t) => {
+  await withFixture("gokifu-backfill-graph-changed-", async ({ home, engine }) => {
+    const { fromJSON, toJSON, clearDirty } = await import("../src/rooms/kifu-model.mjs");
+    const calls = [];
+    let settle;
+    const runtime = {
+      providers: new Map([["spawn", {}]]),
+      getProvider(name) { return this.providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        return { childId: "child-changed", result: new Promise((resolve) => { settle = resolve; }), dispose: async () => {} };
+      },
+    };
+    const running = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    for (let i = 0; i < 40 && calls.length === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    t.eq(calls.length, 1, "模型阶段已开始");
+    const oldGraph = engine.graphs.get("debt");
+    t.ok(oldGraph !== undefined, "离线补折开始时常驻图存在");
+    const replacement = fromJSON(toJSON(oldGraph));
+    clearDirty(replacement);
+    engine.graphs.set("debt", replacement);
+    settle(summaryResult());
+    const report = await running;
+    t.eq(report.ok, false, "常驻图被替换后不得提交旧结果");
+    t.eq(report.results?.[0]?.stopped, "graph-changed", "回报 graph-changed");
+    t.eq(report.segments, 0, "不得计入产出");
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘仍零折痕");
+    t.eq((engine.graphs.get("debt")?.foldMarks ?? []).length, 0, "新常驻图不沾旧结果");
+    t.eq((oldGraph?.foldMarks ?? []).length, 0, "旧图对象也未被提交污染");
+  });
+};
+
+tests["⑰ 补折候选继承常驻图 dirty：全量补折后未刷盘的节点变更写入 Markdown，常驻图清 dirty"] = async (t) => {
+  await withFixture("gokifu-backfill-dirty-transfer-", async ({ home, engine }) => {
+    const { markNodeDirty, peekDirty } = await import("../src/rooms/kifu-model.mjs");
+    const sid = "debt";
+    const loaded = engine.persist.load({ id: sid, cwd: "" });
+    const resident = loaded.graph;
+    engine.graphs.set(sid, resident);
+    const seed = engine.persist.flush({ id: sid, cwd: resident.cwd ?? "" }, resident, { tree: true });
+    t.eq(seed.ok, true, "先写入基线并标记树已写过");
+    resident.nodes.n1.text = "dirty-pending-marker";
+    markNodeDirty(resident, "n1");
+    t.eq(peekDirty(resident).empty, false, "常驻图有未刷盘 dirty");
+    const nodeDoc = nodePath.join(home, "chess-context", "sessions", sid, "nodes", "n1.md");
+    t.includes(nodeFs.readFileSync(nodeDoc, "utf8").includes("dirty-pending-marker"), false, "基线 md 还未包含 pending 变更");
+
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture([]) });
+    t.eq(report.ok, true, report.error);
+    t.eq(report.segments, 1);
+    const residentAfter = engine.graphs.get(sid);
+    t.eq(residentAfter === resident, true, "常驻图保持原对象身份");
+    t.eq(peekDirty(residentAfter).empty, true, "提交成功后常驻图 dirty 清空");
+    const indexDoc = nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", sid, "index.md"), "utf8");
+    t.includes(indexDoc, "dirty-pending-marker", "候选继承的 dirty 节点必须进入索引追加");
+    // 普通 full 落盘按既有节流只把 dirty 节点排入 Markdown 写入队列，下一次落盘要把它写出来。
+    t.eq(nodeFs.readFileSync(nodeDoc, "utf8").includes("dirty-pending-marker"), false, "普通 full 不立即补写 Markdown（既有节流）");
+    const followUp = engine.persist.flush({ id: sid, cwd: residentAfter.cwd ?? "" }, residentAfter);
+    t.eq(followUp.ok, true, followUp.error);
+    t.includes(nodeFs.readFileSync(nodeDoc, "utf8"), "dirty-pending-marker", "候选继承的 dirty 节点必须进入 Markdown 写入队列并在下次落盘写出");
+    const disk = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", sid, "graph.json"), "utf8"));
+    t.eq(disk.nodes.n1.text, "dirty-pending-marker", "磁盘基线也包含旧的 dirty 变更");
+    t.eq(disk.foldMarks.length, 1, "磁盘含本轮补折折痕");
+  });
+};
+
+tests["⑱ 补折提交前失败：常驻图 dirty 保留、不写脏节点 Markdown、不落折痕"] = async (t) => {
+  await withFixture("gokifu-backfill-dirty-keep-on-fail-", async ({ home, engine }) => {
+    const { markNodeDirty, peekDirty } = await import("../src/rooms/kifu-model.mjs");
+    const sid = "debt";
+    const loaded = engine.persist.load({ id: sid, cwd: "" });
+    const resident = loaded.graph;
+    engine.graphs.set(sid, resident);
+    const seed = engine.persist.flush({ id: sid, cwd: resident.cwd ?? "" }, resident, { tree: true });
+    t.eq(seed.ok, true, "先写入基线");
+    resident.nodes.n1.text = "dirty-keep-marker";
+    markNodeDirty(resident, "n1");
+    engine.persist.flush = () => ({ ok: false, error: "injected pre-commit failure", dirtyKept: true });
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture([]) });
+    t.eq(report.ok, false, "未提交必须失败");
+    t.eq(report.persisted, false, "磁盘没有折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘仍零折痕");
+    t.eq(peekDirty(resident).empty, false, "失败后常驻图 dirty 仍保留");
+    const nodeDoc = nodePath.join(home, "chess-context", "sessions", sid, "nodes", "n1.md");
+    t.includes(nodeFs.readFileSync(nodeDoc, "utf8").includes("dirty-keep-marker"), false, "失败时不写候选 Markdown");
+    t.eq((resident.foldMarks ?? []).length, 0, "常驻图不提前推进折痕");
   });
 };

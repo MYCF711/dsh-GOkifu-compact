@@ -9,6 +9,7 @@
  *   node scripts/apply-pending-preset.mjs                    # 预演
  *   node scripts/apply-pending-preset.mjs --write            # 真做（之后仍需重启 DSH）
  *   node scripts/apply-pending-preset.mjs --write --home X
+ *   node scripts/apply-pending-preset.mjs --write --profile web   # 非默认 profile（缺省 desktop）
  */
 import nodeFs from "node:fs";
 import nodePath from "node:path";
@@ -56,9 +57,11 @@ function atomicReplace(livePath, text) {
 
 if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fileURLToPath(import.meta.url))) {
   const home = flagValue("home") || resolveHome();
-  console.log(`apply-pending-preset · home=${home} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
+  const profileValue = flagValue("profile");
+  const profile = typeof profileValue === "string" && profileValue.trim() !== "" ? profileValue.trim() : "desktop";
+  console.log(`apply-pending-preset · home=${home} · profile=${profile} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
   let applied = 0, skipped = 0;
-  for (const preset of findPresetFiles(home)) {
+  for (const preset of findPresetFiles(home, profile)) {
     const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
     if (!nodeFs.existsSync(pendingPath)) continue;
     const pendingText = nodeFs.readFileSync(pendingPath, "utf8");

@@ -179,9 +179,23 @@ export function resolveHome() {
  * @param {string} [profile] profile 名，默认 `desktop`
  * @returns {{name:string,file:string,text:string}[]}
  */
-export function findPresetFiles(home = resolveHome(), profile = "desktop") {
+export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop", options = {}) {
   const dshHome = home ?? resolveHome();
   const profileName = profile || "desktop";
+  const includePending = options?.includePending !== false;
+  const errors = [];
+  const readTextState = (file) => {
+    const candidates = includePending ? [`${file}${PENDING_SUFFIX}`, file] : [file];
+    for (const candidate of candidates) {
+      if (!nodeFs.existsSync(candidate)) continue;
+      try {
+        return { ok: true, text: nodeFs.readFileSync(candidate, "utf8") };
+      } catch (error) {
+        return { ok: false, error: `无法读取 preset 文件 ${candidate}：${String(error?.message ?? error)}` };
+      }
+    }
+    return { ok: true, text: null };
+  };
 
   /* ── ① 新一代：profile 的 dsh.profile.bundles → 包的 cordis.patch.yml ── */
   const profileDir = nodePath.join(dshHome, "profiles", profileName);
@@ -190,7 +204,12 @@ export function findPresetFiles(home = resolveHome(), profile = "desktop") {
   let ownPreset = null;
   for (const bundle of readProfileBundles(profileDir)) {
     const file = nodePath.join(profileDir, "node_modules", bundle, "cordis.patch.yml");
-    const text = readPresetTextOrNull(file);
+    const state = readTextState(file);
+    if (!state.ok) {
+      errors.push(state.error);
+      continue;
+    }
+    const text = state.text;
     if (text === null) continue;
     const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
     if (bundle === PKG_NAME) {
@@ -200,25 +219,38 @@ export function findPresetFiles(home = resolveHome(), profile = "desktop") {
     } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
     out.push({ name: bundle, file, text });
   }
+  const finish = () => {
+    const files = out.length === 0 ? (ownPreset === null ? [] : [ownPreset]) : (ownPreset === null ? out : [...out, ownPreset]);
+    return { files, errors, complete: errors.length === 0 };
+  };
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
-  // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩这个）。
-  if (out.length > 0) return ownPreset === null ? out : [...out, ownPreset];
+  // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩的）。
+  if (out.length > 0) return finish();
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
-  if (!nodeFs.existsSync(root)) return ownPreset === null ? [] : [ownPreset];
+  if (!nodeFs.existsSync(root)) return finish();
   try {
     for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const file = nodePath.join(root, entry.name, "cordis.patch.yml");
-      const text = readPresetTextOrNull(file);
+      const state = readTextState(file);
+      if (!state.ok) {
+        errors.push(state.error);
+        continue;
+      }
+      const text = state.text;
       if (text === null) continue;
       if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text });
     }
-  } catch {
-    return ownPreset === null ? [] : [ownPreset];
+  } catch (error) {
+    if (error?.code !== "ENOENT") errors.push(`无法读取 ${root}：${String(error?.message ?? error)}`);
   }
-  return ownPreset === null ? out : [...out, ownPreset];
+  return finish();
+}
+
+export function findPresetFiles(home = resolveHome(), profile = "desktop", options = {}) {
+  return findPresetFilesDetailed(home, profile, options).files;
 }
 
 /* ─────────────────── 棋谱扫描/解析缓存（P4：首屏 state 性能） ───────────────────
@@ -1479,6 +1511,7 @@ export function saveConfig(patch, options = {}) {
   }
   const described = describeConfig(lastConfig ?? {});
   return {
+    profile,
     changed,
     staged,
     /** ★ C664：页面写入只到 staging ⇒ 本次运行内什么都没生效。 */
@@ -1629,7 +1662,22 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
     };
   }
   try {
-    const presetFiles = Array.isArray(options?.presetFiles) ? options.presetFiles : findPresetFiles(home, profile);
+    const includePending = options?.includePending !== false;
+    let presetFiles;
+    if (Array.isArray(options?.presetFiles)) {
+      presetFiles = options.presetFiles;
+    } else {
+      const detailed = findPresetFilesDetailed(home, profile, { includePending });
+      if (!detailed.complete) {
+        return {
+          value: "",
+          source: "default",
+          file: null,
+          error: `无法读取 bundle preset：${detailed.errors[0] ?? "未知读取错误"}`,
+        };
+      }
+      presetFiles = detailed.files;
+    }
     for (const file of presetFiles) {
       const hit = matchForeignPresetsSpec(file?.text);
       if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null, error: null };
@@ -1654,8 +1702,8 @@ export function readForeignPresetsSpec(home, profile = "desktop") {
  * 扫描只在开关非空时发生 —— 默认路径零 IO 增量。
  * 任何来源读取失败/清单损坏/扫描不完整都返回 planningError，让调用方保留磁盘已有覆盖而不是当成关闭。
  */
-export function planForeignRows(home, profile = "desktop") {
-  const info = readForeignPresetsSpecState(home, profile);
+export function planForeignRows(home, profile = "desktop", options = {}) {
+  const info = readForeignPresetsSpecState(home, profile, { includePending: options?.includePending !== false });
   const spec = info.value;
   const closed = { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
   if (info.error !== null) {
@@ -1703,7 +1751,7 @@ export function scheduleHomePatchHeal(ctx) {
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const foreign = planForeignRows(home, profile);
+    const foreign = planForeignRows(home, profile, { includePending: false });
     foreignRows = foreign.rows;
     const plan = planHomePatch(profileText, homeText, {
       foreignRows,
@@ -1737,7 +1785,8 @@ export function scheduleHomePatchHeal(ctx) {
     // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净；
     // 清单读取失败时保留磁盘上的已有覆盖，并明确报告未更新原因。
     const resolveExitForeign = () => {
-      const current = planForeignRows(home, profile);
+      // 退出规划只认实时 bundle 文件；面板保存的 .pending 尚未应用，不能提前拿来生成机器级覆盖。
+      const current = planForeignRows(home, profile, { includePending: false });
       if (current.planningError) return { rows: [], preserveForeign: true, error: current.planningError };
       return { rows: current.rows };
     };
@@ -1749,8 +1798,10 @@ export function scheduleHomePatchHeal(ctx) {
     }
     try {
       if (result.wrote) {
-        process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）
-`);
+        process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）\n`);
+        if (result.foreignRequestSkipped && result.foreignConflict) {
+          process.stderr.write(`[gokifu-compact] 本次写入的其它托管行已落盘，但第三方覆盖请求未应用：${result.foreignNotice ?? `归属 profile=${result.foreignConflict} 与当前 profile=${profile} 不一致`}\n`);
+        }
       } else if (result.reason !== "nothing-to-do" && result.reason !== "no-home") {
         process.stderr.write(`[gokifu-compact] 机器级第三方覆盖未更新（原因：${result.reason}${result.detail ? `：${result.detail}` : ""}）；可关闭 DSH 后重试
 `);

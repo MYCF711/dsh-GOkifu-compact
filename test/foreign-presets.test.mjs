@@ -27,7 +27,7 @@ import {
   swapCompaction,
   blockScalarHeaderIndent,
 } from "../src/rooms/foreign-presets.mjs";
-import { planHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
+import { planHomePatch, healHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
 
 /** 真实形状：`dsh-ops/presets/*.patch.yml` 那种 `- insert:` 内嵌 preset。 */
 const OPS_PATCH = [
@@ -820,6 +820,179 @@ tests["F21 退出钩子遇到保留覆盖同 ID 冲突：stderr 报告 foreign-c
     t.includes(child.stderr, "同 ID：preset-standard", "报告同 ID 列表");
     t.includes(child.stderr, "可关闭 DSH 后重试", "给出可操作的重试提示");
     t.includes(nodeFs.readFileSync(homePatchFile, "utf8"), "dsh-gokifu-compact/engine", "冲突时不得改写其它 profile 的覆盖");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F22 YAML 块标量头允许 tag/anchor 前缀：示例正文不被替换，真实 plugins 成员照常替换"] = (t) => {
+  t.eq(blockScalarHeaderIndent("suffix: !!str |-"), 0, "映射键值带 tag 的块标量");
+  t.eq(blockScalarHeaderIndent("- !!str |"), 0, "序列项裸标量带 tag");
+  t.eq(blockScalarHeaderIndent("&anchor !!str |"), 0, "裸块标量带 anchor/tag");
+  const block = [
+    "- id: preset-tagged",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    id: tagged",
+    "    plugins:",
+    "      - id: demo",
+    "        name: demo-plugin",
+    "        config:",
+    "          suffix: !!str |-",
+    "            - id: compaction-basic",
+    "              name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - !!str |",
+    "        - id: compaction-basic",
+    "          name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - &anchor !!str |",
+    "        - id: compaction-basic",
+    "          name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - id: compaction",
+    "        name: cordis:group",
+    "        config:",
+    "          - id: compaction-basic",
+    "            name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  t.eq(hasEngineCompaction(block), false, "带标签标量正文里的示例不算已接管");
+  t.eq(hasNativeCompaction(block), true, "真实 plugins 成员仍是原生压缩候选");
+  const swapped = swapCompaction(block);
+  t.ok(typeof swapped === "string", "能替换真实成员");
+  t.eq((swapped.match(/- id: gokifu-compact/g) ?? []).length, 1, "只替换真实 compaction 成员");
+  t.includes(swapped, "          suffix: !!str |-\n            - id: compaction-basic\n              name: '@deepseek-ai/dsh-compaction-basic'", "带标签标量正文原样保留");
+  t.includes(swapped, "      - !!str |\n        - id: compaction-basic", "序列项 tag 标量正文原样保留");
+  t.includes(swapped, "      - &anchor !!str |\n        - id: compaction-basic", "anchor/tag 标量正文原样保留");
+};
+
+tests["F23 显式空 activeBundles 且 node_modules 缺失仍返回 complete；非空清单缺失 bundle 仍报错"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-empty-"));
+  try {
+    const profile = nodePath.join(root, "profiles", "desktop");
+    nodeFs.mkdirSync(profile, { recursive: true });
+    const empty = scanForeignPresetSourcesDetailed(profile, { activeBundles: [] });
+    t.eq(empty.complete, true, "显式空清单没有可扫描 bundle，node_modules 缺失也算完整");
+    t.eq(empty.errors.length, 0, "不应报 node_modules 缺失");
+    t.eq(empty.sources.length, 0, "来源为空");
+    const missing = scanForeignPresetSourcesDetailed(profile, { activeBundles: ["dsh-missing"] });
+    t.eq(missing.complete, false, "非空清单里缺失 bundle 仍必须报不完整");
+    t.ok(missing.errors.some((e) => e.includes("dsh-missing")), "错误点名缺失 bundle");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时文件不读 .pending"] = async (t) => {
+  const ui = await import("../src/ui.mjs");
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-ui-source-"));
+  try {
+    const profileDir = nodePath.join(root, "profiles", "desktop");
+    const bundleDir = nodePath.join(profileDir, "node_modules", "dsh-good");
+    nodeFs.mkdirSync(bundleDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-good"] } } }), "utf8");
+    const patchFile = nodePath.join(bundleDir, "cordis.patch.yml");
+    nodeFs.writeFileSync(patchFile, PRESET_WITH_FOREIGN_ALL, "utf8");
+
+    const originalRead = nodeFs.readFileSync;
+    nodeFs.readFileSync = function injectedRead(file, ...args) {
+      if (String(file) === patchFile) {
+        const error = new Error("injected EACCES");
+        error.code = "EACCES";
+        throw error;
+      }
+      return originalRead.call(this, file, ...args);
+    };
+    let failed;
+    try {
+      failed = ui.planForeignRows(root, "desktop");
+    } finally {
+      nodeFs.readFileSync = originalRead;
+    }
+    t.eq(failed.spec, "", "读取失败不能产出配置值");
+    t.eq(failed.rows.length, 0, "读取失败不产出覆盖行");
+    t.includes(failed.planningError ?? "", "无法读取 bundle preset", "明确指出 preset 来源读取失败");
+    t.includes(failed.planningError ?? "", "保留已有覆盖不变", "调用方保留磁盘既有覆盖");
+    const ok = ui.planForeignRows(root, "desktop");
+    t.eq(ok.spec, "all", "文件可读后恢复真实配置来源");
+    t.eq(ok.planningError, undefined, "正常读取无 planningError");
+
+    // 实时配置写 ""，面板保存的 .pending 写 all：面板可展示待应用值，退出规划必须仍按实时 ""。
+    const liveEmpty = PRESET_WITH_FOREIGN_ALL.replace("foreignPresets: all", 'foreignPresets: ""');
+    nodeFs.writeFileSync(patchFile, liveEmpty, "utf8");
+    nodeFs.writeFileSync(`${patchFile}.pending`, PRESET_WITH_FOREIGN_ALL, "utf8");
+    t.eq(ui.readForeignPresetsSpecInfo(root, "desktop").value, "all", "面板默认读取 pending 展示待应用配置");
+    t.eq(ui.planForeignRows(root, "desktop").spec, "all", "默认规划与面板一致读 pending");
+    const livePlan = ui.planForeignRows(root, "desktop", { includePending: false });
+    t.eq(livePlan.spec, "", "退出规划只读实时 bundle 文件");
+    t.eq(livePlan.rows.length, 0, "尚未应用 all 时不产出机器级覆盖");
+    t.eq(livePlan.planningError, undefined, "实时空串是合法关闭");
+
+    // 子进程跑真实退出钩子：确认退出写盘没有拿 .pending 的 all 生成覆盖。
+    const uiPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "ui.mjs");
+    const runner = nodePath.join(root, "exit-live.mjs");
+    nodeFs.writeFileSync(
+      runner,
+      [
+        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
+        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const child = spawnSync(process.execPath, [runner], {
+      env: { ...process.env, DSH_HOME: root, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "" },
+      encoding: "utf8",
+    });
+    t.eq(child.status, 0, `退出钩子应正常退出：${child.stderr ?? ""}`);
+    const homePatchFile = nodePath.join(root, "cordis.patch.yml");
+    const homeText = nodeFs.existsSync(homePatchFile) ? nodeFs.readFileSync(homePatchFile, "utf8") : "";
+    t.eq(homeText.includes("dsh-gokifu-compact/engine"), false, "退出规划不得用 .pending 的 all 写出机器级覆盖");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F25 其它 profile 的归属请求被拒：无同 ID 冲突也返回 foreign-conflict；写其它托管行时另报请求未应用"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-conflict-empty-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const desktopDir = nodePath.join(home, "profiles", "desktop");
+    const webDir = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(desktopDir, { recursive: true });
+    nodeFs.mkdirSync(webDir, { recursive: true });
+    const foreignRow = {
+      id: "preset-ops-ptc",
+      text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc\n    plugins:\n      - id: gokifu-compact\n        name: dsh-gokifu-compact/engine",
+    };
+    const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatchFile, planHomePatch("", "", { foreignRows: [foreignRow], profile: "desktop" }).next, "utf8");
+    const before = nodeFs.readFileSync(homePatchFile, "utf8");
+    const rejected = healHomePatch({ home, profile: "web", foreignRows: [foreignRow], now: Date.now() });
+    t.eq(rejected.wrote, false, "无其它托管行可写时不写盘");
+    t.eq(rejected.reason, "foreign-conflict", "归属请求被拒必须有明确原因（不能静默 nothing-to-do）");
+    t.eq(rejected.foreignConflict, "desktop", "报告归属 profile");
+    t.eq(rejected.conflictingIds.length, 0, "没有同 ID 冲突时 conflictingIds 为空");
+    t.includes(rejected.detail ?? "", "请求被拒绝", "中文解释归属请求被拒");
+    t.eq(nodeFs.readFileSync(homePatchFile, "utf8"), before, "拒绝时不改磁盘");
+
+    const webPatch = [
+      "- id: preset-standard",
+      "  name: '@deepseek-ai/dsh-agent-preset'",
+      "  config:",
+      "    id: standard",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join("\n");
+    nodeFs.writeFileSync(nodePath.join(webDir, "cordis.patch.yml"), webPatch, "utf8");
+    const mixed = healHomePatch({ home, profile: "web", foreignRows: [foreignRow], now: Date.now() });
+    t.eq(mixed.wrote, true, "其它托管行仍应正常写入");
+    t.eq(mixed.foreignRequestSkipped, true, "同时报告第三方覆盖请求未应用");
+    t.eq(mixed.foreignConflict, "desktop", "保留归属说明");
+    t.includes(mixed.foreignNotice ?? "", "请求被拒绝", "带出未应用原因");
+    const after = nodeFs.readFileSync(homePatchFile, "utf8");
+    t.includes(after, "id: preset-standard", "写入了当前 profile 的其它托管行");
+    t.includes(after, FOREIGN_OWNER_PREFIX + "desktop", "未改写其它 profile 的归属");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

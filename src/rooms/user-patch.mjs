@@ -276,19 +276,30 @@ export function healHomePatch({
       return error?.code === "EPERM";
     }
   };
-  const conflictResult = (plan, resolutionError) => {
-    if (Array.isArray(plan?.conflictingIds) && plan.conflictingIds.length > 0) {
-      const result = {
+  const foreignNotice = (plan) => {
+    const owner = plan?.foreignConflict ?? null;
+    const ids = Array.isArray(plan?.conflictingIds) ? [...plan.conflictingIds] : [];
+    if (ids.length > 0) {
+      return {
         wrote: false,
         reason: "foreign-conflict",
-        foreignConflict: plan.foreignConflict ?? null,
-        conflictingIds: [...plan.conflictingIds],
-        detail: `第三方覆盖归属 profile=${plan.foreignConflict ?? "?"} 与当前用户层 preset 同 ID：${plan.conflictingIds.join(", ")}`,
+        foreignConflict: owner,
+        conflictingIds: ids,
+        detail: `第三方覆盖归属 profile=${owner ?? "?"} 与当前用户层 preset 同 ID：${ids.join(", ")}`,
       };
-      if (resolutionError) result.warning = resolutionError;
-      return result;
     }
-    const result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
+    return {
+      wrote: false,
+      reason: "foreign-conflict",
+      foreignConflict: owner,
+      conflictingIds: [],
+      detail: `第三方覆盖归属 profile=${owner ?? "?"} 的请求被拒绝（当前 profile=${profile} 不会覆盖/清除其归属段）`,
+    };
+  };
+  const conflictResult = (plan, resolutionError) => {
+    let result;
+    if (plan?.foreignConflict) result = foreignNotice(plan);
+    else result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
     if (resolutionError) result.warning = resolutionError;
     return result;
   };
@@ -316,70 +327,105 @@ export function healHomePatch({
       if (m === null) return null;
       return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
     };
+    const compareClaims = (a, b) => {
+      if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
+      if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    };
     const listClaims = () => {
       let names = [];
       try {
         names = nodeFs.readdirSync(claimDir);
-      } catch {
-        return [];
+      } catch (error) {
+        return { claims: [], error: `无法枚举锁目录 ${claimDir}：${String(error?.message ?? error)}` };
       }
       const live = [];
       for (const name of names) {
         if (!name.startsWith(claimPrefix)) continue;
         const claim = parseClaim(name);
         if (claim === null) continue;
-        if (pidAlive(claim.pid)) live.push(claim);
-        else {
+        if (!pidAlive(claim.pid)) {
           try {
             nodeFs.unlinkSync(claim.path);
           } catch {
             /* 另一个等待者已回收同一枚死亡 claim */
           }
+          continue;
+        }
+        try {
+          const stat = nodeFs.statSync(claim.path, { bigint: true });
+          live.push({
+            ...claim,
+            // 顺序必须来自操作系统在文件创建时打上的时间戳，而不是取时间戳后才发布 claim 的 Date.now。
+            createdNs: stat.birthtimeNs && stat.birthtimeNs > 0n ? stat.birthtimeNs : stat.ctimeNs,
+            ino: stat.ino,
+          });
+        } catch (error) {
+          if (error?.code === "ENOENT") continue; // 刚释放
+          return { claims: [], error: `无法读取锁 ${claim.path}：${String(error?.message ?? error)}` };
         }
       }
-      return live;
+      live.sort(compareClaims);
+      return { claims: live, error: null };
     };
     const legacyBlocks = () => {
-      if (!nodeFs.existsSync(legacyLockPath)) return false;
-      const owner = readLock(legacyLockPath);
+      if (!nodeFs.existsSync(legacyLockPath)) return { blocked: false, error: null };
+      let owner;
+      try {
+        owner = nodeFs.readFileSync(legacyLockPath, "utf8");
+      } catch (error) {
+        if (error?.code === "ENOENT") return { blocked: false, error: null };
+        return { blocked: true, error: `无法读取旧版锁 ${legacyLockPath}：${String(error?.message ?? error)}` };
+      }
       const ownerPid = Number(String(owner ?? "").split(":")[0]);
-      if (owner !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) return true;
+      if (owner !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) return { blocked: true, error: null };
       // 上一版遗留的单文件锁：持有 pid 已死亡（或崩溃留下的空文件）才回收。
       try {
         nodeFs.unlinkSync(legacyLockPath);
       } catch {
         /* ignore */
       }
-      return nodeFs.existsSync(legacyLockPath);
+      return { blocked: nodeFs.existsSync(legacyLockPath), error: null };
     };
     let locked = false;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
       if (claimPath === null) {
         claimTs = Date.now();
         const candidate = `${claimPrefix}${process.pid}-${claimTs}-${nonce}${attempt.toString(16)}`;
         const full = nodePath.join(claimDir, candidate);
+        let fd;
         try {
-          claimToken = `${process.pid}:${claimTs}:${nonce}`;
-          nodeFs.writeFileSync(full, claimToken, { flag: "wx" });
+          // 独占创建与写入分开：只有 open(wx) 成功才认领 claimPath；
+          // write/close 失败由 finally/本分支清理本次创建的唯一文件，EEXIST 时绝不删除已有文件。
+          fd = nodeFs.openSync(full, "wx");
           claimPath = full;
+          claimToken = `${process.pid}:${claimTs}:${nonce}`;
         } catch (error) {
           if (error?.code === "EEXIST") continue;
           return { wrote: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
         }
+        try {
+          nodeFs.writeFileSync(fd, claimToken, "utf8");
+          nodeFs.closeSync(fd);
+        } catch (error) {
+          try {
+            nodeFs.closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+          return { wrote: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
+        }
       }
-      // 等过一个毫秒边界再裁决，确保同一毫秒内创建的并发 claim 都能被看见；
-      // 之后新来的 claim 时间戳必然更晚，不会插队到已裁决的持有者之前。
-      if (Date.now() <= claimTs) {
-        sleep(5);
-        continue;
-      }
-      if (legacyBlocks()) {
+      const legacy = legacyBlocks();
+      if (legacy.error !== null) return { wrote: false, reason: "lock-read-error", detail: legacy.error };
+      if (legacy.blocked) {
         sleep(25);
         continue;
       }
-      const live = listClaims();
+      const listed = listClaims();
+      if (listed.error !== null) return { wrote: false, reason: "lock-read-error", detail: listed.error };
+      const live = listed.claims;
       const ownName = nodePath.basename(claimPath);
-      live.sort((a, b) => a.ts - b.ts || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       if (live.length === 0 || (live[0].name === ownName && live.some((c) => c.name === ownName))) {
         locked = true;
         break;
@@ -387,6 +433,15 @@ export function healHomePatch({
       sleep(25);
     }
     if (!locked) return { wrote: false, reason: "lock-timeout" };
+    const verifyLease = () => {
+      if (claimPath === null) return { ok: false, reason: "lock-lost" };
+      if (readLock(claimPath) !== claimToken) return { ok: false, reason: "lock-lost" };
+      const listed = listClaims();
+      if (listed.error !== null) return { ok: false, reason: "lock-read-error", detail: listed.error };
+      const ownName = nodePath.basename(claimPath);
+      if (listed.claims.length === 0 || listed.claims[0].name !== ownName) return { ok: false, reason: "lock-lost" };
+      return { ok: true };
+    };
 
     const readProfile = () => (nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "");
     const readHome = () => (nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "");
@@ -458,16 +513,16 @@ export function healHomePatch({
       }
       const temp = `${homePatch}.tmp-gokifu-${process.pid}-${attempt}`;
       nodeFs.writeFileSync(temp, finalPlan.next, "utf8");
-      const claimOwner = claimPath === null ? null : readLock(claimPath);
+      const lease = verifyLease();
       const verifyHome = readHome();
       const verifyProfile = readProfile();
-      if (claimOwner !== claimToken) {
+      if (!lease.ok) {
         try {
           nodeFs.unlinkSync(temp);
         } catch {
           /* ignore */
         }
-        return { wrote: false, reason: "lock-lost" };
+        return lease.detail ? { wrote: false, reason: lease.reason, detail: lease.detail } : { wrote: false, reason: lease.reason };
       }
       if (verifyHome !== homeText || verifyProfile !== profileText) {
         try {
@@ -480,6 +535,12 @@ export function healHomePatch({
       nodeFs.renameSync(temp, homePatch);
       const result = { wrote: true, ids: finalPlan.ids, path: homePatch };
       if (resolutionError) result.warning = resolutionError;
+      if (finalPlan.foreignConflict) {
+        const notice = foreignNotice(finalPlan);
+        result.foreignConflict = notice.foreignConflict;
+        result.foreignRequestSkipped = true;
+        result.foreignNotice = notice.detail;
+      }
       return result;
     }
     const result = { wrote: false, reason: "concurrent-update" };

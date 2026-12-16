@@ -65,3 +65,31 @@ tests["C715 readProfileBundlesState：根不是非空对象时必须报错，不
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 };
+
+tests["C716 readProfileBundlesState：已出现的 dsh/profile 节点必须是对象，合法省略仍可读"] = (t) => {
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "profile-io-nodes-"));
+  try {
+    for (const [label, raw] of [
+      ["dsh=null", { dsh: null }],
+      ["dsh=数组", { dsh: [] }],
+      ["dsh=标量", { dsh: "x" }],
+      ["profile=null", { dsh: { profile: null } }],
+      ["profile=数组", { dsh: { profile: [] } }],
+    ]) {
+      nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify(raw), "utf8");
+      const state = readProfileBundlesState(dir);
+      t.eq(state.ok, false, `${label} 必须判坏`);
+      t.eq(state.bundles.length, 0, `${label} 不得当空清单`);
+    }
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: {} }), "utf8");
+    t.eq(readProfileBundlesState(dir).ok, true, "合法省略 dsh.profile 仍是正常空清单");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: {} } }), "utf8");
+    t.eq(readProfileBundlesState(dir).ok, true, "合法省略 bundles 仍是正常空清单");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [] } } }), "utf8");
+    const empty = readProfileBundlesState(dir);
+    t.eq(empty.ok, true, "显式 bundles: [] 合法");
+    t.eq(empty.bundles.length, 0, "显式空数组为空清单");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};

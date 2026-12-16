@@ -31,6 +31,15 @@ export function readProfileBundlesState(profileDir) {
     if (pkg === null || typeof pkg !== "object" || Array.isArray(pkg) || Object.keys(pkg).length === 0) {
       return { ok: false, bundles: [], reason: "package.json 根必须是非空对象" };
     }
+    // 已出现的 dsh / profile 节点必须是对象；`{"dsh":{"profile":null}}` 不能静默当成空清单。
+    if (pkg.dsh !== undefined) {
+      if (pkg.dsh === null || typeof pkg.dsh !== "object" || Array.isArray(pkg.dsh)) {
+        return { ok: false, bundles: [], reason: "dsh 必须是对象" };
+      }
+      if (pkg.dsh.profile !== undefined && (pkg.dsh.profile === null || typeof pkg.dsh.profile !== "object" || Array.isArray(pkg.dsh.profile))) {
+        return { ok: false, bundles: [], reason: "dsh.profile 必须是对象" };
+      }
+    }
     const raw = pkg?.dsh?.profile?.bundles;
     if (raw === undefined) return { ok: true, bundles: [] };
     if (!Array.isArray(raw)) return { ok: false, bundles: [], reason: "dsh.profile.bundles 不是数组" };

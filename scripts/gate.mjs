@@ -138,10 +138,16 @@ function scriptPathOf(gate) {
 
 /** ★ C485：全量测试跑完，把实测通过数回写基线 —— 让「文档里的数字 vs 现实」有闭环。 */
 function recordPassedFromOutput(out) {
-  const m = /(\d+)\s+passed/.exec(String(out ?? ""));
-  if (m === null) return null;
+  const text = String(out ?? "");
+  const passed = /(\d+)\s+passed/.exec(text);
+  if (passed === null) return null;
+  const skipped = /(\d+)\s+skipped/.exec(text);
+  const failed = /(\d+)\s+failed/.exec(text);
   try {
-    return testCounts.recordPassedCount(Number(m[1])).passed;
+    return testCounts.recordPassedCount(Number(passed[1]), {
+      skipped: skipped === null ? undefined : Number(skipped[1]),
+      failed: failed === null ? undefined : Number(failed[1]),
+    }).passed;
   } catch {
     return null;
   }

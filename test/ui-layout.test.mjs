@@ -17,7 +17,9 @@
  */
 
 import nodeFs from "node:fs";
+import nodeOs from "node:os";
 import nodePath from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
@@ -414,4 +416,46 @@ tests["C694 保存结果显示必须区分「已暂存未生效」与「已生�
 tests["C694 应用脚本必须真实存在（文案指向的路径不许是幽灵）"] = async (t) => {
   const nodeFs = (await import("node:fs")).default;
   t.eq(nodeFs.existsSync(new URL("../scripts/apply-pending-preset.mjs", import.meta.url)), true, "文案里点名的脚本必须存在");
+};
+
+/* ───── C719：非默认 profile 的暂存应用命令必须带 --profile，脚本按该 profile 应用 ───── */
+
+tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset 按指定 profile 应用且缺省仍为 desktop"] = (t) => {
+  const clientSrc = nodeFs.readFileSync(CLIENT, "utf8");
+  t.includes(clientSrc, "--profile ${saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\"}", "提示命令必须带本次保存的 profile");
+  const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
+  const scriptSrc = nodeFs.readFileSync(script, "utf8");
+  t.includes(scriptSrc, 'flagValue("profile")', "脚本必须解析 --profile");
+  t.includes(scriptSrc, "findPresetFiles(home, profile)", "脚本必须按指定 profile 找预设");
+
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-apply-profile-"));
+  try {
+    const pendingText = "- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n";
+    const seedProfile = (profile) => {
+      const profileDir = nodePath.join(root, "profiles", profile);
+      const bundleDir = nodePath.join(profileDir, "node_modules", "dsh-fixture-bundle");
+      nodeFs.mkdirSync(bundleDir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-fixture-bundle"] } } }), "utf8");
+      const live = nodePath.join(bundleDir, "cordis.patch.yml");
+      nodeFs.writeFileSync(live, "- id: live-placeholder\n", "utf8");
+      nodeFs.writeFileSync(`${live}.pending`, pendingText, "utf8");
+      return live;
+    };
+    const webLive = seedProfile("web");
+    const desktopLive = seedProfile("desktop");
+
+    const webRun = spawnSync(process.execPath, [script, "--write", "--home", root, "--profile", "web"], { encoding: "utf8" });
+    t.eq(webRun.status, 0, webRun.stderr || webRun.stdout);
+    t.includes(nodeFs.readFileSync(webLive, "utf8"), "gokifu-compact", "web 的 pending 已应用到 web 实时文件");
+    t.eq(nodeFs.existsSync(`${webLive}.pending`), false, "web pending 已清理");
+    t.eq(nodeFs.readFileSync(desktopLive, "utf8"), "- id: live-placeholder\n", "未指定 profile 时不得动 desktop");
+    t.eq(nodeFs.existsSync(`${desktopLive}.pending`), true, "desktop pending 保持待应用");
+
+    const defaultRun = spawnSync(process.execPath, [script, "--write", "--home", root], { encoding: "utf8" });
+    t.eq(defaultRun.status, 0, defaultRun.stderr || defaultRun.stdout);
+    t.includes(nodeFs.readFileSync(desktopLive, "utf8"), "gokifu-compact", "缺省 profile 仍为 desktop");
+    t.eq(nodeFs.existsSync(`${desktopLive}.pending`), false, "desktop pending 已清理");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
 };

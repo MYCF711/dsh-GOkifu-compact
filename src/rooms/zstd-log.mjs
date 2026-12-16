@@ -8,6 +8,7 @@
 import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 
 /**
@@ -173,24 +174,35 @@ export function decodeMultiFrameZstd(buf) {
  * @param {string} home
  * @returns {string[]} 所有 `*.zstd` 会话日志的绝对路径（空目录/读不到时返回空数组）
  */
-export function listSessionLogs(home) {
+export function listSessionLogsDetailed(home) {
   const root = path.join(String(home ?? ""), "sessions");
-  const out = [];
+  const files = [];
+  const errors = [];
+  let complete = true;
   const walk = (dir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        complete = false;
+        errors.push(`无法读取 ${dir}：${String(error?.message ?? error)}`);
+      }
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const e of entries) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith(".zstd")) out.push(p);
+      else if (e.name.endsWith(".zstd")) files.push(p);
     }
   };
   walk(root);
-  return out;
+  return { files, complete, errors };
+}
+
+export function listSessionLogs(home) {
+  return listSessionLogsDetailed(home).files;
 }
 
 /**
@@ -213,14 +225,27 @@ export function sessionDirNameKeys(sessionId) {
  * @param {string} home DSH_HOME
  * @returns {Map<string,string>}
  */
-export function buildSessionLogIndex(home) {
+export function buildSessionLogIndexDetailed(home) {
+  const listed = listSessionLogsDetailed(home);
   const byDir = new Map();
-  for (const file of listSessionLogs(home)) {
+  for (const file of listed.files) {
     // <home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd
     const dirName = path.basename(path.dirname(file));
-    if (dirName !== "" && !byDir.has(dirName)) byDir.set(dirName, file);
+    if (dirName === "") continue;
+    const existing = byDir.get(dirName);
+    if (existing === undefined) {
+      byDir.set(dirName, file);
+      continue;
+    }
+    // 同一目录可能有多个 .zstd 文件：优先标准日志名，其它文件只在其不存在时兜底。
+    const isStandard = path.basename(file) === "session.v4.jsonl.zstd";
+    if (isStandard && path.basename(existing) !== "session.v4.jsonl.zstd") byDir.set(dirName, file);
   }
-  return byDir;
+  return { index: byDir, complete: listed.complete, errors: listed.errors };
+}
+
+export function buildSessionLogIndex(home) {
+  return buildSessionLogIndexDetailed(home).index;
 }
 
 /**
@@ -334,17 +359,8 @@ export function streamSessionEvents(logFile, onEvent) {
     }
     if (keep === false) out.stopped = true;
   };
-  for (let k = 0; k < standardFrames.length && !out.stopped; k += 1) {
-    out.processedFrames += 1;
-    const frame = standardFrames[k];
-    let text;
-    try {
-      text = zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end)).toString("utf8");
-      out.okFrames += 1;
-    } catch {
-      out.badFrames += 1;
-      continue; /* 损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
-    }
+  const feedText = (text) => {
+    if (out.stopped || text === "") return;
     const joined = carry + text;
     let idx = 0;
     for (;;) {
@@ -355,7 +371,33 @@ export function streamSessionEvents(logFile, onEvent) {
       if (out.stopped) break;
     }
     carry = out.stopped ? "" : joined.slice(idx);
+  };
+  // 相邻有效帧之间复用同一个增量 UTF-8 解码器：合法日志里一个中文字符/emoji 可能跨帧拆开，
+  // 逐帧 toString 会把两半都变成 U+FFFD。遇到损坏帧或边界不连续时刷新并重置解码器。
+  let decoder = new StringDecoder("utf8");
+  let lastEnd = -1;
+  for (let k = 0; k < standardFrames.length && !out.stopped; k += 1) {
+    out.processedFrames += 1;
+    const frame = standardFrames[k];
+    if (lastEnd !== frame.start) {
+      if (lastEnd >= 0) feedText(decoder.end());
+      decoder = new StringDecoder("utf8");
+    }
+    let raw;
+    try {
+      raw = zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end));
+      out.okFrames += 1;
+    } catch {
+      out.badFrames += 1;
+      decoder.end();
+      decoder = new StringDecoder("utf8");
+      lastEnd = -1;
+      continue; /* 损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
+    }
+    feedText(decoder.write(raw));
+    lastEnd = frame.end;
   }
+  if (!out.stopped) feedText(decoder.end());
   if (!out.stopped && carry.trim() !== "") feed(carry);
   return out;
 }

@@ -35,6 +35,9 @@ import {
   scanZstdFrames,
   sessionLogMatchesId,
   readSessionEvents,
+  streamSessionEvents,
+  buildSessionLogIndexDetailed,
+  listSessionLogsDetailed,
 } from "../src/rooms/zstd-log.mjs";
 
 export const tests = {};
@@ -153,4 +156,73 @@ tests["S6 日志身份头与目录名精确匹配：拒绝前缀碰撞与无头/
   t.eq(sessionLogMatchesId([{ type: "session", id: "session-abc" }, noHeader[0]], "abc"), true, "有头且去掉 session- 后相等即匹配");
   t.eq(sessionLogMatchesId([{ type: "session", id: "session-other" }, noHeader[0]], "abc"), false, "身份头不匹配必须拒绝");
   t.eq(sessionLogMatchesId([{ type: "session", id: "" }, noHeader[0]], "abc"), false, "空身份头必须拒绝");
+};
+
+tests["S7 同一目录多个 .zstd 时索引优先标准日志名；缺失目录标准名兜底，扫描错误标不完整"] = (t) => {
+  const home = mkHome();
+  try {
+    const dir = nodePath.join(home, "sessions", "--proj--", "sid-multi");
+    nodeFs.mkdirSync(dir, { recursive: true });
+    const other = nodePath.join(dir, "aaa.other.zstd");
+    const standard = nodePath.join(dir, "session.v4.jsonl.zstd");
+    writeFrameLog(other, [{ type: "session", version: 4, id: "sid-multi" }]);
+    writeFrameLog(standard, [{ type: "session", version: 4, id: "sid-multi" }]);
+    const detailed = buildSessionLogIndexDetailed(home);
+    t.eq(detailed.complete, true, "正常目录扫描完整");
+    t.eq(detailed.index.get("sid-multi"), standard, "标准文件名必须优先于遍历到的其它 .zstd");
+    nodeFs.rmSync(standard);
+    t.eq(buildSessionLogIndexDetailed(home).index.get("sid-multi"), other, "标准文件不存在时才兜底其它 .zstd");
+
+    const originalReaddir = nodeFs.readdirSync;
+    nodeFs.readdirSync = function injectedReaddir(dirPath, ...args) {
+      if (String(dirPath) === nodePath.join(home, "sessions")) {
+        const error = new Error("injected EACCES");
+        error.code = "EACCES";
+        throw error;
+      }
+      return originalReaddir.call(this, dirPath, ...args);
+    };
+    try {
+      const listed = listSessionLogsDetailed(home);
+      t.eq(listed.complete, false, "sessions 目录 readdir 失败必须标记扫描不完整");
+      t.ok(listed.errors.length > 0, "给出明确错误");
+      t.eq(buildSessionLogIndexDetailed(home).complete, false, "索引接口同样暴露不完整");
+    } finally {
+      nodeFs.readdirSync = originalReaddir;
+    }
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["S8 跨相邻帧拆开的 UTF-8 字节由增量解码器还原；损坏间隔要重置解码器"] = (t) => {
+  const home = mkHome();
+  try {
+    const file = nodePath.join(home, "sessions", "--p--", "sid-utf8", "session.v4.jsonl.zstd");
+    const line = Buffer.from(`${JSON.stringify({ type: "session", version: 4, id: "sid-utf8" })}\n`, "utf8");
+    const eventLine = Buffer.from(`${JSON.stringify({ seq: 1, type: "user/message", data: { text: "压缩中文😀" } })}\n`, "utf8");
+    const all = Buffer.concat([line, eventLine]);
+    // 找到 UTF-8 多字节字符中间位置，把事件行拆到两个相邻合法帧。
+    const emojiBytes = Buffer.from("😀", "utf8");
+    const splitAt = all.indexOf(emojiBytes) + 2;
+    const f1 = nodeZlib.zstdCompressSync(all.subarray(0, splitAt));
+    const f2 = nodeZlib.zstdCompressSync(all.subarray(splitAt));
+    nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
+    nodeFs.writeFileSync(file, Buffer.concat([f1, f2]));
+    const events = [];
+    const stats = streamSessionEvents(file, (e) => events.push(e));
+    t.eq(stats.badFrames, 0, "相邻合法帧没有坏帧");
+    t.eq(events.length, 2, "两行事件都解析成功");
+    t.includes(events[1]?.data?.text ?? "", "压缩中文😀", "跨帧中文/emoji 不得变成 U+FFFD");
+    t.eq(JSON.stringify(events[1]).includes("\uFFFD"), false, "不得有替换字符");
+
+    // 中间夹损坏字节：后一帧的半个字符不应与前一段拼接；解码器要重置。
+    nodeFs.writeFileSync(file, Buffer.concat([f1, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 1]), f2]));
+    const brokenEvents = [];
+    const brokenStats = streamSessionEvents(file, (e) => brokenEvents.push(e));
+    t.ok(brokenStats.badFrames >= 1, "损坏间隔计入坏帧");
+    t.eq(JSON.stringify(brokenEvents).includes("😀"), false, "损坏间隔后的残字节不能被当作完整 emoji");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
 };

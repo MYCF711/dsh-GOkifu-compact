@@ -926,3 +926,264 @@ tests["R11 回放两轮修改同一文件：路径集合相同也不合并状态
     clearFlushTimers(engine);
   });
 };
+
+function writePartialLogWithCorruptTail(home, sid, header, events) {
+  const dir = nodePath.join(home, "sessions", "--proj--", `session-${sid}`);
+  nodeFs.mkdirSync(dir, { recursive: true });
+  const logFile = nodePath.join(dir, "session.v4.jsonl.zstd");
+  const lines = [JSON.stringify(header), ...events.map((e) => JSON.stringify(e))];
+  const frames = lines.map((line) => zlib.zstdCompressSync(Buffer.from(`${line}\n`, "utf8")));
+  frames.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 9, 8, 7, 6]));
+  nodeFs.writeFileSync(logFile, Buffer.concat(frames));
+  return logFile;
+}
+
+function noopToolCall(seq, id, text) {
+  return {
+    type: "assistant/message",
+    seq,
+    data: {
+      message: {
+        id: `a-${id}`,
+        role: "assistant",
+        content: [
+          { type: "text", text: text ?? "试一下不可见命令。" },
+          { type: "tool-call", id, name: "bash", arguments: JSON.stringify({ command: "true" }) },
+        ],
+        source: { kind: "model", provider: "p", model: "m" },
+      },
+    },
+  };
+}
+
+function noopToolResult(seq, id) {
+  return {
+    type: "tool/result",
+    seq,
+    data: {
+      message: {
+        id: `r-${id}`,
+        role: "tool",
+        toolCallId: id,
+        source: { kind: "tool", callId: id },
+        content: [{ type: "text", text: "ok\n[exit code: 0]" }],
+        isError: false,
+      },
+    },
+  };
+}
+
+tests["R24 部分回放重试的状态哈希绑定事件 seq：缺 seq3 修复后 seq3/seq7 不合并"] = async (t) => {
+  await withHome("r24", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "replay-seq-hash";
+    const header = { type: "session", version: 4, id: `session-${sid}`, cwd: "/tmp/fixture" };
+    const full = [
+      userMessageEvent(0, "第一问"),
+      noopToolCall(1, "c1"),
+      noopToolResult(2, "c1"),
+      { seq: 3, type: "step/end", data: { turn: 1, step: 1 } },
+      userMessageEvent(4, "第二问"),
+      noopToolCall(5, "c2"),
+      noopToolResult(6, "c2"),
+      { seq: 7, type: "step/end", data: { turn: 2, step: 1 } },
+    ];
+    const partial = full.filter((e) => e.seq !== 3);
+    writePartialLogWithCorruptTail(home, sid, header, partial);
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 10);
+    await ctx.emitRaw("session/event", session, userMessageEvent(9, "当前问题"));
+    let g = engine.graphs.get(sid);
+    t.ok(Number(g.historyPending) > 0, "首次部分回放保留待补标记");
+    t.eq(nodeList(g).filter((n) => n.kind === "agent").map((n) => n.seq).join(","), "7", "首次回放只有 seq7 状态");
+
+    writeLog(home, sid, full, { dirName: `session-${sid}` });
+    await ctx.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(10, "修复后"));
+    g = engine.graphs.get(sid);
+    const agents = nodeList(g).filter((n) => n.kind === "agent");
+    t.eq(agents.map((n) => n.seq).sort((a, b) => a - b).join(","), "3,7", "修复补回 seq3 后状态节点不得与 seq7 合并");
+    const node3 = agents.find((n) => n.seq === 3);
+    const node7 = agents.find((n) => n.seq === 7);
+    t.ok(node3 && node7 && node3.id !== node7.id, "seq3/seq7 是两个独立状态节点");
+    const c1 = Object.values(g.edges).find((e) => e.evidence?.start === 1);
+    const c2 = Object.values(g.edges).find((e) => e.evidence?.start === 5);
+    t.eq(c1?.to, node3?.id, "第一轮工具边指向补回的 seq3 状态");
+    t.eq(c2?.to, node7?.id, "第二轮工具边仍指向 seq7 状态");
+    t.eq(g.historyPending, undefined, "完整日志重试后关闭待补");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R25 重试补回更早用户消息：复用已有工具边但更新 from，保留边 id 与结算结果"] = async (t) => {
+  await withHome("r25", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "replay-reuse-edge-from";
+    const header = { type: "session", version: 4, id: `session-${sid}`, cwd: "/tmp/fixture" };
+    const full = [
+      { seq: 0, type: "permission/preset", data: { preset: "workspace-write" } },
+      userMessageEvent(2, "更早的第一问"),
+      noopToolCall(3, "c1"),
+      noopToolResult(4, "c1"),
+      { seq: 5, type: "step/end", data: { turn: 1, step: 1 } },
+    ];
+    const partial = full.filter((e) => e.seq !== 2);
+    writePartialLogWithCorruptTail(home, sid, header, partial);
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 10);
+    await ctx.emitRaw("session/event", session, userMessageEvent(9, "当前问题"));
+    let g = engine.graphs.get(sid);
+    const edgesBefore = Object.values(g.edges).filter((e) => e.evidence?.start === 3);
+    t.eq(edgesBefore.length, 1, "首次部分回放已建唯一工具边");
+    const edgeId = edgesBefore[0].id;
+    t.eq(edgesBefore[0].from, null, "缺更早用户消息时边起点为空");
+    t.eq(edgesBefore[0].result, "success", "工具结果已结算");
+
+    writeLog(home, sid, full, { dirName: `session-${sid}` });
+    await ctx.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(10, "修复后"));
+    g = engine.graphs.get(sid);
+    const user2 = nodeList(g).find((n) => n.kind === "user" && n.seq === 2);
+    t.ok(user2 !== undefined, "补回 seq2 用户节点");
+    const edgesAfter = Object.values(g.edges).filter((e) => e.evidence?.start === 3);
+    t.eq(edgesAfter.length, 1, "不重复建边");
+    t.eq(edgesAfter[0].id, edgeId, "复用原边 id");
+    t.eq(edgesAfter[0].result, "success", "保留原结算结果");
+    t.eq(edgesAfter[0].from, user2.id, "复用边起点更新为补回的用户节点");
+    t.eq(g.historyPending, undefined, "关闭待补标记");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R26 重试预算耗尽：下一条事件不扫描 sessions/、不调用 snapshotEvents"] = async (t) => {
+  await withHome("r26", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "retry-budget-exhausted";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: `session-${sid}` });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 20);
+    const originalRead = nodeFs.readFileSync;
+    nodeFs.readFileSync = function injectedRead(file, ...args) {
+      if (String(file) === logFile) {
+        const error = new Error("injected EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      return originalRead.call(this, file, ...args);
+    };
+    try {
+      for (let seq = 10; seq < 13; seq += 1) {
+        await ctx.emitRaw("session/event", session, userMessageEvent(seq, `失败第 ${seq} 次`));
+      }
+    } finally {
+      nodeFs.readFileSync = originalRead;
+    }
+    let st = engine.runtime.get(sid);
+    t.eq(st.rehydrateRetryCount, 3, "三次失败耗尽预算");
+    t.eq(st.rehydratePending, true, "仍保留待补");
+
+    let sessionsReaddirCalls = 0;
+    let snapshotCalls = 0;
+    const sessionsDir = nodePath.join(home, "sessions");
+    const originalReaddir = nodeFs.readdirSync;
+    nodeFs.readdirSync = function countedReaddir(dirPath, ...args) {
+      if (String(dirPath) === sessionsDir) sessionsReaddirCalls += 1;
+      return originalReaddir.call(this, dirPath, ...args);
+    };
+    session.snapshotEvents = () => {
+      snapshotCalls += 1;
+      throw new Error("snapshot should not be called when retry throttled");
+    };
+    try {
+      await ctx.emitRaw("session/event", session, userMessageEvent(13, "预算耗尽后的新事件"));
+    } finally {
+      nodeFs.readdirSync = originalReaddir;
+    }
+    st = engine.runtime.get(sid);
+    const g = engine.graphs.get(sid);
+    t.eq(sessionsReaddirCalls, 0, "预算耗尽后不得遍历 sessions/ 目录");
+    t.eq(snapshotCalls, 0, "预算耗尽后不得调用宿主 snapshotEvents");
+    t.eq(st.rehydrateRetryCount, 3, "节流期间不增加重试计数");
+    t.ok(Number(g.historyPending) > 0, "待补标记保留");
+    t.eq(nodeList(g).filter((n) => n.kind === "user").some((n) => n.seq === 13), true, "当前事件本身仍正常落账");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R27 错头/无头本地日志拒绝回放：不应用任何历史事件、保留待补并计入预算"] = async (t) => {
+  await withHome("r27", async (home) => {
+    const { Engine } = await loadEngine();
+    const ctx = makeCtx();
+    const warns = [];
+    ctx.logger.warn = (m) => warns.push(String(m));
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+
+    const sidA = "wrong-header-log";
+    const fileA = nodePath.join(home, "sessions", "--proj--", `session-${sidA}`, "session.v4.jsonl.zstd");
+    nodeFs.mkdirSync(nodePath.dirname(fileA), { recursive: true });
+    const headerA = { type: "session", version: 4, id: "session-someone-else", cwd: "/tmp/fixture" };
+    const framesA = [headerA, ...oldEvents().slice(0, 4)].map((e) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`, "utf8")));
+    nodeFs.writeFileSync(fileA, Buffer.concat(framesA));
+    await ctx.emitRaw("session/event", sessionStub(sidA, 10), userMessageEvent(9, "错头当前"));
+    const gA = engine.graphs.get(sidA);
+    const stA = engine.runtime.get(sidA);
+    t.eq(nodeList(gA).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "9", "错头日志一条历史用户事件都不能应用");
+    t.eq(Object.keys(gA.edges).length, 0, "错头日志不能创建边");
+    t.ok(Number(gA.historyPending) > 0, "错头日志保留待补");
+    t.eq(stA.rehydrateRetryCount, 1, "错头计入重试预算");
+    t.ok(warns.some((m) => m.includes("身份不匹配或缺失")), "记录身份拒绝警告");
+
+    const sidB = "missing-header-log";
+    const fileB = nodePath.join(home, "sessions", "--proj--", `session-${sidB}`, "session.v4.jsonl.zstd");
+    nodeFs.mkdirSync(nodePath.dirname(fileB), { recursive: true });
+    const framesB = oldEvents().slice(0, 4).map((e) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`, "utf8")));
+    nodeFs.writeFileSync(fileB, Buffer.concat(framesB));
+    await ctx.emitRaw("session/event", sessionStub(sidB, 10), userMessageEvent(9, "无头当前"));
+    const gB = engine.graphs.get(sidB);
+    const stB = engine.runtime.get(sidB);
+    t.eq(nodeList(gB).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "9", "无头日志也不能应用任何历史事件");
+    t.eq(stB.rehydrateRetryCount, 1, "无头计入重试预算");
+    t.ok(Number(gB.historyPending) > 0, "无头日志保留待补");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R28 扫描不完整不能当空历史；目录恢复可读后确认空历史并清预算"] = async (t) => {
+  await withHome("r28", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "scan-incomplete-empty";
+    const sessionsDir = nodePath.join(home, "sessions");
+    nodeFs.mkdirSync(sessionsDir, { recursive: true });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const originalReaddir = nodeFs.readdirSync;
+    nodeFs.readdirSync = function injectedReaddir(dirPath, ...args) {
+      if (String(dirPath) === sessionsDir) {
+        const error = new Error("injected EACCES");
+        error.code = "EACCES";
+        throw error;
+      }
+      return originalReaddir.call(this, dirPath, ...args);
+    };
+    try {
+      await ctx.emitRaw("session/event", sessionStub(sid, 10), userMessageEvent(9, "扫描失败时"));
+    } finally {
+      nodeFs.readdirSync = originalReaddir;
+    }
+    let g = engine.graphs.get(sid);
+    let st = engine.runtime.get(sid);
+    t.ok(Number(g.historyPending) > 0, "目录读不了时不能确认空历史");
+    t.eq(st.rehydrated, false, "保持未恢复");
+    t.eq(st.rehydrateRetryCount, 1, "扫描不完整计入预算");
+
+    await ctx.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(10, "扫描恢复后"));
+    g = engine.graphs.get(sid);
+    st = engine.runtime.get(sid);
+    t.eq(g.historyPending, undefined, "恢复可读且目录为空后确认空历史");
+    t.eq(st.rehydrated, true, "标记已恢复");
+    t.eq(st.rehydrateRetryCount, undefined, "确认后清零重试预算");
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "9,10", "当前事件正常保留");
+    clearFlushTimers(engine);
+  });
+};

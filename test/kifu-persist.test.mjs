@@ -770,3 +770,62 @@ tests["C703 新会话（graph.json 不存在）不许被标成 repaired（否则
     t.eq(r.graph.sessionId, "brand-new", "仍返回带会话 id 的空图");
   });
 };
+
+tests["C717 基线 rename 后清 delta 失败：flush 必须报告 baselineReplaced 且保留 dirty，后续可补写"] = (t) => {
+  withTmp((root) => {
+    let failClearDelta = false;
+    const p = sessionPaths(root, "s1");
+    const made = makePort({
+      failWhen: (op, args) => failClearDelta && op === "writeFileSync" && args[0] === p.deltaFile && args[1] === "",
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const g = buildGraph();
+    const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(first.ok, true, "首次基线写入成功");
+    addUserNodeId(g, { seq: 2, turn: 1, text: "基线之后的新节点" });
+    const nodeCount = Object.keys(JSON.parse(toJSON(g)).nodes).length;
+    failClearDelta = true;
+    const failed = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g, { full: true });
+    t.eq(failed.ok, false, "清 delta 失败时 flush 不能报 ok");
+    t.eq(failed.baselineReplaced, true, "必须明确告知基线已替换");
+    t.eq(failed.dirtyKept, true, "dirty 保留等待重试");
+    t.eq(nodeFs.existsSync(p.deltaFile), true, "旧 delta 文件确实仍在（故障已发生）");
+    const disk = JSON.parse(nodeFs.readFileSync(p.graphFile, "utf8"));
+    t.eq(Object.keys(disk.nodes).length, nodeCount, "新基线已包含新增节点");
+    t.eq(peekDirty(g).empty, false, "内存 dirty 未清空");
+    failClearDelta = false;
+    const retry = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(retry.ok, true, "故障解除后可继续 flush");
+    t.eq(retry.baselineReplaced, false, "重试只补增量，不再报基线刚替换");
+  });
+};
+
+tests["C718 readBaseline 只读 graph.json：delta 不可读也不改名/写盘/返回空图"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    const g = buildGraph();
+    const text = JSON.stringify(g, null, 1);
+    nodeFs.writeFileSync(p.graphFile, text, "utf8");
+    nodeFs.writeFileSync(p.deltaFile, "not-a-valid-frame\n", "utf8");
+    const made = makePort({
+      failWhen: (op, args) => op === "readFileSync" && args[0] === p.deltaFile,
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const rb = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(rb.exists, true, "基线存在");
+    t.eq(rb.ok, true, "有效 graph.json 读取成功（即使 delta 不可读）");
+    t.eq(Object.keys(rb.graph.nodes).length, Object.keys(JSON.parse(toJSON(g)).nodes).length, "返回完整节点");
+    t.eq(made.ops.some((o) => o.op === "readFileSync" && o.args[0] === p.deltaFile), false, "完全不碰 delta 文件");
+    t.eq(made.writes().length, 0, "不得写盘/改名/创建目录");
+    t.eq(nodeFs.existsSync(p.graphFile), true, "有效基线不得被改名挪走");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "not-a-valid-frame\n", "delta 文件保持原样");
+
+    nodeFs.writeFileSync(p.graphFile, "{ 坏 json", "utf8");
+    const bad = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(bad.exists, true, "坏基线文件仍存在");
+    t.eq(bad.ok, false, "坏 JSON 返回 ok:false");
+    t.ok(typeof bad.error === "string" && bad.error.length > 0, "带出错误原因");
+    t.eq(made.writes().length, 0, "读坏基线也不触发任何修复写盘");
+  });
+};

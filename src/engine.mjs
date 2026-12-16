@@ -22,7 +22,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, sha, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, sha, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
@@ -51,7 +51,7 @@ import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
 import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, toolDigestLine } from "./rooms/offline-fold.mjs";
-import { findSessionLog, findSessionLogExact, sessionLogMatchesId, listSessionLogs, readSessionEvents, streamSessionEvents, buildSessionLogIndex, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
+import { findSessionLog, findSessionLogExact, sessionLogMatchesId, listSessionLogs, readSessionEvents, streamSessionEvents, buildSessionLogIndexDetailed, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
 import { annotateManualCompactError } from "./rooms/manual-compact.mjs";
@@ -740,40 +740,49 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   #sessionLogIndex(home, { force = false } = {}) {
     const now = Date.now();
     const cached = this.sessionLogIndexCache.get(home);
-    if (!force && cached !== undefined && now - cached.at < 30_000) return cached.byDir;
-    let byDir;
+    if (!force && cached !== undefined && now - cached.at < 30_000) return cached;
+    let built;
     try {
-      byDir = buildSessionLogIndex(home);
-    } catch {
-      byDir = new Map();
+      built = buildSessionLogIndexDetailed(home);
+    } catch (error) {
+      built = { index: new Map(), complete: false, errors: [String(error?.message ?? error)] };
     }
-    this.sessionLogIndexCache.set(home, { at: now, byDir });
-    return byDir;
+    const value = { at: now, byDir: built.index, complete: built.complete !== false };
+    this.sessionLogIndexCache.set(home, value);
+    return value;
   }
 
   /**
    * 按会话 id 找本地会话日志。会话目录名两代策略：`<id>` 与老策略的 `session-<id>`。
-   * @returns {string|null}
+   * 返回 `{file, complete}`：`complete=false` 表示至少一个 home 目录扫描不完整
+   * （readdir/stat 权限等失败），未命中不能当成“确认无日志”。
+   * @returns {{file:string|null, complete:boolean}}
    */
   #findLocalSessionLog(session, { refreshOnMiss = false } = {}) {
     const keys = sessionDirNameKeys(session?.id);
-    if (keys.length === 0) return null;
+    if (keys.length === 0) return { file: null, complete: true };
+    const incompleteHomes = new Set();
     for (const home of this.#historyHomes()) {
-      const idx = this.#sessionLogIndex(home);
+      let idx = this.#sessionLogIndex(home);
+      if (idx.complete) incompleteHomes.delete(home);
+      else incompleteHomes.add(home);
       for (const k of keys) {
-        const hit = idx.get(k);
-        if (typeof hit === "string") return hit;
+        const hit = idx.byDir.get(k);
+        if (typeof hit === "string") return { file: hit, complete: true };
       }
       if (refreshOnMiss) {
         // 30s 缓存里没命中不等于当前文件系统没有：先强制重扫一次，再判断“无日志”。
-        const fresh = this.#sessionLogIndex(home, { force: true });
+        // 重扫成功时必须清掉该 home 之前的“不完整”记录，否则权限恢复后也永远确认不了空历史。
+        idx = this.#sessionLogIndex(home, { force: true });
+        if (idx.complete) incompleteHomes.delete(home);
+        else incompleteHomes.add(home);
         for (const k of keys) {
-          const hit = fresh.get(k);
-          if (typeof hit === "string") return hit;
+          const hit = idx.byDir.get(k);
+          if (typeof hit === "string") return { file: hit, complete: true };
         }
       }
     }
-    return null;
+    return { file: null, complete: incompleteHomes.size === 0 };
   }
 
   /**
@@ -801,7 +810,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   #replayHistoryIntoGraph(g, st, cutoff, feed, { preserveCursor = false } = {}) {
     let replayed = 0;
     let changed = 0;
-    let replayedStates = 0;
+    let replayEventSeq = 0;
     // 重试补历史时，历史事件必须写入**独立的历史运行态**：否则历史 step/end 会拿着当前
     // 步骤的 stepEdges 把当前工具调用边（c3）的 to 指到历史节点，pendingEdges / callInfo /
     // touched 也会互相污染。首次回放（图还空）仍直接使用当前 state，让后续当前事件接着历史走。
@@ -823,9 +832,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const realWorldHashOf = st.worldHashOf;
     const setSyntheticWorldHash = () => {
       replayState.worldHashOf = () => {
-        replayedStates += 1;
         const touched = Array.isArray(replayState.touched) ? replayState.touched : [];
-        return hashSet(["replay-state", String(replayedStates), ...touched]);
+        // 状态标识必须绑定当前事件 seq，而不是仅在本次回放内的状态计数：
+        // 部分回放首次跳过早期步骤、重试补回时计数会重排，若仍用计数会让不同 seq 撞出同一哈希。
+        return hashSet(["replay-state", String(replayEventSeq), ...touched]);
       };
     };
     setSyntheticWorldHash();
@@ -857,6 +867,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
      */
     const replaySkipped = (event) => {
       const seq = Number(event.seq);
+      let skippedChanged = false;
       if (event.type === "user/message") {
         const node = nodeBySeq.get(seq);
         if (node && node.kind === "user") {
@@ -864,11 +875,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           replayState.lastNodeId = node.id;
           replayState.constraintDirty = true;
         }
-        return;
+        return false;
       }
       if (event.type === "assistant/message") {
         const message = event.data?.message;
-        if (!message || !Array.isArray(message.content)) return;
+        if (!message || !Array.isArray(message.content)) return false;
         const intent = intentFromAssistantText(messageText(message));
         const existingEdges = edgesByStart.get(seq) ?? [];
         let edgeCursor = 0;
@@ -878,6 +889,17 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const edgeId = existingEdges[edgeCursor];
           edgeCursor += 1;
           if (!edgeId) continue;
+          const edge = g.edges?.[edgeId];
+          // 重试补历史时若恢复出了更早的前驱节点，复用边要接回正确 from（保留 id 与既有结算结果）。
+          if (edge && replayState.lastNodeId && edge.from !== replayState.lastNodeId) {
+            edge.from = replayState.lastNodeId;
+            markEdgeDirty(g, edgeId);
+            skippedChanged = true;
+          } else if (edge && replayState.lastNodeId === null && edge.from !== null && edge.from !== undefined) {
+            edge.from = null;
+            markEdgeDirty(g, edgeId);
+            skippedChanged = true;
+          }
           const args = parseArgs(block.arguments);
           const callKey = block.id ?? edgeId;
           replayState.pendingEdges.set(callKey, edgeId);
@@ -893,23 +915,33 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           replayState.lastAssistantText = intent;
           replayState.lastStepSeq = seq;
         }
-        return;
+        return skippedChanged;
       }
       if (event.type === "tool/result") {
         const message = event.data?.message;
-        if (!message) return;
+        if (!message) return false;
         const callId = message.source?.callId ?? message.toolCallId;
-        if (!replayState.pendingEdges?.has(callId)) return;
+        if (!replayState.pendingEdges?.has(callId)) return false;
         replayState.pendingEdges.delete(callId);
         replayState.callInfo?.delete(callId);
         for (const p of writtenPathsFromResult(messageText(message))) {
           replayState.touched.push(p);
           if (typeof replayState.touchPath === "function") replayState.touchPath(p);
         }
-        return;
+        return false;
       }
       if (event.type === "turn/end" || event.type === "step/end") {
-        for (const callId of [...(replayState.pendingEdges?.keys() ?? [])]) {
+        // 只有仍在 pendingEdges 里的调用缺结果：沿用 observeEvent 的结算规则标 unverified/no-result；
+        // 已有 success/failure 的边绝不降级。
+        for (const [callId, edgeId] of [...(replayState.pendingEdges?.entries() ?? [])]) {
+          const edge = g.edges?.[edgeId];
+          if (edge && edge.result !== "success" && edge.result !== "failure") {
+            settleEdge(g, edgeId, {
+              result: "unverified",
+              verify: { kind: "no-result", summary: "step closed with no tool result" },
+            });
+            skippedChanged = true;
+          }
           replayState.pendingEdges.delete(callId);
           replayState.callInfo?.delete(callId);
         }
@@ -917,13 +949,20 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const node = nodeBySeq.get(seq);
           if (node) {
             for (const edgeId of replayState.stepEdges ?? []) {
-              if (g.edges?.[edgeId]) g.edges[edgeId].to = node.id;
+              const edge = g.edges?.[edgeId];
+              if (edge && edge.to !== node.id) {
+                edge.to = node.id;
+                markEdgeDirty(g, edgeId);
+                skippedChanged = true;
+              }
             }
             replayState.lastNodeId = node.id;
           }
           replayState.stepEdges = [];
         }
+        return skippedChanged;
       }
+      return false;
     };
     const take = (event) => {
       if (event === null || typeof event !== "object") return undefined;
@@ -934,7 +973,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (seq >= cutoff) return false;
       if (appliedSeqs.has(seq)) {
         try {
-          replaySkipped(event);
+          if (replaySkipped(event)) changed += 1;
         } catch {
           /* 单条坏事件不毁整次回放 */
         }
@@ -942,9 +981,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
       replayed += 1;
       try {
+        replayEventSeq = seq;
         if (observeEvent(g, event, replayState).changed) changed += 1;
       } catch {
         /* 单条坏事件不毁整次回放 */
+      } finally {
+        replayEventSeq = 0;
       }
       return undefined;
     };
@@ -1008,8 +1050,6 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         return empty;
       }
 
-      let logFile = this.#findLocalSessionLog(session);
-      if (logFile === null) logFile = this.#findLocalSessionLog(session, { refreshOnMiss: true });
       const t0 = Date.now();
       const beforeNodes = g.order.length;
       const beforeEdges = Object.keys(g.edges ?? {}).length;
@@ -1042,13 +1082,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         delete st.rehydrateRetryWindowAt;
         delete st.rehydrateRetryCount;
       };
+      // 先检查重试预算，再做任何日志来源发现/强制刷新：预算耗尽时连 sessions/ 目录遍历都不发生。
+      let logLookup = { file: null, complete: true };
+      if (!retryThrottled) {
+        logLookup = this.#findLocalSessionLog(session);
+        if (logLookup.file === null) logLookup = this.#findLocalSessionLog(session, { refreshOnMiss: true });
+      }
+      const logFile = logLookup.file;
+      const logScanComplete = logLookup.complete;
       // 宿主快照是权威完整历史：能取到事件时优先于磁盘日志，避免日志只有部分可解帧时
       // 把半份历史当成完整接管并关闭闸门。
       // 所有会重置/读取历史的尝试都先过重试预算（含读取失败、无有效帧、快照抛错）。
       let snapshot = null;
       let snapshotApiFailed = false;
+      let logHeaderState = "none";
+      let logWrongIdentity = false;
+      const hasSnapshotApi = typeof session?.snapshotEvents === "function";
       if (!retryThrottled) {
-        const hasSnapshotApi = typeof session?.snapshotEvents === "function";
         snapshot = this.#historyFromSnapshot(session, cutoff);
         if (snapshot === null && hasSnapshotApi) snapshotApiFailed = true;
       }
@@ -1067,30 +1117,67 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         source = "session.snapshotEvents";
       }
       if (source === null && logFile !== null && !retryThrottled) {
-        ({ replayed, changed } = this.#replayHistoryIntoGraph(
-          g,
-          st,
-          cutoff,
-          (take) => {
-            logStream = streamSessionEvents(logFile, take);
-          },
-          { preserveCursor: wasPending },
-        ));
-        // 读取成功（哪怕 0 帧的干净空文件）就算来源有效；读取失败/损坏由下面分支保留待补并计数。
-        if (logStream !== null && logStream.readError !== true) source = logFile;
+        // 同一遍流里先收集事件并验证日志头身份；身份未确认前绝不把任何事件应用到图。
+        // 匹配后才把已收集事件统一回放，避免为了校验把整份日志读两遍。
+        const collected = [];
+        logStream = streamSessionEvents(logFile, (event) => {
+          if (event === null || typeof event !== "object") return;
+          if (event.type === "session") {
+            if (logHeaderState === "none") {
+              logHeaderState = sessionLogMatchesId([event], session.id) ? "ok" : "mismatch";
+              if (logHeaderState === "mismatch") return false;
+            }
+            return;
+          }
+          const seqValue = Number(event.seq);
+          if (!Number.isFinite(seqValue)) return;
+          if (logHeaderState !== "ok") {
+            logHeaderState = "missing";
+            return false;
+          }
+          collected.push(event);
+        });
+        const logReadError = logStream.readError === true;
+        logWrongIdentity =
+          !logReadError &&
+          (logHeaderState === "mismatch" ||
+            logHeaderState === "missing" ||
+            (logHeaderState === "none" && (Number(logStream.bytes) || 0) > 0));
+        if (logWrongIdentity) {
+          this.ctx.logger?.warn?.(`chess-context: 历史日志头身份不匹配或缺失，拒绝回放并保留待补状态（${logFile}）`);
+        } else if (!logReadError) {
+          source = logFile;
+          ({ replayed, changed } = this.#replayHistoryIntoGraph(
+            g,
+            st,
+            cutoff,
+            (take) => {
+              for (const event of collected) {
+                if (take(event) === false) break;
+              }
+            },
+            { preserveCursor: wasPending },
+          ));
+        }
       }
       const logCorrupt =
         logStream !== null && ((Number(logStream.badFrames) || 0) > 0 || (Number(logStream.badLines) || 0) > 0);
       const logReadFailed = logStream !== null && logStream.readError === true;
       if (source === null) {
-        // 确认“真正的空历史”：宿主明确返回空快照、读取成功且干净（无坏帧/坏行/读错）的日志
-        // （包括 0 字节空文件 / 只有文件头无 seq 事件的日志）、或旧宿主没有历史接口且无日志。
-        // 部分损坏的日志、读取失败、非空垃圾字节（扫描器计 badFrames）都不能当作空历史。
-        const logCleanEmpty = logStream !== null && !logReadFailed && !logCorrupt;
+        // 确认“真正的空历史”：宿主明确返回空快照、读取成功且干净（无坏帧/坏行/读错/身份不符）的日志
+        // （包括 0 字节空文件 / 只有匹配文件头且无 seq 事件的日志）、或旧宿主没有历史接口且扫描完整无日志。
+        // 部分损坏的日志、读取失败、身份不符、扫描不完整、非空垃圾字节都不能当作空历史。
+        const logCleanEmpty =
+          logStream !== null &&
+          !logReadFailed &&
+          !logCorrupt &&
+          !logWrongIdentity &&
+          (logHeaderState === "ok" || (logHeaderState === "none" && (Number(logStream.bytes) || 0) === 0));
         const confirmedEmpty =
-          snapshot !== null && snapshot.length === 0
+          !retryThrottled &&
+          (snapshot !== null && snapshot.length === 0
             ? true
-            : logCleanEmpty || (logFile === null && typeof session?.snapshotEvents !== "function");
+            : logCleanEmpty || (logFile === null && !hasSnapshotApi && logScanComplete));
         if (confirmedEmpty) {
           st.rehydrated = true;
           st.rehydratePending = false;
@@ -1099,7 +1186,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (wasPending) this.#flush(session, { full: true });
         } else {
           // 可重试失败：保留待补标记（写入图后重启也能知道这只是缺历史，不是已完成）。
-          if (logReadFailed || logCorrupt || snapshotApiFailed) noteLogRetry();
+          const scanIncomplete = logFile === null && !logScanComplete;
+          if (!retryThrottled && (logReadFailed || logCorrupt || snapshotApiFailed || logWrongIdentity || scanIncomplete)) {
+            noteLogRetry();
+          }
           st.rehydrated = false;
           st.rehydratePending = true;
           st.rehydrateCutoff = cutoff;
@@ -1227,6 +1317,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       });
     } catch (error) {
       if (mustFull) this.fullFlushPending.add(id);
+      this.#noteFlush(id, { ok: false, error: String(error?.message ?? error), dirtyKept: true }, { full: mustFull });
       throw error;
     }
     if (mustFull) {
@@ -2895,7 +2986,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (wrote && resultId !== "") {
         try {
           const expected = this.graphs.get(resultId)?.foldMarks?.at(-1);
-          const disk = this.persist.load({ id: resultId, cwd: "" })?.graph;
+          const baseline = this.persist.readBaseline?.({ id: resultId, cwd: "" }) ?? null;
+          const disk = baseline?.ok === true ? baseline.graph : null;
           persisted = (disk?.foldMarks ?? []).some((mark) =>
             mark?.at === expected?.at && mark?.seqStart === expected?.seqStart && mark?.seqEnd === expected?.seqEnd && mark?.trigger === "archive-offline");
         } catch {
@@ -3445,7 +3537,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const home = base0 === "chess-context" ? nodePath.dirname(root0) : nodePath.dirname(nodePath.dirname(root0));
       const logFile = findSessionLogExact(home, id);
       if (logFile === null) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-log", partial: true };
-      const events = readSessionEvents(logFile);
+      const events = [];
+      const logStats = streamSessionEvents(logFile, (event) => {
+        events.push(event);
+      });
+      if (logStats.readError === true || (Number(logStats.badFrames) || 0) > 0 || (Number(logStats.badLines) || 0) > 0) {
+        this.ctx.logger?.warn?.(
+          `chess-context: 离线补折跳过 ${id}：日志不完整（读错=${logStats.readError === true} / 坏帧=${Number(logStats.badFrames) || 0} / 坏行=${Number(logStats.badLines) || 0}），保留欠账`,
+        );
+        return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
+      }
       if (events.length === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
       // 读入后必须绑定日志头身份：目录名命中还不够，日志头 id 必须就是目标会话，
       // 否则拒绝把摘要写进另一个会话的棋谱（宁可 no-op 也绝不串账）。
@@ -3619,11 +3720,24 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         this.ctx.logger?.warn?.(`chess-context: 离线补折没产出（${result?.failed ?? "empty"}），保持原结局`);
         return outcome;
       }
+      // 等待模型期间所选会话可能恢复活跃，或常驻图身份已被替换：提交前必须复核，
+      // 否则会把基于旧状态算出的结果写进已恢复会话/新图。
+      if (this.activeSessions?.has?.(id) === true) {
+        this.ctx.logger?.warn?.(`chess-context: 离线补折在模型返回时发现会话 ${id} 已恢复活跃，放弃提交旧结果并保留欠账`);
+        return { ...outcome, folded: 0, chunks: 0, stopped: "session-active", partial: true };
+      }
+      if (this.graphs.get(id) !== graph) {
+        this.ctx.logger?.warn?.(`chess-context: 离线补折在模型返回时发现会话 ${id} 的常驻图身份已变化，放弃提交旧结果并保留欠账`);
+        return { ...outcome, folded: 0, chunks: 0, stopped: "graph-changed", partial: true };
+      }
       // ★ C502：记账逻辑搬到 rooms（可单测），引擎只负责"取输入 + 调模型"
       // 第六轮复审：先在**图副本**上登记折痕，再以磁盘提交点决定是否替换常驻图。
       //  · 替换基线前失败：常驻图保持原样，欠账仍在、按钮失败，重试仍会重做这件未提交工作；
       //  · 替换基线成功但清 delta 失败：磁盘图已含折痕，按实际提交状态回读并替换常驻图，不误报失败。
+      // 候选图必须继承常驻图尚未落盘的 dirty 记录，否则 nodes/<id>.md 补写/索引追加会漏掉旧节点变更。
+      const dirtySnapshot = peekDirty(graph);
       const candidate = fromJSON(toJSON(graph));
+      applyDirtySnapshot(candidate, dirtySnapshot);
       const applied = applyOfflineFoldToGraph(candidate, result, {
         rangeStart,
         rangeEnd,
@@ -3659,10 +3773,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let committed = written !== null && written !== undefined && written.ok === true;
       if (!committed) {
         // 落盘返回失败不等于基线没换成功：可能是 graph.json 已 rename、后续清 delta 失败。
-        // 以磁盘可读到的真实图为提交判据，避免按钮在折痕已可读时仍报失败。
+        // 用无副作用的只读基线读取确认提交判据，绝不调用 persist.load（它会备份/改名/截断 delta）。
         try {
-          const disk = this.persist.load({ id, cwd: graph.cwd ?? "" })?.graph ?? null;
-          committed = (disk?.foldMarks ?? []).some(sameFoldMark);
+          const baseline = this.persist.readBaseline?.({ id, cwd: graph.cwd ?? "" }) ?? null;
+          committed = baseline?.ok === true && (baseline.graph?.foldMarks ?? []).some(sameFoldMark);
         } catch {
           committed = false;
         }
@@ -3671,6 +3785,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (!committed) {
         // 未提交：绝不推进常驻图或计入本段产出，保留原欠账，让下一次重试发现它仍待办。
         if (written !== null && written !== undefined) this.#noteFlush(id, written, { full: true });
+        else if (flushError !== null) {
+          this.#noteFlush(id, { ok: false, error: String(flushError?.message ?? flushError), dirtyKept: true }, { full: true });
+          this.fullFlushPending.add(id);
+        }
         if (providedCallModel !== null) {
           persistError = flushError !== null
             ? `离线补折落盘异常：${String(flushError?.message ?? flushError).slice(0, 260)}`
@@ -3691,8 +3809,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (resident !== undefined && resident !== null && resident !== candidate) {
         for (const key of Object.keys(resident)) delete resident[key];
         Object.assign(resident, candidate);
+        clearDirty(resident);
         this.graphs.set(id, resident);
       } else {
+        clearDirty(candidate);
         this.graphs.set(id, candidate);
       }
       if (written !== null && written !== undefined && written.ok === true) {
@@ -3703,6 +3823,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         this.ctx.logger?.warn?.(
           `chess-context: 离线补折落盘返回失败（${written?.error ?? String(flushError ?? "unknown")}），但磁盘基线已包含本轮折痕；按已提交处理`,
         );
+        this.fullFlushPending.delete(id);
+        this.#noteFlush(id, { ...(written ?? {}), ok: true, baselineReplaced: true }, { full: true });
       }
       this.ctx.logger?.info?.(
         `chess-context: 离线补折完成 ${applied.marksAdded} 段（段 ${lastChunk.start}-${lastChunk.end}，` +

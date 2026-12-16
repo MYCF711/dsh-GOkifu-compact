@@ -47,10 +47,10 @@ export function countCases(text) {
  * 这个字段由 `gate.mjs` 在跑完全量测试后回写，于是「文档 vs 现实」终于有了闭环。
  *
  * @param {number} passed
- * @param {{baselineFile?: string}} [options]
+ * @param {{skipped?: number, failed?: number, baselineFile?: string}} [options]
  * @returns {{passed:number}} 写入后的值
  */
-export function recordPassedCount(passed, { baselineFile = BASELINE } = {}) {
+export function recordPassedCount(passed, { skipped, failed, baselineFile = BASELINE } = {}) {
   const n = Number(passed);
   if (!Number.isFinite(n) || n <= 0) throw new Error(`通过数不合理：${passed}`);
   const current = nodeFs.existsSync(baselineFile) ? JSON.parse(nodeFs.readFileSync(baselineFile, "utf8")) : { total: 0, files: {} };
@@ -63,6 +63,12 @@ export function recordPassedCount(passed, { baselineFile = BASELINE } = {}) {
     return { passed: Number.isFinite(current.passed) ? current.passed : null, skipped: "ci" };
   }
   current.passed = Math.round(n);
+  for (const [key, value] of [["skipped", skipped], ["failed", failed]]) {
+    if (value === undefined) continue;
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < 0) throw new Error(`${key} 计数不合理：${value}`);
+    current[key] = count;
+  }
   current.passedAt = new Date().toISOString();
   nodeFs.writeFileSync(baselineFile, JSON.stringify(current, null, 1), "utf8");
   return { passed: current.passed };
@@ -109,7 +115,7 @@ export function main(argv = process.argv.slice(2)) {
     const previous = (() => {
       try {
         const raw = JSON.parse(nodeFs.readFileSync(BASELINE, "utf8"));
-        return { passed: raw.passed, passedAt: raw.passedAt };
+        return { passed: raw.passed, passedAt: raw.passedAt, skipped: raw.skipped, failed: raw.failed };
       } catch {
         return {};
       }
@@ -117,6 +123,8 @@ export function main(argv = process.argv.slice(2)) {
     const next = { total, files: current };
     if (Number.isFinite(Number(previous.passed))) next.passed = Number(previous.passed);
     if (typeof previous.passedAt === "string") next.passedAt = previous.passedAt;
+    if (Number.isInteger(previous.skipped)) next.skipped = previous.skipped;
+    if (Number.isInteger(previous.failed)) next.failed = previous.failed;
     nodeFs.writeFileSync(BASELINE, JSON.stringify(next, null, 2) + String.fromCharCode(10), "utf8");
     console.log(`已写入基线：${Object.keys(current).length} 个文件 / ${total} 条用例` + (next.passed === undefined ? "（⚠ 没有 passed：先跑 recordPassedCount）" : `（passed 保留 ${next.passed}）`));
     return 0;

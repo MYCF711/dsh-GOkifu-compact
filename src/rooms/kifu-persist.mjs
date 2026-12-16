@@ -253,6 +253,25 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   }
 
   /**
+   * 只读检查磁盘基线是否可读且含某条折痕（供补折按钮/引擎提交校验使用）。
+   * 绝不复用 `load`：`load` 在 graph.json 可读但 delta 不可读时有备份/改名/截断副作用，
+   * 这里的校验失败不能反过来破坏刚刚成功 rename 的有效基线。
+   * @returns {{exists:boolean, ok:boolean, graph?:object, error?:string}}
+   */
+  function readBaseline({ id } = {}) {
+    const key = String(id ?? "session");
+    const p = sessionPaths(root, key);
+    try {
+      if (!port.existsSync(p.graphFile)) return { exists: false, ok: false };
+      const text = port.readFileSync(p.graphFile, "utf8");
+      const graph = fromJSON(text);
+      return { exists: true, ok: true, graph };
+    } catch (error) {
+      return { exists: true, ok: false, error: String(error?.message ?? error) };
+    }
+  }
+
+  /**
    * ★ C111 / C142 / C145：清掉「不在图里」的节点文档（陈旧 md）。
    *
    * 三条护栏（缺一不可）：
@@ -284,6 +303,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     const p = sessionPaths(root, key);
     let wroteBaseline = false;
     let wroteDelta = false;
+    let baselineReplaced = false;
     try {
       port.mkdirSync(p.dir, { recursive: true });
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。
@@ -356,10 +376,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         port.writeFileSync(tmp, text, "utf8");
         step("graphTmp");
         port.renameSync(tmp, p.graphFile);
+        baselineReplaced = true;
+        baseHash.set(key, base16(text));
         step("rename");
         port.writeFileSync(p.deltaFile, "", "utf8");
         step("delta");
-        baseHash.set(key, base16(text));
         wroteBaseline = true;
       } else {
         let base = baseHash.get(key);
@@ -376,10 +397,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           port.writeFileSync(tmp, text, "utf8");
           step("graphTmp");
           port.renameSync(tmp, p.graphFile); // 提交点
+          baselineReplaced = true;
+          baseHash.set(key, base16(text));
           step("rename");
           port.writeFileSync(p.deltaFile, "", "utf8");
           step("delta");
-          baseHash.set(key, base16(text));
           wroteBaseline = true;
         } else if (!dirty.empty) {
           port.appendFileSync(p.deltaFile, encodeDeltaFrame(base, deltaFromDirty(graph, dirty)), "utf8");
@@ -389,10 +411,12 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       clearDirty(graph);
       step("clearDirty");
-      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta };
+      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced };
     } catch (error) {
       // ★ A2-2 行为变更②：不吞错、也**不清 dirty** —— 下次 flush 会把这一轮变更一起写下去。
-      return { ok: false, error: String(error?.message ?? error), dirtyKept: true };
+      // baselineReplaced 表示 graph.json rename 已成功（即便后续 delta 清理失败），
+      // 供引擎用只读基线校验确认提交状态，避免误报失败。
+      return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced };
     }
   }
 
@@ -436,5 +460,5 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     nodesPendingMd.delete(key);
   }
 
-  return { root, load, flush, persistBudget, forget, hasPendingNodeDocs };
+  return { root, load, readBaseline, flush, persistBudget, forget, hasPendingNodeDocs };
 }

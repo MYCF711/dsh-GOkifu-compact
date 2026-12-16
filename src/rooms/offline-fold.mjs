@@ -55,6 +55,9 @@ export const STOPPED_REASONS = Object.freeze({
   "no-model": "拿不到模型",
   "inactive-context": "后台定时器拿不到宿主服务（等活跃回合）",
   "wrong-log": "按会话目录名找到的日志头身份不匹配（拒绝写错图）",
+  "incomplete-log": "日志读取失败或含坏帧/坏行，完整性无法确认（保留欠账下次重试）",
+  "session-active": "补折等待模型期间会话恢复活跃（放弃旧结果并保留欠账）",
+  "graph-changed": "补折等待模型期间常驻图身份已替换（放弃旧结果并保留欠账）",
   "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
   // 离线编排（本文件）
   "empty-response": "模型交了空回答（不许写半截账）",

@@ -350,3 +350,145 @@ tests["H-17 保留第三方覆盖时同 ID 冲突：返回 foreign-conflict + co
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };
+
+tests["H-18 claim 优先级按 OS 创建顺序：文件名里伪造未来时间戳也不能插队"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-order-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const futureTs = Date.now() + 86400 * 1000;
+    // 先创建的 claim 故意用更“新”的文件名时间戳；后创建者必须排在它后面等待。
+    const earlier = nodePath.join(home, `${prefix}${process.pid}-${futureTs}-beef1`);
+    nodeFs.writeFileSync(earlier, `${process.pid}:${futureTs}:beef1`, "utf8");
+    const result = healHomePatch({ home, profile: "desktop", now: 810 });
+    t.eq(result.wrote, false, "后创建者即使文件名时间戳更小也不能抢锁写入");
+    t.eq(result.reason, "lock-timeout", `应等待到超时：${JSON.stringify(result)}`);
+    t.eq(nodeFs.existsSync(earlier), true, "先创建的存活 claim 保留");
+    t.eq(nodeFs.existsSync(homePatch), false, "抢锁失败不得写盘");
+    t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "只留下原有 claim，本次 claim 已清理");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEXIST 绝不删除已有 claim"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-init-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const oldTs = Date.now() - 1000;
+    const existing = nodePath.join(home, `${prefix}${process.pid}-${oldTs}-beef2`);
+    nodeFs.writeFileSync(existing, `${process.pid}:${oldTs}:beef2`, "utf8");
+
+    const originalWrite = nodeFs.writeFileSync;
+    nodeFs.writeFileSync = function injectedWrite(file, ...args) {
+      if (typeof file === "number") {
+        const error = new Error("injected-write-EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      return originalWrite.call(this, file, ...args);
+    };
+    let failed;
+    try {
+      failed = healHomePatch({ home, profile: "desktop", now: 811 });
+    } finally {
+      nodeFs.writeFileSync = originalWrite;
+    }
+    t.eq(failed.wrote, false, "claim 写入失败不能继续");
+    t.eq(failed.reason, "lock-init-failed", `明确报告初始化失败：${JSON.stringify(failed)}`);
+    t.eq(nodeFs.existsSync(existing), true, "已有 claim 绝不能被本次失败清理误删");
+    t.eq(nodeFs.existsSync(homePatch), false, "未拿到锁不写盘");
+    t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "只清理本次创建失败的 claim");
+
+    const originalOpen = nodeFs.openSync;
+    nodeFs.openSync = function injectedOpen(file, ...args) {
+      if (String(file).startsWith(prefix)) {
+        const error = new Error("injected-EEXIST");
+        error.code = "EEXIST";
+        throw error;
+      }
+      return originalOpen.call(this, file, ...args);
+    };
+    let collision;
+    try {
+      collision = healHomePatch({ home, profile: "desktop", now: 812 });
+    } finally {
+      nodeFs.openSync = originalOpen;
+    }
+    t.eq(collision.wrote, false, "一直 EEXIST 不能写入");
+    t.eq(collision.reason, "lock-timeout", `轮询耗尽报超时：${JSON.stringify(collision)}`);
+    t.eq(nodeFs.existsSync(existing), true, "EEXIST 时绝不删除已存在 claim");
+    t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "没有留下额外 claim");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-20 锁枚举/读取失败返回 lock-read-error 且不删文件、不写盘"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-readerr-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const oldTs = Date.now() - 1000;
+    const existing = nodePath.join(home, `${prefix}${process.pid}-${oldTs}-beef3`);
+    nodeFs.writeFileSync(existing, `${process.pid}:${oldTs}:beef3`, "utf8");
+
+    const originalReaddir = nodeFs.readdirSync;
+    nodeFs.readdirSync = function injectedReaddir(dirPath, ...args) {
+      if (String(dirPath) === home) {
+        const error = new Error("injected-readdir-EACCES");
+        error.code = "EACCES";
+        throw error;
+      }
+      return originalReaddir.call(this, dirPath, ...args);
+    };
+    let enumFailed;
+    try {
+      enumFailed = healHomePatch({ home, profile: "desktop", now: 813 });
+    } finally {
+      nodeFs.readdirSync = originalReaddir;
+    }
+    t.eq(enumFailed.wrote, false, "枚举失败不能进入写入");
+    t.eq(enumFailed.reason, "lock-read-error", `报告锁目录读取失败：${JSON.stringify(enumFailed)}`);
+    t.includes(enumFailed.detail ?? "", "无法枚举锁目录", "说明枚举失败");
+    t.eq(nodeFs.existsSync(existing), true, "枚举失败不得删除已有 claim");
+    t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "本次 claim 已清理");
+
+    const legacy = `${homePatch}.lock-gokifu`;
+    nodeFs.writeFileSync(legacy, "12345:0:old", "utf8");
+    const originalRead = nodeFs.readFileSync;
+    nodeFs.readFileSync = function injectedRead(file, ...args) {
+      if (String(file) === legacy) {
+        const error = new Error("injected-read-EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      return originalRead.call(this, file, ...args);
+    };
+    let legacyFailed;
+    try {
+      legacyFailed = healHomePatch({ home, profile: "desktop", now: 814 });
+    } finally {
+      nodeFs.readFileSync = originalRead;
+    }
+    t.eq(legacyFailed.wrote, false, "读不了旧锁不能继续");
+    t.eq(legacyFailed.reason, "lock-read-error", `旧锁读取失败返回 lock-read-error：${JSON.stringify(legacyFailed)}`);
+    t.eq(nodeFs.existsSync(legacy), true, "读不了的旧锁不得被当作死亡锁删除");
+    t.eq(nodeFs.existsSync(homePatch), false, "未拿到锁不得写 home patch");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
