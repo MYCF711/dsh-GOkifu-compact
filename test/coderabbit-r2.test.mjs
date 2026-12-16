@@ -309,8 +309,12 @@ tests["CR2-09 UI 保存：内联 config 报错不写 pending；两个 profile �
     t.includes(String(inlineError?.message ?? ""), "无法安全解析", "错误需说明无法安全解析");
     t.eq(nodeFs.existsSync(`${preset}.pending`), false, "拒绝保存不得留下 pending");
     nodeFs.writeFileSync(preset, goodPreset);
-    // web 通过符号链接共享同一个物理 preset 目录
-    nodeFs.symlinkSync(nodePath.join(desktopDir, "node_modules", bundle), nodePath.join(webDir, "node_modules", bundle), "dir");
+    // web 通过符号链接（Windows 用 junction）共享同一个物理 preset 目录
+    nodeFs.symlinkSync(
+      nodePath.join(desktopDir, "node_modules", bundle),
+      nodePath.join(webDir, "node_modules", bundle),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     let sharedError = null;
     try { saveConfig({ maxTokens: "4096" }, { home, profile: "desktop" }); } catch (error) { sharedError = error; }
     t.ok(sharedError !== null, "两个 profile 共享同一物理 preset 时必须拒绝保存");

@@ -547,13 +547,77 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       merged.order = order.filter((id) => merged.nodes[id] !== undefined);
       // 标量/未知顶层字段：本地相对加载基线有变化则保留本地，否则采用磁盘恢复值。
-      const skip = new Set(["nodes", "edges", "order", "stateIndex"]);
+      // foldMarks / foldCount / rootUserNodeIds 是历史账本：本地漏读 delta 期间只看到旧基线，
+      // 不能拿「本地变化后的整个值」覆盖未读到的磁盘历史，必须按语义合并。
+      const skip = new Set(["nodes", "edges", "order", "stateIndex", "foldMarks", "foldCount", "rootUserNodeIds"]);
       for (const k of new Set([...Object.keys(diskBase), ...Object.keys(disk)])) {
         if (skip.has(k)) continue;
         const localChanged = JSON.stringify(local[k]) !== JSON.stringify(diskBase[k]);
         if (localChanged) continue;
         if (disk[k] === undefined) delete merged[k];
         else merged[k] = disk[k];
+      }
+      if (JSON.stringify(local.foldMarks) !== JSON.stringify(diskBase.foldMarks)) {
+        const diskMarks = Array.isArray(disk.foldMarks) ? disk.foldMarks : [];
+        const localMarks = Array.isArray(local.foldMarks) ? local.foldMarks : [];
+        const markKey = (mark) =>
+          JSON.stringify(mark instanceof Object ? Object.fromEntries(Object.keys(mark).sort().map((k) => [k, mark[k]])) : mark);
+        const seenMarks = new Set();
+        const mergedMarks = [];
+        for (const mark of [...diskMarks, ...localMarks]) {
+          if (!mark || typeof mark !== "object") continue;
+          const mk = markKey(mark);
+          if (seenMarks.has(mk)) continue;
+          seenMarks.add(mk);
+          mergedMarks.push(mark);
+        }
+        const markOrder = (mark) => {
+          const at = Number(mark?.at);
+          if (Number.isFinite(at)) return at;
+          return Number(mark?.seqEnd);
+        };
+        mergedMarks.sort((a, b) => {
+          const oa = markOrder(a);
+          const ob = markOrder(b);
+          if (Number.isFinite(oa) && Number.isFinite(ob)) return oa - ob;
+          if (Number.isFinite(oa)) return -1;
+          if (Number.isFinite(ob)) return 1;
+          return 0;
+        });
+        merged.foldMarks = mergedMarks.slice(-20);
+      } else if (disk.foldMarks !== undefined) {
+        merged.foldMarks = disk.foldMarks;
+      } else {
+        delete merged.foldMarks;
+      }
+      if (JSON.stringify(local.foldCount) !== JSON.stringify(diskBase.foldCount)) {
+        const baseCount = Number(diskBase.foldCount) || 0;
+        const diskCount = Number(disk.foldCount);
+        const localCount = Number(local.foldCount) || 0;
+        if (Number.isFinite(diskCount)) {
+          merged.foldCount = Math.max(diskCount, baseCount) + Math.max(0, localCount - baseCount);
+        } else {
+          merged.foldCount = localCount;
+        }
+      } else if (disk.foldCount !== undefined) {
+        merged.foldCount = disk.foldCount;
+      } else {
+        delete merged.foldCount;
+      }
+      if (JSON.stringify(local.rootUserNodeIds) !== JSON.stringify(diskBase.rootUserNodeIds)) {
+        const mergedRoots = [];
+        const roots = [
+          ...(Array.isArray(disk.rootUserNodeIds) ? disk.rootUserNodeIds : []),
+          ...(Array.isArray(local.rootUserNodeIds) ? local.rootUserNodeIds : []),
+        ];
+        for (const rootId of roots) {
+          if (typeof rootId === "string" && rootId !== "" && !mergedRoots.includes(rootId)) mergedRoots.push(rootId);
+        }
+        merged.rootUserNodeIds = mergedRoots;
+      } else if (disk.rootUserNodeIds !== undefined) {
+        merged.rootUserNodeIds = disk.rootUserNodeIds;
+      } else {
+        delete merged.rootUserNodeIds;
       }
       merged.nextNode = Math.max(Number(merged.nextNode) || 1, Number(disk.nextNode) || 1, maxNode + 1);
       merged.nextEdge = Math.max(Number(merged.nextEdge) || 1, Number(disk.nextEdge) || 1, maxEdge + 1);
@@ -568,7 +632,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       for (const id of mappedOrderAppend) if (graph.order?.includes(id)) markOrderAppend(graph, id);
       if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
-      return { ok: true };
+      return {
+        ok: true,
+        idRemap: {
+          nodeRemap: Object.fromEntries(nodeRemap),
+          edgeRemap: Object.fromEntries(edgeRemap),
+        },
+      };
     } catch (error) {
       return { ok: false, error: `delta 恢复失败（保留当前图与磁盘文件）：${String(error?.message ?? error)}` };
     }
@@ -605,7 +675,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (set.size === 0) unreadableBySession.delete(key);
     }
     needsFullRewrite.add(key);
-    return { ok: true, recovered: true };
+    return { ...recovery, ok: true, recovered: true };
   }
 
   /**
@@ -619,12 +689,14 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let wroteDelta = false;
     let baselineReplaced = false;
     let deltaCleared = false;
+    let idRemap = null;
     const gst = recoveryState(graph);
     if (gst.deltaUnreadable === true) {
       const recovery = recoverUnreadableDelta(key, graph, p);
       if (!recovery.ok) {
         return { ok: false, error: recovery.error, dirtyKept: true, deltaUnreadable: true };
       }
+      idRemap = recovery.idRemap ?? null;
       // 恢复成功：清除本图不可读标记，并强制本次及后续（直到基线替换+delta 清理完成）全量提交，
       // 不把新帧追加到坏尾/旧基线帧后面。
       clearUnreadable(key, graph);
@@ -743,13 +815,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       clearDirty(graph);
       step("clearDirty");
-      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced, deltaCleared };
+      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced, deltaCleared, ...(idRemap === null ? {} : { idRemap }) };
     } catch (error) {
       // ★ A2-2 行为变更②：不吞错、也**不清 dirty** —— 下次 flush 会把这一轮变更一起写下去。
       // baselineReplaced 表示 graph.json rename 已成功（即便后续 delta 清理失败），
       // 供引擎用只读基线校验确认提交状态，避免误报失败。
       if (baselineReplaced && !deltaCleared) needsFullRewrite.add(key);
-      return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced, deltaCleared };
+      return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced, deltaCleared, ...(idRemap === null ? {} : { idRemap }) };
     }
   }
 

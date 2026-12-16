@@ -22,6 +22,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { isSafeProfileName } from "./profile-io.mjs";
+import { createBlockScalarTracker } from "./yaml-block-scalar.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -129,13 +130,33 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
   return out;
 }
 
+/** 在顶层文本中定位真实段头行（只认块标量正文之外的整行标记）。 */
+function findTopLevelMarkerOffset(text, markers) {
+  const src = String(text ?? "");
+  const lines = src.split("\n");
+  const tracker = createBlockScalarTracker();
+  let offset = 0;
+  for (const rawLine of lines) {
+    const clean = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const kind = tracker.skipLineKind(clean);
+    if (!kind.blockScalar && markers.has(clean)) return offset;
+    offset += rawLine.length + 1;
+  }
+  return -1;
+}
+
+const MANAGED_SECTION_MARKERS = new Set([MANAGED_MARKER, FOREIGN_MARKER]);
+
 /** 在一条 preset 块内把 compaction-basic 换成 gokifu-compact/engine（找不到返回 null）。 */
 export function swapCompactionMember(lines) {
   const next = [...lines];
+  const tracker = createBlockScalarTracker();
+  const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
   let swapped = false;
   for (let i = 0; i < next.length - 1; i += 1) {
-    const idLine = /^(\s*)- id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
-    const nameLine = /^(\s*)name:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i + 1]);
+    if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
+    const idLine = /^(\s*)-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
+    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i + 1]);
     if (idLine === null || nameLine === null) continue;
     if (nameLine[1].length !== idLine[1].length + 2) continue;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
@@ -150,7 +171,7 @@ export function swapCompactionMember(lines) {
 /** 去掉 home 层里我们托管的那一段（标记行之后、到文件末尾；我们总是把它放在最后）。 */
 export function stripManagedSection(homeText) {
   const text = String(homeText ?? "");
-  const at = text.indexOf(MANAGED_MARKER);
+  const at = findTopLevelMarkerOffset(text, MANAGED_SECTION_MARKERS);
   if (at < 0) return text;
   return text.slice(0, at).replace(/\s+$/, "");
 }
@@ -158,7 +179,7 @@ export function stripManagedSection(homeText) {
 /** 从 home 层现有文本里读出外来覆盖子段（doctor 漂移检查要用同一份写入计划，不能漏掉这些行）。 */
 export function extractForeignRows(homeText) {
   const text = String(homeText ?? "");
-  const at = text.indexOf(FOREIGN_MARKER);
+  const at = findTopLevelMarkerOffset(text, new Set([FOREIGN_MARKER]));
   if (at < 0) return [];
   const body = text.slice(at + FOREIGN_MARKER.length).replace(/^\r?\n/, "");
   const rows = [];
@@ -247,9 +268,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
     // 这条同时管「用户层遮蔽恢复了」和「`foreignPresets` 被关掉」两种情况 ——
     // 关了还生效，比一开始没开更糟。
-    const hadSection =
-      String(homePatchText ?? "").includes(MANAGED_MARKER) ||
-      String(homePatchText ?? "").includes(FOREIGN_MARKER);
+    const hadSection = findTopLevelMarkerOffset(homePatchText, MANAGED_SECTION_MARKERS) >= 0;
     if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict };
     return { needed: base !== (homePatchText ?? ""), next: base, ids: [], foreignConflict };
   }

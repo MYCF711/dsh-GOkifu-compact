@@ -136,25 +136,58 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
   const out = [];
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
   let ownPreset = null;
+  const ownPresets = [];
+  /** 与候选扫描共用 dsh.bundle.patch 声明；未声明/无清单时才回退旧布局包根 cordis.patch.yml。 */
+  const resolveBundlePatchFiles = (pkgDir) => {
+    const manifestPath = nodePath.join(pkgDir, "package.json");
+    let manifest;
+    try {
+      manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") return { legacy: true, files: [] };
+      return { legacy: false, files: [] };
+    }
+    const bundle = manifest?.dsh?.bundle;
+    if (bundle === undefined || bundle === null) return { legacy: true, files: [] };
+    if (typeof bundle !== "object" || Array.isArray(bundle)) return { legacy: false, files: [] };
+    if (bundle.patch === undefined) return { legacy: true, files: [] };
+    const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
+    if (!Array.isArray(declared) || !declared.every((item) => typeof item === "string")) return { legacy: false, files: [] };
+    const files = [];
+    for (const rel of declared) {
+      const patch = nodePath.join(pkgDir, rel);
+      try {
+        if (nodeFs.statSync(patch).isFile()) files.push(patch);
+      } catch {
+        /* 缺失项跳过（发现函数不抛） */
+      }
+    }
+    return { legacy: false, files };
+  };
   for (const bundle of readProfileBundles(profileDir)) {
-    const file = nodePath.join(profileDir, "node_modules", bundle, "cordis.patch.yml");
-    const text = readTextOrNull(file);
-    if (text === null) continue;
-    const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
-    if (bundle === PKG_NAME) {
-      // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-      if (declaresPreset && text.includes(ENTRY_ID)) ownPreset = { name: bundle, file, text };
-      continue;
-    } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-    out.push({ name: bundle, file, text });
+    const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
+    const patchState = resolveBundlePatchFiles(pkgDir);
+    const patchFiles = patchState.legacy ? [nodePath.join(pkgDir, "cordis.patch.yml")] : patchState.files;
+    for (const file of patchFiles) {
+      const text = readTextOrNull(file);
+      if (text === null) continue;
+      const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
+      if (bundle === PKG_NAME) {
+        // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
+        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text });
+        continue;
+      } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
+      out.push({ name: bundle, file, text });
+    }
   }
+  const allOwn = () => (ownPreset === null ? ownPresets : [ownPreset, ...ownPresets]);
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
   // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩这个）。
-  if (out.length > 0) return ownPreset === null ? out : [...out, ownPreset];
+  if (out.length > 0) return [...out, ...allOwn()];
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
-  if (!nodeFs.existsSync(root)) return ownPreset === null ? [] : [ownPreset];
+  if (!nodeFs.existsSync(root)) return allOwn();
   try {
     for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -164,9 +197,9 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
       if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text });
     }
   } catch {
-    return ownPreset === null ? [] : [ownPreset];
+    return allOwn();
   }
-  return ownPreset === null ? out : [...out, ownPreset];
+  return [...out, ...allOwn()];
 }
 
 export function backupFile(file, ts = Date.now()) {
@@ -470,7 +503,7 @@ export function run(argv = process.argv.slice(2)) {
       // 只改 name 行，完整保留用户现有 config（不拿解析到一半的配置重写实时文件）。
       const parsed = parseEngineBlock(t.text);
       const renamedRaw = parsed === null ? null : rewriteEngineName(parsed.raw);
-      const next = renamedRaw === null ? null : t.text.replace(parsed.raw, renamedRaw);
+      const next = renamedRaw === null ? null : t.text.replace(parsed.raw, () => renamedRaw);
       if (next === null) {
         log(`  ! ${t.file}: 无法确认引擎 name 行位置，跳过迁移（保留原配置，请手工检查）`);
         continue;

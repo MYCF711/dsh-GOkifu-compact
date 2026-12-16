@@ -242,6 +242,31 @@ export function swapEngineRow(configBlock) {
   return out.join("\n");
 }
 
+/** DSH 0.2 / 0.3 宿主包存在性不同的工具行：用 pluginPackages.packageOf 条件禁用，缺失时跳过该行。 */
+const HOST_COMPAT_GUARD_PACKAGES = new Set([
+  "@deepseek-ai/dsh-tool-document",
+  "@deepseek-ai/dsh-tool-office",
+  "@deepseek-ai/dsh-tool-registry-ptc",
+  "@deepseek-ai/dsh-tool-executor-ptc",
+]);
+
+/** 给官方 preset 中受版本差异影响的工具行补上条件禁用（保留官方既有行与 !!js 表达式不变）。 */
+export function addHostCompatGuards(configBlock) {
+  const lines = String(configBlock).split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    out.push(line);
+    const m = /^(\s*)name:\s*'([^']+)'\s*(?:#.*)?$/.exec(line);
+    if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
+    const next = lines[i + 1] ?? "";
+    if (/^\s*disabled\s*:/.test(next)) continue;
+    const indent = m[1];
+    out.push(`${indent}disabled: !!js "!ctx.get('pluginPackages')?.packageOf('${m[2]}', ctx.baseUrl)"`);
+  }
+  return out.join("\n");
+}
+
 /** 拼装最终 patch。 */
 export function buildPatch(entries) {
   const head = [
@@ -304,11 +329,27 @@ export function validateBundlePatch(text, officialTexts) {
   if (topInserts !== 1) problems.push(`顶层 \`- insert:\` 应恰好 1 条，实际 ${topInserts}`);
   if (!/compaction:\s*true/.test(text)) problems.push("找不到 `isolate: { compaction: true }`");
 
-  // ★ 这条专门抓「有人偷懒用 yaml.load → yaml.dump」：`!!js` 表达式数量必须与官方完全一致。
+  // ★ 这条专门抓「有人偷懒用 yaml.load → yaml.dump」：官方 `!!js` 数量必须原样保留；
+  // 本插件追加的宿主兼容守卫（disabled: !!js ...）单独计数，不能混入官方基线。
   const officialJs = officialTexts.reduce((n, t) => n + countJs(t), 0);
   const actualJs = countJs(text);
-  if (actualJs !== officialJs) {
-    problems.push(`!!js 表达式 ${actualJs} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了）`);
+  const guardPattern = [...HOST_COMPAT_GUARD_PACKAGES]
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const guardRe = new RegExp(
+    `^\\s*disabled:\\s*!!js\\s+"!ctx[.]get[(]'pluginPackages'[)][?][.]packageOf[(]'(?:${guardPattern})',\\s*ctx[.]baseUrl[)]"\\s*$`,
+    "gm",
+  );
+  const guardCount = (text.match(guardRe) ?? []).length;
+  const expectedGuards = officialTexts.reduce(
+    (n, t) => n + (t.match(new RegExp(`^\\s*name:\\s*'(?:${guardPattern})'\\s*$`, "gm")) ?? []).length,
+    0,
+  );
+  if (guardCount !== expectedGuards) {
+    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方受影响工具行 ${expectedGuards} 条`);
+  }
+  if (actualJs - guardCount !== officialJs) {
+    problems.push(`官方 !!js 表达式 ${actualJs - guardCount} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；兼容守卫 ${guardCount} 条另计）`);
   }
   return problems;
 }
@@ -403,7 +444,7 @@ function main() {
     officialTexts.push(text);
     let configBlock;
     try {
-      configBlock = swapEngineRow(liftConfigBlock(text));
+      configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
     } catch (error) {
       console.error(`✗ 处理 preset-${name} 失败：${String(error?.message ?? error)}`);
       process.exitCode = 1;

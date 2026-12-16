@@ -1453,6 +1453,44 @@ tests["C722 交叉优化：同 profile 同时启用 billion-context / nano-conte
   }
 };
 
+tests["C722 交叉优化：只装 billion-context 也会单装告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "billion-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "warn", `只装 billion-context 应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:billion-context", "要点名 billion-context");
+    t.notIncludes(row.detail, "web:@quekenao/nano-context", "未装 nano 不应误报");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：只装 nano-context 也会单装告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "@quekenao/nano-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "warn", `只装 nano-context 应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:@quekenao/nano-context", "要点名 nano-context");
+    t.notIncludes(row.detail, "web:billion-context", "未装 billion 不应误报");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
 tests["C722 交叉优化：没有 billion/nano 同装时共存检查为 ok"] = (t) => {
   const home = makeHome({});
   try {

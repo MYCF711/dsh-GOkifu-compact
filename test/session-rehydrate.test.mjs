@@ -297,7 +297,13 @@ tests["R7 流式读日志：多帧不漏、坏行跳过、回调返回 false 立
       got.push(e.seq ?? null);
     });
     t.eq(got.join(","), whole.map((e) => e.seq ?? null).join(","), "流式与整份读取结果一致");
+    t.eq(JSON.stringify(got.map((s) => (s === undefined ? null : s))), JSON.stringify([null, 0, 1, 2]), "流式完整读取必须交付文件头与全部有效事件");
+    const wholeSeqs = whole.map((e) => (e.seq === undefined ? null : e.seq));
+    t.eq(JSON.stringify(wholeSeqs), JSON.stringify([null, 0, 1, 2]), "整份读取直接断言 [null,0,1,2]");
+    t.eq(whole.length, 4, "整份读取事件数 = 文件头 + 3 条有效事件");
     t.eq(stats.events, whole.length, "事件条数一致（文件头也算一条，坏行跳过）");
+    t.eq(stats.events, 4, "流式统计 events === 4");
+    t.eq(stats.badLines, 1, "坏行计数 badLines === 1");
     t.eq(stats.stopped, false, "没提前停");
     t.ok(stats.okFrames >= 5, "每一帧都解出来了");
 
@@ -366,14 +372,62 @@ tests["R12 日志路径存在但读不出事件时，仍切换到宿主 snapshot
     const infos = [];
     ctx.logger.info = (m) => infos.push(String(m));
     const session = sessionStub(sid, 11);
-    session.snapshotEvents = () => oldEvents();
+    let snapCalls = 0;
+    session.snapshotEvents = () => {
+      snapCalls += 1;
+      return oldEvents();
+    };
     const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
     await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
     const g = engine.graphs.get(sid);
     const users = nodeList(g).filter((n) => n.kind === "user");
     t.eq(users.map((n) => n.seq).join(","), "2,6,10", "日志读不出时快照补回历史，当前事件仍只落一次");
+    t.eq(snapCalls, 1, "可用快照只读取一次");
+    t.eq(g.historyPending, undefined, "快照回放成功后清掉待补标记");
+    t.eq(engine.runtime.get(sid).rehydrateRetryCount, undefined, "快照成功不消耗日志重试预算");
+    t.eq(infos.some((m) => m.includes("部分损坏")), false, "快照优先时不应把损坏日志当成回放来源");
     t.eq(infos.some((m) => m.includes("snapshotEvents") && m.includes("10 条")), true, "日志来源切换要可见");
     clearFlushTimers(engine);
+
+    // 快照与可用日志并存时：快照优先，本地日志里的不同内容不得进入图。
+    const sidPreferred = "snapshot-preferred-over-log";
+    writeLog(
+      home,
+      sidPreferred,
+      [{ seq: 2, type: "user/message", data: { id: "ulog", role: "user", content: [{ type: "text", text: "日志历史不应被采用" }], source: { kind: "prompt", rpcId: "rlog" } } }],
+      { dirName: sidPreferred },
+    );
+    const ctxPreferred = makeCtx();
+    const sessionPreferred = sessionStub(sidPreferred, 11);
+    let preferredSnapCalls = 0;
+    sessionPreferred.snapshotEvents = () => {
+      preferredSnapCalls += 1;
+      return oldEvents();
+    };
+    const enginePreferred = new Engine(ctxPreferred, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctxPreferred.emitRaw("session/event", sessionPreferred, userMessageEvent(10, "当前问题"));
+    const gPreferred = enginePreferred.graphs.get(sidPreferred);
+    const preferredUsers = nodeList(gPreferred).filter((n) => n.kind === "user");
+    t.eq(preferredSnapCalls, 1, "快照优先：优先取宿主快照");
+    t.eq(preferredUsers.map((n) => n.seq).join(","), "2,6,10", "快照优先：历史来自快照（2、6）而非日志的不同条目");
+    t.eq(preferredUsers[0].text, "旧会话第一问：把构建跑通", "快照优先：日志里的不同文本不得进入图");
+    clearFlushTimers(enginePreferred);
+
+    // 快照接口失败时回退到完整本地日志。
+    const sidFallback = "snapshot-fail-log-fallback";
+    writeLog(home, sidFallback, oldEvents(), { dirName: sidFallback });
+    const ctxFallback = makeCtx();
+    const sessionFallback = sessionStub(sidFallback, 11);
+    sessionFallback.snapshotEvents = () => { throw new Error("snapshot transient failure"); };
+    const engineFallback = new Engine(ctxFallback, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctxFallback.emitRaw("session/event", sessionFallback, userMessageEvent(10, "当前问题"));
+    const gFallback = engineFallback.graphs.get(sidFallback);
+    t.eq(
+      nodeList(gFallback).filter((n) => n.kind === "user").map((n) => n.seq).join(","),
+      "2,6,10",
+      "快照失败回退到本地完整日志",
+    );
+    clearFlushTimers(engineFallback);
   });
 };
 
@@ -394,6 +448,23 @@ tests["R13 日志只有文件头帧（okFrames>0 但无 seq 事件）时仍切 s
     t.eq(users.map((n) => n.seq).join(","), "2,6,10", "文件头帧不能压过可用快照；旧历史与当前事件都要在");
     t.eq(infos.some((m) => m.includes("snapshotEvents") && m.includes("10 条")), true, "必须记录实际按快照来源回放");
     clearFlushTimers(engine);
+
+    // 对照：没有非空快照时，只有文件头的干净日志仍会被实际读取并确认历史事件为 0，当前事件正常落账。
+    const sidNoSnap = "header-only-no-snapshot";
+    writeLog(home, sidNoSnap, []);
+    const ctxNoSnap = makeCtx();
+    const infosNoSnap = [];
+    ctxNoSnap.logger.info = (m) => infosNoSnap.push(String(m));
+    const engineNoSnap = new Engine(ctxNoSnap, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctxNoSnap.emitRaw("session/event", sessionStub(sidNoSnap, 11), userMessageEvent(10, "当前问题"));
+    const gNoSnap = engineNoSnap.graphs.get(sidNoSnap);
+    const usersNoSnap = nodeList(gNoSnap).filter((n) => n.kind === "user");
+    t.eq(usersNoSnap.map((n) => n.seq).join(","), "10", "文件头日志历史事件为 0，只落当前事件");
+    t.eq(nodeList(gNoSnap).filter((n) => n.kind !== "user").length, 0, "不得从只有文件头的日志造历史节点");
+    t.eq(gNoSnap.historyPending, undefined, "干净空日志可确认无历史并关闭待补");
+    t.eq(engineNoSnap.runtime.get(sidNoSnap).rehydrated, true, "确认空历史后标记已回放");
+    t.eq(infosNoSnap.some((m) => m.includes("snapshotEvents")), false, "无快照路径不应伪造 snapshotEvents 来源");
+    clearFlushTimers(engineNoSnap);
   });
 };
 
@@ -483,6 +554,7 @@ tests["R15 重试回放保留当前事件流游标与未结算工具步骤"] = a
     t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "重试补回旧历史且不重复当前用户消息");
     t.eq(st.pendingEdges.has("c3"), false, "重试回放不能清掉当前未结算步骤，结果事件应正常结算");
     t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前工具调用的边由结果事件结算");
+    t.eq(g.edges[pendingEdgeId]?.to, null, "回放后重新读取当前图当前边：历史 step/end 不得把当前工具调用边目标改为历史节点");
     t.eq(pendingEdge?.to, null, "历史 step/end 不得把当前工具调用边的目标改写为历史节点");
     t.eq(st.lastNodeId, beforeCursor, "重试回放不得把当前事件流游标退回历史节点");
     t.eq(st.lastAssistantText, "处理当前文件", "当前步骤的意图文本保留");
@@ -609,6 +681,9 @@ tests["R18 部分损坏日志保留待补标记、不重复回放，修复后补
     let g = engine.graphs.get(sid);
     const st = engine.runtime.get(sid);
     t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,10", "可解帧先收编，当前事件正常落账");
+    const seq7EdgeBefore = Object.entries(g.edges ?? {}).find(([, edge]) => edge?.evidence?.start === 7);
+    t.ok(seq7EdgeBefore?.[0] !== undefined, "损坏日志里 seq7 的 tool-call 边已从可解帧落地");
+    const seq7EdgeIdBefore = seq7EdgeBefore?.[0];
     t.eq(g.historyPending, 10, "有坏帧时不得关闭补历史闸门");
     t.eq(st.rehydratePending, true, "运行时也保持待补");
     t.eq(st.rehydrateRetryCount, 1, "记录一次损坏日志扫描");
@@ -646,6 +721,11 @@ tests["R18 部分损坏日志保留待补标记、不重复回放，修复后补
     t.eq(g.historyPending, undefined, "完整解码后才清除待补标记");
     t.eq(st.rehydratePending, false, "运行时闸门关闭");
     t.eq(st.rehydrateRetryCount, undefined, "成功后清空重试预算");
+    const seq7EdgeAfter = Object.entries(g.edges ?? {}).find(([, edge]) => edge?.evidence?.start === 7);
+    t.eq(seq7EdgeAfter?.[0], seq7EdgeIdBefore, "补回 seq6 后 seq7 工具边仍复用原边 ID（不得重复建边或换 ID）");
+    const seq6User = nodeList(g).find((n) => n.kind === "user" && n.seq === 6);
+    t.ok(seq6User?.id !== undefined, "补回的 seq6 用户节点存在");
+    t.eq(g.edges[seq7EdgeIdBefore]?.from, seq6User?.id, "补回 seq6 后 seq7 工具边 from 指向 seq6 用户节点");
     clearFlushTimers(engine);
   });
 };
@@ -701,8 +781,10 @@ tests["R19 快照回放重试同样保留当前事件流游标与未结算步骤
         },
       },
     });
-    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "快照重试补回旧历史且不重复当前事件");
-    t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前待结算边由结果事件正常结算");
+    const gAfter = engine.graphs.get(sid);
+    t.eq(nodeList(gAfter).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "快照重试补回旧历史且不重复当前事件");
+    t.eq(gAfter.edges[pendingEdgeId]?.evidence?.end, 12, "当前待结算边由结果事件正常结算");
+    t.eq(gAfter.edges[pendingEdgeId]?.to, null, "快照重试后从 engine.graphs 重新取当前图当前边：to 必须仍为 null");
     t.eq(pendingEdge?.to, null, "快照重试的历史 step/end 不得污染当前工具调用边目标");
     t.eq(st.lastNodeId, beforeCursor, "快照回放重试同样不得覆盖当前游标");
     t.eq(st.touched.join("|"), beforeTouched.join("|"), "快照回放重试不污染当前触碰集合");
@@ -792,6 +874,8 @@ tests["R21 historyPending 全量落盘失败：后续普通 flush 自动升级 f
     t.eq(engine.fullFlushPending.has(sid), false, "full 成功后清空待提交标记");
     const disk = JSON.parse(nodeFs.readFileSync(sessionPaths(root, sid).graphFile, "utf8"));
     t.eq(disk.historyPending, undefined, "磁盘基线也不带待补标记");
+    const diskUserSeqs = disk.order.map((id) => disk.nodes?.[id]).filter((n) => n?.kind === "user").map((n) => n.seq).join(",");
+    t.eq(diskUserSeqs, "2,6,10,11", "磁盘基线 order 中用户节点 seq 顺序为 [2,6,10,11]");
     t.ok(disk.order.some((id) => disk.nodes?.[id]?.seq === 11), "新事件节点随全量基线落盘");
     clearFlushTimers(engine);
   });

@@ -296,6 +296,13 @@ export const TARGETS = Object.freeze([
   },
   {
     file: "docs/压缩的重注入契约.md",
+    what: "§7 端到端复核 · 步骤①判读",
+    // 判读列必须随当次计数更新：有 failed 就不能继续显示通过；0 failed 才是全绿。
+    re: /(?<=^\| ① \| `node test\/run\.mjs` \|[^\n]*\| )([^|\n]*?)(?= \|$)/gm,
+    want: (m, v) => (v.failed > 0 ? `❌ 未通过（当次含 ${v.failed} failed）` : "✅ 全绿"),
+  },
+  {
+    file: "docs/压缩的重注入契约.md",
     what: "巡检记录 · 全量测试（最近实测）",
     re: new RegExp(`(最近实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
     want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,

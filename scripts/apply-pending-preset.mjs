@@ -14,7 +14,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { findPresetFiles, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike } from "../src/ui.mjs";
+import { findPresetFiles, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
 import { parseEngineBlock, ENTRY_ID } from "../src/rooms/preset-format.mjs";
 import { acquireHomePatchLock } from "../src/rooms/user-patch.mjs";
 
@@ -95,6 +95,15 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
       const pendingText = nodeFs.readFileSync(pendingPath, "utf8");
       const check = validatePending(preset.file, pendingText);
       if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
+      // 替换前按 saveConfig 同一套物理目标隔离检查复核所有其它 profile（含目录别名/符号链接），
+      // 与其它 profile 共享实时或暂存目标时拒绝应用并保留 .pending。
+      try {
+        assertProfilePresetTargetsIndependent(home, profile, [preset]);
+      } catch (error) {
+        console.error(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${String(error?.message ?? error)}`);
+        skipped += 1;
+        continue;
+      }
       if (!WRITE) { console.log(`  · 将应用 ${nodePath.basename(preset.file)}（${pendingText.length} 字节）→ 备份 → 原子替换`); applied += 1; continue; }
       const lease = lock.verify();
       if (!lease.ok) {

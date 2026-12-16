@@ -9,8 +9,10 @@
  *   · SQLite（可选，本版没有任何 preset 注册）：`<root>/.segments/sessions.sqlite`
  *     ＋ `.segments/sessions.sqlite.cold/<uuid>.jsonl.zst` —— 文件名是**随机 UUID**，还要换后缀。
  *
- * 本插件读日志只做两件事：**递归 walk `<home>/sessions`** + **按 `.zstd` 后缀**收，
- * 遇到 id 就用 `路径.includes(id)` 匹配（不是拼固定层级、不是比文件名）。
+ * 本插件读取面分两层：**引擎接管/补折**走精确日志索引（`findSessionLogExact*`：按会话目录名
+ * 建表，并用日志头 `type:"session"` + `id` 校验身份，拒绝前缀碰撞与错头日志）；**CLI/调试**
+ * 仍保留旧的 `findSessionLog` 全树路径子串/前缀查找（S3 钉住旧行为）。
+ * 递归 walk `<home>/sessions` + 按 `.zstd` 后缀收，遇到 id 可用就用，不拼固定层级、不比文件名。
  * 所以「层级从 2 级变 3 级」「文件名不含 id」都不会失配 —— 但这是**实现细节的巧合**，
  * 谁哪天为了"更快"改成 `path.join(home,"sessions",id,"session.v4.jsonl.zstd")` 就会静默坏掉。
  * 这条守卫把两种形状都钉住。
@@ -31,6 +33,7 @@ import {
   decodeMultiFrameZstd,
   findSessionLog,
   findSessionLogExact,
+  findSessionLogExactCandidates,
   listSessionLogs,
   scanZstdFrames,
   sessionLogMatchesId,
@@ -70,11 +73,17 @@ tests["S1 0.3 三级布局（id 在目录名、文件名不含 id）仍能被列
   // 防止实现退化成「只认两层」或「按 cwd 猜层级」。
   const projectKey = "~002F0000home0000user0000proj";
   const file = nodePath.join(home, "sessions", projectKey, id, "session.v4.jsonl.zstd");
-  writeFrameLog(file, EVENTS);
+  const headedEvents = [{ type: "session", version: 4, id: `session-${id}`, cwd: "/tmp/proj" }, ...EVENTS];
+  writeFrameLog(file, headedEvents);
 
   t.eq(listSessionLogs(home), [file], "递归 walk 必须能穿到第三级目录里的 .zstd");
   t.eq(findSessionLog(home, id), file, "id 只出现在目录名时也必须命中（不能改成比文件名）");
-  t.eq(readSessionEvents(file).length, EVENTS.length, "多帧按序拼接后逐行解析，事件一条不少");
+  t.eq(findSessionLogExact(home, id), file, "引擎精确索引也必须命中 0.3 三级目录名");
+  t.eq(JSON.stringify(findSessionLogExactCandidates(home, id)), JSON.stringify([file]), "精确候选列表只返回该日志");
+  const loaded = readSessionEvents(file);
+  t.eq(loaded.length, headedEvents.length, "多帧按序拼接后逐行解析，事件一条不少");
+  t.ok(sessionLogMatchesId(loaded, id), "有效 session 头（type=session + id）通过身份校验");
+  t.eq(sessionLogMatchesId(loaded, "other-session"), false, "错头日志必须被身份校验拒绝");
 };
 
 tests["S2 多帧 zstd 逐帧解；单帧（冷归档形态）同样能解"] = (t) => {
@@ -267,11 +276,17 @@ tests["S8 跨相邻帧拆开的 UTF-8 字节由增量解码器还原；损坏间
     t.eq(JSON.stringify(events[1]).includes("\uFFFD"), false, "不得有替换字符");
 
     // 中间夹损坏字节：后一帧的半个字符不应与前一段拼接；解码器要重置。
-    nodeFs.writeFileSync(file, Buffer.concat([f1, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 1]), f2]));
+    // 随后追加独立完整事件：必须只交付一次，而跨损坏间隙的拆分事件残片不得交付。
+    const completeLine = Buffer.from(`${JSON.stringify({ seq: 2, type: "assistant/message", data: { text: "独立完整事件" } })}\n`, "utf8");
+    const f3 = nodeZlib.zstdCompressSync(completeLine);
+    nodeFs.writeFileSync(file, Buffer.concat([f1, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 1]), f2, f3]));
     const brokenEvents = [];
     const brokenStats = streamSessionEvents(file, (e) => brokenEvents.push(e));
     t.ok(brokenStats.badFrames >= 1, "损坏间隔计入坏帧");
     t.eq(JSON.stringify(brokenEvents).includes("😀"), false, "损坏间隔后的残字节不能被当作完整 emoji");
+    t.eq(brokenEvents.filter((e) => e?.seq === 2).length, 1, "损坏间隔后的独立完整事件只交付一次");
+    t.eq(brokenEvents.filter((e) => e?.seq === 2)[0]?.data?.text, "独立完整事件", "独立完整事件内容完整");
+    t.eq(brokenEvents.some((e) => e?.seq === 1), false, "被损坏间隔拆开的 seq1 事件不得交付残片");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }

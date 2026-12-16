@@ -98,6 +98,7 @@ import {
   selectForeignPresets,
   buildOverrideRows,
   createBlockScalarTracker,
+  listBundlePatchFiles,
 } from "./rooms/foreign-presets.mjs";
 
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
@@ -196,7 +197,32 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
   const profileDir = nodePath.join(dshHome, "profiles", profileName);
   const out = [];
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
-  let ownPreset = null;
+  const ownPresets = [];
+  /**
+   * 与候选扫描（scanForeignPresetSourcesDetailed）共用同一份 `dsh.bundle.patch` 声明：
+   * 声明了 patch 的包严格按声明顺序读取，不再偷读包根 cordis.patch.yml（残留根文件不能
+   * 覆盖已声明子目录里的配置）；只有清单缺失或没有声明时，才回退到独立旧布局的包根文件。
+   */
+  const resolveBundlePatchFiles = (pkgDir) => {
+    const manifestPath = nodePath.join(pkgDir, "package.json");
+    let manifest;
+    try {
+      manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") return { legacy: true, files: [] };
+      return { legacy: false, files: [], error: `无法读取 ${manifestPath}：${String(error?.message ?? error)}` };
+    }
+    const bundle = manifest?.dsh?.bundle;
+    if (bundle === undefined || bundle === null) return { legacy: true, files: [] };
+    if (typeof bundle !== "object" || Array.isArray(bundle)) {
+      return { legacy: false, files: [], error: `${manifestPath} 的 dsh.bundle 必须是对象` };
+    }
+    if (bundle.patch === undefined) return { legacy: true, files: [] };
+    const patchErrors = [];
+    const files = listBundlePatchFiles(pkgDir, (message) => patchErrors.push(message));
+    if (patchErrors.length > 0) return { legacy: false, files: [], error: patchErrors[0] };
+    return { legacy: false, files };
+  };
   let bundles = [];
   if (options?.manifestChecked === true && Array.isArray(options?.bundles)) {
     bundles = options.bundles;
@@ -208,24 +234,32 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
     } else bundles = manifestState.bundles;
   }
   for (const bundle of bundles) {
-    const file = nodePath.join(profileDir, "node_modules", bundle, "cordis.patch.yml");
-    const state = readTextState(file);
-    if (!state.ok) {
-      errors.push(state.error);
+    const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
+    const patchState = resolveBundlePatchFiles(pkgDir);
+    if (patchState.error !== undefined) {
+      errors.push(patchState.error);
       continue;
     }
-    const text = state.text;
-    if (text === null) continue;
-    const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
-    if (bundle === PKG_NAME) {
-      // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-      if (declaresPreset && text.includes(ENTRY_ID)) ownPreset = { name: bundle, file, text };
-      continue;
-    } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-    out.push({ name: bundle, file, text });
+    const patchFiles = patchState.legacy ? [nodePath.join(pkgDir, "cordis.patch.yml")] : patchState.files;
+    for (const file of patchFiles) {
+      const state = readTextState(file);
+      if (!state.ok) {
+        errors.push(state.error);
+        continue;
+      }
+      const text = state.text;
+      if (text === null) continue;
+      const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
+      if (bundle === PKG_NAME) {
+        // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
+        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text });
+        continue;
+      } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
+      out.push({ name: bundle, file, text });
+    }
   }
   const finish = () => {
-    const files = out.length === 0 ? (ownPreset === null ? [] : [ownPreset]) : (ownPreset === null ? out : [...out, ownPreset]);
+    const files = out.length === 0 ? (ownPresets.length === 0 ? [] : ownPresets) : (ownPresets.length === 0 ? out : [...out, ...ownPresets]);
     return { files, errors, complete: errors.length === 0 };
   };
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
@@ -1463,24 +1497,34 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
     return null;
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name === profile) continue;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
+    if (entry.name === profile || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
+    let isReadableDir = entry.isDirectory();
+    if (!isReadableDir && entry.isSymbolicLink()) {
+      // profile 目录别名/符号链接（含 Windows junction）必须纳入隔离检查，不能因 dirent 不是目录就跳过。
+      try {
+        isReadableDir = nodeFs.statSync(nodePath.join(profilesRoot, entry.name)).isDirectory();
+      } catch {
+        isReadableDir = false;
+      }
+    }
+    if (!isReadableDir) continue;
     let otherPresets = [];
     try {
       otherPresets = findPresetFilesDetailed(home, entry.name, { includePending: true }).files;
     } catch {
       continue;
     }
+    const wantedTargets = new Set([liveTarget, pendingTarget]);
     for (const other of otherPresets) {
       const otherLive = resolvePhysicalTarget(other.file);
       const otherPending = resolvePhysicalTarget(`${other.file}${PENDING_SUFFIX}`);
-      if (otherLive === liveTarget || otherPending === pendingTarget) return entry.name;
+      if (wantedTargets.has(otherLive) || wantedTargets.has(otherPending)) return entry.name;
     }
   }
   return null;
 }
 
-function assertProfilePresetTargetsIndependent(home, profile, presets) {
+export function assertProfilePresetTargetsIndependent(home, profile, presets) {
   const seen = [];
   const describe = (file) => {
     const liveTarget = resolvePhysicalTarget(file);
@@ -1492,7 +1536,8 @@ function assertProfilePresetTargetsIndependent(home, profile, presets) {
       );
     }
     for (const prev of seen) {
-      if (prev.liveTarget === liveTarget || prev.pendingTarget === pendingTarget) {
+      const prevTargets = new Set([prev.liveTarget, prev.pendingTarget]);
+      if (prevTargets.has(liveTarget) || prevTargets.has(pendingTarget)) {
         throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
       }
     }
@@ -1615,9 +1660,9 @@ let homePatchHealScheduled = false;
  * `- id: gokifu-compact` 块中 `config:` 的直接字段，忽略块标量/嵌套内容里的示例；
  * 标量只允许同一行，引号外的行尾注释不算值。抓不到就当关闭。
  */
-function parseForeignPresetScalar(rawRest) {
+function parseForeignPresetScalarInfo(rawRest) {
   const raw = String(rawRest ?? "").replace(/^[ \t]+/, "");
-  if (raw === "" || raw.startsWith("#")) return "";
+  if (raw === "" || raw.startsWith("#")) return { value: "", quoted: false };
   const quote = raw[0];
   if (quote === '"' || quote === "'") {
     let value = "";
@@ -1643,18 +1688,25 @@ function parseForeignPresetScalar(rawRest) {
     }
     if (!closed) return null;
     if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
-    return value.trim();
+    return { value: value.trim(), quoted: true };
   }
   // 无引号 YAML 标量中只有空白后的 `#` 才是注释；`all#draft` 是完整字符串。
   const hash = raw.search(/[ \t]#/);
-  return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+  return { value: (hash >= 0 ? raw.slice(0, hash) : raw).trim(), quoted: false };
+}
+
+function parseForeignPresetScalar(rawRest) {
+  return parseForeignPresetScalarInfo(rawRest)?.value ?? null;
 }
 
 /** 解析 flow 集合中的一项标量（支持空数组/空值显式关闭）。 */
 function parseForeignPresetValue(rawRest) {
-  const parsed = parseForeignPresetScalar(rawRest);
-  if (parsed === null) return null;
-  let value = parsed.trim();
+  const info = parseForeignPresetScalarInfo(rawRest);
+  if (info === null) return null;
+  const value = info.value.trim();
+  // 带引号的值始终是 YAML 字符串：`'[all]'` 不是 flow 列表，不能解释成全选 `all`；
+  // 裸 all 与带引号的 "all" 仍按明确的全选值返回。
+  if (info.quoted) return value;
   // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
   if (value.startsWith("|") || value.startsWith(">")) return null;
   if (value === "[]" || value === "null" || value === "~") return "";
@@ -2186,6 +2238,7 @@ function applyInner(ctx) {
         const requestedValid = isSafeProfileName(rawRequested);
         const profileName = profileFromRequest(body, boundProfile);
         if (
+          envProfile !== "" &&
           requestedValid &&
           (action === "state" || action === "save" || action === "health") &&
           rawRequested !== boundProfile

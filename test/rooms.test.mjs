@@ -189,8 +189,8 @@ const ROOMS = {
   },
   "user-patch": {
     file: "user-patch.mjs",
-    // 只读用户层/机器级 patch、写 home 层托管段：允许 node:fs / node:path
-    allowed: ["node:fs", "node:path"],
+    // 只读用户层/机器级 patch、写 home 层托管段：允许 node:fs / node:path / profile 名校验 / 块标量定位
+    allowed: ["node:fs", "node:path", "./profile-io.mjs", "./yaml-block-scalar.mjs"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "world": {
@@ -570,7 +570,7 @@ export const tests = {
   },
 
   "方向：preset-format / config-schema / kifu-persist / hot-inject / verify / fold-planner / world / kifu-model / keeper / ledger / facts-prompt / migrate 只允许各自的依赖面（不得 import @deepseek-ai/engine/scripts/lib）"(t) {
-    for (const roomFile of ["preset-format.mjs", "config-schema.mjs", "kifu-persist.mjs", "hot-inject.mjs", "verify.mjs", "fold-planner.mjs", "world.mjs", "kifu-model.mjs", "keeper.mjs", "ledger.mjs", "facts-prompt.mjs", "migrate.mjs", "foreign-presets.mjs", "offline-tool-guard.mjs"]) {
+    for (const roomFile of ["preset-format.mjs", "config-schema.mjs", "kifu-persist.mjs", "hot-inject.mjs", "verify.mjs", "fold-planner.mjs", "world.mjs", "kifu-model.mjs", "keeper.mjs", "ledger.mjs", "facts-prompt.mjs", "migrate.mjs", "foreign-presets.mjs", "offline-tool-guard.mjs", "user-patch.mjs", "yaml-block-scalar.mjs"]) {
       const bad = roomDependencyViolations(roomFile);
       t.eq(bad, [], `${roomFile} 依赖面违规：${bad.map((b) => `${b.spec} (${b.reason})`).join("; ")}`);
     }

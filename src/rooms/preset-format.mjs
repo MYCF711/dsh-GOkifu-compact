@@ -217,6 +217,12 @@ export function parseEngineBlock(text) {
       configError = `config 字段 ${m[1]} 是嵌套/块标量，无法安全保留`;
       break;
     }
+    // 只有 foreignPresets 保留历史空集合兼容规则（`[]`/`{}` → 空串）；其它字段的 YAML
+    // 集合值若强行转成字符串会改掉类型（如 modelPolicies: [] 被写成 ''），暂存前明确拒绝。
+    if (/^[\[{]/.test(rawValue) && m[1] !== "foreignPresets") {
+      configError = `config 字段 ${m[1]} 是 YAML 集合/嵌套结构（${rawValue.slice(0, 24)}），无法安全保留类型`;
+      break;
+    }
     const value = parseScalar(m[2]);
     if (value === undefined) {
       configError = `无法解析 config 字段 ${m[1]}`;
@@ -331,6 +337,7 @@ function formatScalar(value) {
   if (typeof value === "boolean") return String(value);
   if (typeof value === "number") return String(value);
   if (value === null || value === undefined) return "''";
+  if (typeof value === "object") throw new Error("配置值包含集合/嵌套类型，无法安全写回");
   const text = String(value);
   if (text.length === 0) return "''";
   if (/^[A-Za-z0-9._/-]+$/.test(text)) return "'" + text + "'";

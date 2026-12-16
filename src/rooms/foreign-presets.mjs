@@ -323,6 +323,17 @@ export function hasExternalAnchorReference(blockText) {
   return false;
 }
 
+/** 解析映射行开头的直接键（支持裸键、单引号成对转义、双引号转义）。 */
+function directMappingEntry(content) {
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(content);
+  if (m === null) return null;
+  let key;
+  if (m[1] !== undefined) key = m[1];
+  else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+  else key = m[3].replace(/\\(["\\])/g, "$1");
+  return { key, rest: content.slice(m[0].length) };
+}
+
 /** 块内直接字段（相对 id 行的映射缩进）是否存在 config:；嵌套内容与块标量正文不算。 */
 export function hasDirectConfigField(blockText, idIndent = 0) {
   const lines = splitLines(blockText);
@@ -336,7 +347,7 @@ export function hasDirectConfigField(blockText, idIndent = 0) {
     const lead = trimStartLength(raw);
     const content = raw.slice(lead);
     if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
-    if (lead === fieldIndent && /^config\s*:/.test(content)) return true;
+    if (lead === fieldIndent && directMappingEntry(content)?.key === "config") return true;
   }
   return false;
 }
@@ -355,9 +366,9 @@ function hasDirectDisabledTrue(blockText, idIndent = 0) {
     const content = raw.slice(lead);
     if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
     if (lead !== fieldIndent) continue;
-    const m = /^disabled\s*:\s*(.*)$/.exec(content);
-    if (m === null) continue;
-    const value = stripYamlComment(m[1]).trim().toLowerCase();
+    const entry = directMappingEntry(content);
+    if (entry === null || entry.key !== "disabled") continue;
+    const value = stripYamlComment(entry.rest).trim().toLowerCase();
     disabledTrue = value === "true";
   }
   return disabledTrue;

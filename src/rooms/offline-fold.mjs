@@ -259,6 +259,8 @@ export function readDefaultModel(home, profile = "") {
     return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   }
   let inBlock = false;
+  let blockIndent = 0;
+  let fieldIndent = 0;
   let provider = null;
   let model = null;
   const parseScalar = (raw) => {
@@ -290,12 +292,24 @@ export function readDefaultModel(home, profile = "") {
   };
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed)) {
+    const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+    const targetRow = /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
+    if (targetRow) {
+      if (inBlock && lead > blockIndent) continue; // 嵌套子项不是新的顶层默认模型条目
       inBlock = true;
+      blockIndent = lead;
+      fieldIndent = lead + 4;
+      provider = null;
+      model = null;
       continue;
     }
-    if (inBlock && /^-\s*id:/.test(line)) break;
     if (!inBlock) continue;
+    if (trimmed !== "" && !trimmed.startsWith("#")) {
+      // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块。
+      if (lead <= blockIndent) break;
+      // 默认路由字段位于 item 的 config 下（lead+4）；更深的嵌套对象不得覆盖目标条目。
+      if (lead > fieldIndent) continue;
+    }
     const pm = /^\s*provider\s*:(.*)$/.exec(line);
     if (pm !== null) {
       const parsed = parseScalar(pm[1]);

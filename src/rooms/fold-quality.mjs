@@ -253,7 +253,9 @@ export function sanitizeSummaryIds(text, graph, range) {
   let checked = 0;
   // 先圈出 URL / URI / re-access handle 整段 token：里面的 n123/e456 是地址内容，不是棋谱 id。
   const protectedRanges = [];
-  const uriRe = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|[A-Za-z][A-Za-z0-9+.-]*:)[^\s<>"'`)\]]+|www\.[^\s<>"'`)\]]+/gi;
+  // 方案前必须是非 scheme 字符边界：长无冒号字母串只在起点做一次贪心+回溯，后续位置被
+// lookbehind 直接跳过，避免 `scheme*` 在每个下标重复扫描导致 O(n²)。
+  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`)\]]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`)\]]+|www\.[^\s<>"'`)\]]+)/gi;
   for (const match of src.matchAll(uriRe)) {
     const token = match[0];
     // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）

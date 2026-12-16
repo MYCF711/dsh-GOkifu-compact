@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C728 | CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离 |
 | C727 | CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存 |
 | C726 | CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离 |
 | C725 | DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证 |
@@ -655,6 +656,15 @@
 # 更新记录
 
 ## 未发布
+
+### C728 · CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离
+
+逐项处理 fork PR #2 第三轮整体审查（review `6375075079`，19 条行内意见 + 4 条 Architecture Major + Minor/docs 建议）：
+
+- **持久化与引擎恢复（A1–A4）**：delta 不可读恢复返回 `idRemap` 并在 `flush` 结果透传，引擎 `#applyIdRemap` 同步 keeper runtime 的 `pendingEdges`、`stepEdges`、`lastNodeId`、`lastUserNodeId`；`foldMarks` 按稳定键与时间合并、`foldCount` 按基线增量重算、`rootUserNodeIds` 保序并集，本地未变时采用磁盘恢复值；离线补折以 `baselineReplaced` 作为可确认提交，不再误回读覆盖已提交状态；跨 cutoff 的孤立工具结果写入图字段 `historyOrphans`（上限 100），快照/重启回放可恢复并在消费或确认空历史后清理。
+- **回放候选与离线补折**：实时回放优先选择完整干净候选（损坏候选继续扫描保留诊断、文件头空日志须无不可用候选才确认空历史）；离线补折候选统一复用精确日志列表并区分 live/header-only/corrupt/read-error/wrong-log，仅对含有效事件的完整候选折叠；离线默认模型解析支持整体缩进两空格的顶层列表并在同级项/嵌套字段处正确截断；`offline-tool-guard` 在 PTC 根暴露 `run_code` 时改用 `tools.restrict({ allow: [] })` 遮蔽全部继承工具，native 模式保持 deny 名单；重复派发安全 preset 时先经 `presets.inspectCompositions()` 校验唯一 `offline-guard` 模块且无服务泄漏，否则 fail-closed 并清缓存。
+- **preset/YAML 与 UI**：`foreign-presets` 支持带引号的 `config`/`disabled` 直接键并排除块标量正文；`parseEngineBlock` 拒绝非 `foreignPresets` 的 YAML 集合/嵌套标量；块标量跟踪支持成对转义的单引号键与带引号 `[all]` 字面量，user-patch 的成员替换/托管段清理/外来段提取只认真实顶层标记与真实成员；UI 按活动 bundle 声明的 `dsh.bundle.patch` 顺序发现 preset（不读残留根 patch），profile 物理目标隔离覆盖目录别名/符号链接且 `apply-pending-preset` 应用前复用检查，未显式设置 `DSH_PROFILE` 时允许请求其它有效 profile；面板与外来自定义文案同步 `.pending` 停机应用工作流。
+- **文档与测试**：生成器同步四个工具行的 0.2/0.3 条件禁用守卫并把兼容 `!!js` 单独计数；文档数字同步按 `failed>0` 更新判读并区分历史通过记录与当前实测；UNIX 长字母串 URI 识别保持线性；新增 `test/coderabbit-r3-fixes.test.mjs`（11 条）并补强 session-rehydrate、session-log-layout、doctor C722 单装告警、Windows junction 与跨平台/环境变量夹具。
 
 ### C727 · CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存
 

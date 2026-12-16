@@ -27,6 +27,15 @@ export function apply(ctx) {
   if (!Array.isArray(defs)) {
     throw new Error("gokifu offline guard: inherited tool enumeration did not return an array");
   }
+  // PTC/code 模式下根注册表只暴露保留名 run_code；底层原生工具仍会进入代码执行器的
+  // 绑定表（PTC 绑定解析走同一份按作用域可见的注册视图）。不能把 run_code 从 deny 名单
+  // 过滤后继续（既不能 deny 保留名，过滤后 names 为空还会直接放行），必须用 allow: []：
+  // 它遮蔽所有继承工具（含未来动态新增的），而子代理自己作用域的 structured_output
+  // 不是继承项、仍然可用。native 模式保持原有按枚举名单 deny 的行为。
+  if (defs.some((tool) => tool?.name === "run_code")) {
+    tools.restrict({ allow: [] });
+    return;
+  }
   const names = [...new Set(defs.map((tool) => tool?.name).filter((n) => typeof n === "string" && n !== "" && n !== "structured_output"))];
   if (names.length === 0) return;
   tools.restrict({ deny: names });

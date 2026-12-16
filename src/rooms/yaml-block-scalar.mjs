@@ -9,7 +9,7 @@ function trimStartLength(line) {
 }
 
 const BLOCK_SCALAR_VALUE_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
-const BLOCK_SCALAR_KEY_RE = /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:/;
+const BLOCK_SCALAR_KEY_RE = /^(?:[A-Za-z0-9_.-]+|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")\s*:/;
 
 /**
  * 线性识别节点属性 token（`!tag` / `&anchor`，必须空白分隔），返回剩余正文起点。
@@ -99,16 +99,20 @@ export function createBlockScalarTracker() {
   let skipIndent = -1;
   let pendingBoundary = null;
   let pendingKeyIndent = null;
-  return {
-    skipLine(line) {
-      if (line.trim() === "") return true;
+  /**
+   * 返回 `{skip, blockScalar}`：`skip` 表示该行不能被当作普通 YAML 成员；
+   * `blockScalar` 额外区分该行是否属于块标量头/正文（注释行是 skip 但非 blockScalar），
+   * 供只认「块标量外段头」的定位器使用。
+   */
+  const skipLineKind = (line) => {
+      if (line.trim() === "") return { skip: true, blockScalar: false };
       const lead = trimStartLength(line);
       const content = line.slice(lead);
       if (skipIndent >= 0) {
-        if (lead > skipIndent) return true;
+        if (lead > skipIndent) return { skip: true, blockScalar: true };
         skipIndent = -1;
       }
-      if (content.startsWith("#")) return true;
+      if (content.startsWith("#")) return { skip: true, blockScalar: false };
       // `suffix:` 后紧跟同列的 `&a` / `|` / 正文：边界应沿用**父键**的列，而不是属性 token 所在列。
       if (pendingKeyIndent !== null) {
         if (lead > pendingKeyIndent) {
@@ -116,12 +120,12 @@ export function createBlockScalarTracker() {
             skipIndent = pendingKeyIndent;
             pendingKeyIndent = null;
             pendingBoundary = null;
-            return true;
+            return { skip: true, blockScalar: true };
           }
           if (blockScalarPropertyParentIndent(content) !== null) {
             pendingBoundary = pendingKeyIndent;
             pendingKeyIndent = null;
-            return true;
+            return { skip: true, blockScalar: true };
           }
         }
         pendingKeyIndent = null;
@@ -130,25 +134,30 @@ export function createBlockScalarTracker() {
         if (isBlockScalarValueAfterProps(content)) {
           skipIndent = pendingBoundary;
           pendingBoundary = null;
-          return true;
+          return { skip: true, blockScalar: true };
         }
         pendingBoundary = null;
       }
       const scalarIndent = blockScalarHeaderIndent(content);
       if (scalarIndent !== null) {
         skipIndent = lead + scalarIndent;
-        return true;
+        return { skip: true, blockScalar: true };
       }
       const propertyParent = blockScalarPropertyParentIndent(content);
       if (propertyParent !== null) {
         pendingBoundary = lead + propertyParent;
-        return true;
+        return { skip: true, blockScalar: true };
       }
       const keyColumn = emptyMappingKeyColumn(content);
       if (keyColumn !== null) {
         pendingKeyIndent = lead + keyColumn;
       }
-      return false;
+      return { skip: false, blockScalar: false };
+  };
+  return {
+    skipLineKind,
+    skipLine(line) {
+      return skipLineKind(line).skip;
     },
   };
 }
