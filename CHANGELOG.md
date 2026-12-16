@@ -660,8 +660,9 @@
 - **tarball 规格与诊断（Minor）**：`inspectSpec` 仅对 `file:` 识别 tarball（`link:x.tgz` 仍按目录判红）；tarball 包名读不出时诊断指向 `node_modules/<pkg>` 解包目录；`inspectProfileInstall` 补返回 `specPackageName`，健康 tarball 不再显示「包名读不出」。
 - **home 层自愈（Minor）**：缺失 profile patch 不再直接早退（按空文本计算，让只写在 bundle preset 里的 `foreignPresets` 能落盘；无待写内容仍不造文件）；退出钩子在写盘前按当前配置重算 `planForeignRows`，运行期关闭开关也会清掉旧覆盖段并已在测试中复核。
 - **semver 范围判定（Minor）**：`parseRange` 对 caret/精确版与既有上下界取交集、`<=` 与同界排他上界保留排他；新增 `rangeLowerBoundInfo`，`evaluateManifest` 按排他/包含下界正确比较 `engines.dsh` 与 peer 口径。
+- **第二轮复审（1 Major + 5 条评论共 6 项）**：`planHomePatch` 先收集用户层顶层 preset ID 并过滤 `foreignRows`，同 ID 不再写出两条行、第三方默认块不会整值覆盖用户配置；`hasEngineCompaction` 改为只认实际 `name:` 行（支持引号与行尾注释），注释里提到引擎名时 doctor 仍 warn；tarball 解包目录不存在/断链时先明确诊断目标缺失，不再落入「package.json 原因未知」；`foreignPresets` 读取改为按缩进只读 `- id: gokifu-compact` 块 `config:` 的直接字段，空白不跨行、块标量/其它块里的示例不算配置；`verify-install` 在 peer/engines 前置闸失败时把「标准 semver 下也成立」标为 warn「未核对」而非通过。
 - **审查配置（Nitpick）**：审查分支 `.coderabbit.yaml` 移除 `!lib/**`，保留公开入口 `lib/client.js` 的后续审查。
-- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）并补缩进/行尾注释断言；`doctor-cli` 加已接管场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集与 tarball 诊断断言；基线总数 2214→2219，`session-rehydrate` 10→11、`foreign-presets` 13→15、`user-patch-heal` 10→11、`ws-install` 20→21。
+- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）与 F16/F17（同 ID 用户层优先、配置行解析边界）并补缩进/行尾注释断言；`doctor-cli` 加已接管与仅注释场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集、tarball 诊断与「未核对」断言；基线总数 2214→2221，`session-rehydrate` 10→11、`foreign-presets` 13→17、`user-patch-heal` 10→11、`ws-install` 20→21。
 
 ### C713 · 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛
 

@@ -1,5 +1,5 @@
 {
- "total": 2219,
+ "total": 2221,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -82,7 +82,7 @@
   "fold-protocol.test.mjs": 3,
   "fold-quality.test.mjs": 23,
   "fold-timeline.test.mjs": 6,
-  "foreign-presets.test.mjs": 15,
+  "foreign-presets.test.mjs": 17,
   "gap-coordinate-unit.test.mjs": 4,
   "gap-coordinate.test.mjs": 3,
   "gate.test.mjs": 5,

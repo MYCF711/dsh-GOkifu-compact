@@ -302,6 +302,9 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
         if (!spec.target.isDirectory) return `依赖 ${declared} 解析到的不是目录：${p}`;
         return `依赖 ${declared} 解析后不可用：${p}`;
       }
+      if (specIsTarball && !linked.targetExists) {
+        return `本地 tarball 解包目录不存在或已断链：${linkedPath}`;
+      }
       if (!packageMatches) {
         if (specPackageName !== null) return `解析到的包名是 ${specPackageName}，不是 ${pkgName}`;
         const hint = packageNameHint ?? "原因未知";

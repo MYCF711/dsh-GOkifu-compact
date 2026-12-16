@@ -919,6 +919,18 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
     const after = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1-rc.5" });
     t.eq(named(after, "peer 范围覆盖宿主版本")?.ok, false, "精确钉死 ⇒ 版本闸这条必须红");
     t.eq(after.failed, 1, "只该红这一条（其余判据不受影响）");
+
+    // 反例：四条 peer 与 engines.dsh 都是 ^0.2.0、宿主 0.3.0 ⇒ 宽松检查失败，严格检查没跑，
+    // 标准 semver 这一项必须显示「未核对」而不是绿灯通过。
+    for (const key of Object.keys(manifest.peerDependencies)) manifest.peerDependencies[key] = "^0.2.0";
+    manifest.engines.dsh = "^0.2.0";
+    write(pkgFile, JSON.stringify(manifest, null, 2) + "\n");
+    const failedLoose = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.3.0" });
+    t.eq(named(failedLoose, "peer 范围覆盖宿主版本")?.ok, false, "0.3.0 不在 ^0.2.0 内 ⇒ 版本闸必须红");
+    const meta = named(failedLoose, "范围在标准 semver 下也成立");
+    t.eq(meta?.ok, false, "前置检查失败时这一项不能报通过");
+    t.eq(meta?.severity, "warn", "未核对不额外放大 failed（其余闸门已经红了）");
+    t.includes(meta?.detail ?? "", "未核对", "详情要明确写未核对");
   } finally {
     fixture.cleanup();
   }
@@ -984,6 +996,14 @@ tests["TGZ-1 file:…tgz 本地 tarball 规格：目标是个 .tgz 文件也是�
     t.includes(noName.failure, "解包目录", "诊断要指向 tarball 解包目录");
     t.includes(noName.failure, nm, "诊断路径应是 node_modules 里的解包目录");
     t.ok(!noName.failure.includes(".tgz"), "tarball 包名失败不能把 .tgz 文件当目录报告");
+
+    // 解包目录整体缺失/断链：先明确报告未解包，不能退化成「package.json 读不出：原因未知」
+    nodeFs.rmSync(nm, { recursive: true, force: true });
+    const missingUnpack = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(missingUnpack.linked.targetExists, false, "node_modules 里已没有解包目录");
+    t.includes(missingUnpack.failure, "解包目录不存在或已断链", "先报告安装目录缺失/断链");
+    t.includes(missingUnpack.failure, nm, "带上期望的解包目录路径");
+    t.ok(!missingUnpack.failure.includes("原因未知"), "不能把未解包说成未知原因");
   } finally {
     fixture.cleanup();
   }

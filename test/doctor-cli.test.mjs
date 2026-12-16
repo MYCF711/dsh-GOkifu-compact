@@ -384,6 +384,28 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
     nodeFs.rmSync(takenOver, { recursive: true, force: true });
   }
 
+  // 机器级 patch 只在注释里提到引擎、实际仍配置 compaction-basic ⇒ 仍须 warn（不能把注释当接管证据）
+  const commentOnly = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    # 从 dsh-gokifu-compact/engine 恢复原生后端",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(commentOnly).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `仅注释提引擎名不能当作已接管：${JSON.stringify(row)}`);
+    t.includes(row.detail, "仍用 compaction-basic", "仍要保留原生压缩告警");
+  } finally {
+    nodeFs.rmSync(commentOnly, { recursive: true, force: true });
+  }
+
   // 没有第三方 bundle ⇒ 「未采集」ok（不是失败）
   const clean = makeHome();
   try {

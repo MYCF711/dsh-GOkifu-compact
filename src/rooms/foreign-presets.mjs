@@ -101,9 +101,9 @@ export function hasNativeCompaction(blockText) {
   return /^\s*- id:\s*compaction-basic\s*$/m.test(String(blockText ?? ""));
 }
 
-/** 块里是否已经是棋谱引擎。 */
+/** 块里是否已经是棋谱引擎（只认实际 `name:` 行，注释里提到引擎名不算）。 */
 export function hasEngineCompaction(blockText) {
-  return String(blockText ?? "").includes("dsh-gokifu-compact/engine");
+  return /^\s*(?:-\s+)?name:\s*['"]?dsh-gokifu-compact\/engine['"]?\s*(?:#.*)?$/m.test(String(blockText ?? ""));
 }
 
 /**

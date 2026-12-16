@@ -1484,18 +1484,90 @@ export function saveConfig(patch, options = {}) {
  */
 let homePatchHealScheduled = false;
 /**
- * 从 preset 文本里读 `foreignPresets`（配置在 preset 行的 config 块里）。
+ * 从 preset 文本里读 `foreignPresets`（配置在引擎块的 `config:` 里）。
  *
- * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里只抓**同一行**的标量值，
- * 抓不到就当关闭 —— 语义与引擎侧 `resolveChess` 一致（只认字符串、trim、空串=关）。
+ * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里按行缩进只读
+ * `- id: gokifu-compact` 块中 `config:` 的直接字段，忽略块标量/嵌套内容里的示例；
+ * 标量只允许同一行，引号外的行尾注释不算值。抓不到就当关闭。
  */
-const FOREIGN_PRESETS_RE = /^\s*foreignPresets:\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#'"\r\n]*?))\s*(?:#.*)?$/m;
+function parseForeignPresetScalar(rawRest) {
+  const raw = String(rawRest ?? "").replace(/^[ \t]+/, "");
+  if (raw === "" || raw.startsWith("#")) return "";
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    let value = "";
+    let closed = false;
+    let i = 1;
+    for (; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
+        value += raw[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        break;
+      }
+      value += ch;
+    }
+    if (!closed) return null;
+    if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+    return value.trim();
+  }
+  const hash = raw.indexOf("#");
+  return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+}
 
-/** 从任一 patch/preset 文本抓 `foreignPresets` 标量（抓不到返回 null；引号外的行尾注释不算值）。 */
+/** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets` 标量（抓不到返回 null）。 */
 function matchForeignPresetsSpec(text) {
-  const m = FOREIGN_PRESETS_RE.exec(String(text ?? ""));
-  if (m === null) return null;
-  return (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const idMatch = /^([ \t]*)-[ \t]+id:[ \t]*gokifu-compact[ \t]*(?:#.*)?$/.exec(lines[i]);
+    if (idMatch === null) continue;
+    const blockIndent = idMatch[1].length;
+    let directIndent = null;
+    let configIndex = -1;
+    let configIndent = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() === "") continue;
+      const lead = line.match(/^[ \t]*/)[0].length;
+      if (lead <= blockIndent) break;
+      const content = line.slice(lead);
+      if (content.startsWith("#")) continue;
+      if (directIndent === null) directIndent = lead;
+      if (lead === directIndent && /^config:[ \t]*(?:#.*)?$/.test(content)) {
+        configIndex = j;
+        configIndent = lead;
+        break;
+      }
+    }
+    if (configIndex < 0) continue;
+    let fieldIndent = null;
+    let value = null;
+    for (let k = configIndex + 1; k < lines.length; k += 1) {
+      const line = lines[k];
+      if (line.trim() === "") continue;
+      const lead = line.match(/^[ \t]*/)[0].length;
+      if (lead <= configIndent) break;
+      const content = line.slice(lead);
+      if (content.startsWith("#")) continue;
+      if (fieldIndent === null) fieldIndent = lead;
+      if (lead !== fieldIndent) continue; // 嵌套 map / 块标量里的同名字样不算直接配置
+      const m = /^foreignPresets[ \t]*:(.*)$/.exec(content);
+      if (m === null) continue;
+      const parsed = parseForeignPresetScalar(m[1]);
+      if (parsed !== null) value = parsed;
+    }
+    if (value !== null) return value;
+  }
+  return null;
 }
 
 export function readForeignPresetsSpec(home, profile = "desktop") {

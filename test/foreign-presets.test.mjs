@@ -335,3 +335,101 @@ tests["F15 退出自愈按当前配置重算：运行期关掉 foreignPresets �
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };
+
+tests["F16 用户层已有同 ID preset：第三方覆盖行不得再写进 home 段顶掉用户配置"] = (t) => {
+  const profileText = [
+    "- id: preset-ops-ptc",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    id: ops-ptc",
+    "    persona:",
+    "      instruction: keep-me",
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  const defaultOps = buildOverrideRow(extractPresetBlocks(OPS_PATCH)[0]).text;
+  const foreignRows = [
+    { id: "preset-ops-ptc", text: defaultOps },
+    { id: "preset-hub", text: "- id: preset-hub\n  config:\n    id: hub" },
+  ];
+  const plan = planHomePatch(profileText, "", { foreignRows });
+  t.eq((plan.next.match(/^- id: preset-ops-ptc$/gm) ?? []).length, 1, "同 ID 只保留用户层副本这一条");
+  t.includes(plan.next, "keep-me", "用户层配置必须保留（不能被第三方默认块整值替换）");
+  t.includes(plan.next, "- id: preset-hub", "没有用户层定义的第三方 preset 仍可接管");
+  t.eq(plan.ids, ["preset-ops-ptc", "preset-hub"], "两批 id 各报一次且无重复");
+};
+
+tests["F17 foreignPresets 只读引擎 config 直接字段：跨行值、块标量示例与其它块都不算"] = async (t) => {
+  const ui = await import("../src/ui.mjs");
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-parse-"));
+  try {
+    const profileDir = nodePath.join(root, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    const patchFile = nodePath.join(profileDir, "cordis.patch.yml");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "- id: gokifu-compact",
+        "  name: 'dsh-gokifu-compact/engine'",
+        "  config:",
+        "    foreignPresets:",
+        "    foo: bar",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const crossLine = ui.planForeignRows(root, "desktop");
+    t.eq(crossLine.spec, "", "冒号后空白不能跨行把下一键吃成值");
+    t.eq(crossLine.unknown.length, 0, "未配置时不应把 foo: bar 报成未知 preset");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "- id: gokifu-compact",
+        "  name: 'dsh-gokifu-compact/engine'",
+        "  config:",
+        "    persona:",
+        "      suffix: |",
+        "        foreignPresets: all",
+        "    foreignPresets: \"\"",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "块标量里的示例不算直接配置，空的真实字段仍关闭");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "- id: persona",
+        "  config:",
+        "    foreignPresets: all",
+        "- id: gokifu-compact",
+        "  name: 'dsh-gokifu-compact/engine'",
+        "  config:",
+        "    foreignPresets: \"\"",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "其它块的 foreignPresets 不得冒充引擎配置");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "- id: persona",
+        "  config:",
+        "    suffix: |",
+        "      foreignPresets: \"all\"",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "文件里没有引擎块时不能把文本示例当配置");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

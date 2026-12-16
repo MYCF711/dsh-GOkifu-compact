@@ -455,6 +455,8 @@ export function verifyInstall(options = {}) {
         gate.metadataWarnings.join("；"),
         "warn",
       );
+    } else if (!gate.ok) {
+      add("范围在标准 semver 下也成立（声明面没有洞）", false, "未核对：peer/engines 前置检查未通过", "warn");
     } else {
       add("范围在标准 semver 下也成立（声明面没有洞）", true, hostVersion === null ? "宿主版本未知，跳过" : `host=${hostVersion}`);
     }

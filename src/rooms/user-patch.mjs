@@ -120,7 +120,14 @@ export function stripManagedSection(homeText) {
  */
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
-  const foreignRows = Array.isArray(extra?.foreignRows) ? extra.foreignRows : [];
+  // 用户层已定义的 preset ID：第三方默认块不得再落一条同 ID 行覆盖用户配置
+  // （宿主按 id 整值替换，后一条会把用户块里的 persona / 工具配置整段顶掉）。
+  const userIds = new Set();
+  for (const block of splitTopLevelBlocks(profilePatchText).blocks) {
+    const idMatch = PRESET_ROW.exec(block.lines[0] ?? "");
+    if (idMatch !== null) userIds.add(idMatch[1]);
+  }
+  const foreignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
   const base = stripManagedSection(homePatchText);
   if (rows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
