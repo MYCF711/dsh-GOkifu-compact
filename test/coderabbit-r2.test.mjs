@@ -252,6 +252,7 @@ tests["CR2-07 persist：未成功读到的 delta 禁止覆盖基线；恢复后�
     t.eq(store.isDeltaUnreadable(sid, loaded.graph), false, "恢复成功后清除图对象的不可读标记");
     const finalGraph = JSON.parse(nodeFs.readFileSync(paths.graphFile, "utf8"));
     t.eq(finalGraph.nodes.n2?.seq, 2, "恢复时必须合并磁盘 delta 中的节点");
+    t.eq(finalGraph.historyPending, 3, "恢复后本地标量 historyPending 仍为 3");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

@@ -1,5 +1,5 @@
 {
-  "total": 2375,
+  "total": 2379,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -42,6 +42,7 @@
     "coderabbit-r14-fixes.test.mjs": 9,
     "coderabbit-r17-fixes.test.mjs": 15,
     "coderabbit-r18-fixes.test.mjs": 9,
+    "coderabbit-r19-fixes.test.mjs": 2,
     "coderabbit-r2.test.mjs": 11,
     "coderabbit-r3-fixes.test.mjs": 11,
     "coderabbit-r3.test.mjs": 8,
@@ -67,7 +68,7 @@
     "doctor-silent-stop.test.mjs": 7,
     "doctor-switch.test.mjs": 3,
     "empty-response.test.mjs": 4,
-    "engine-harness.test.mjs": 133,
+    "engine-harness.test.mjs": 135,
     "engine-retry-assembler.test.mjs": 2,
     "evidence-consistency.test.mjs": 25,
     "evidence-privacy.test.mjs": 8,
@@ -266,8 +267,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2759,
-  "passedAt": "2026-12-16T23:04:20.911Z",
+  "passed": 2763,
+  "passedAt": "2026-12-16T23:53:47.406Z",
   "skipped": 25,
   "failed": 6
 }

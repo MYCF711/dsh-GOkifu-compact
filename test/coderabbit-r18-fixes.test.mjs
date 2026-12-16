@@ -23,31 +23,38 @@ const LIVE_ENGINE = (maxTokens) => renderEngineBlock({ auto: true, maxTokens });
 
 tests["R18-01 foreign：六格缩进 insert 子项可提取/替换，嵌套普通 config 示例仍不误收"] = (t) => {
   const nested = [
-    "plugins:",
-    "  - insert:",
+    "- insert:",
     "      - id: preset-six",
     "        name: '@deepseek-ai/dsh-agent-preset'",
     "        config:",
     "          plugins:",
     "            - id: compaction-basic",
     "              name: '@deepseek-ai/dsh-compaction-basic'",
-    "    config:",
-    "      examples:",
-    "        - id: preset-example",
-    "          config:",
-    "            plugins:",
-    "              - id: compaction-basic",
-    "                name: '@deepseek-ai/dsh-compaction-basic'",
+    "- id: other-plugin",
+    "  config:",
+    "    examples:",
+    "      - insert:",
+    "          - id: preset-example",
+    "            config: {}",
     "",
   ].join("\n");
   const blocks = extractPresetBlocks(nested);
-  t.eq(blocks.map((b) => b.id).join(","), "preset-six", "六格缩进的 insert 直接子项必须识别，嵌套示例不能当条目");
+  t.eq(blocks.map((b) => b.id).join(","), "preset-six", "顶层 insert 的六格缩进直接子项必须识别，嵌套示例不能当条目");
   t.eq(blocks[0].indent, 6, "记录六格起始缩进");
   t.eq(blocks[0].keyIndent, 8, "记录短横后的真实键列");
   const swapped = swapCompactionWithReport(blocks[0].text);
   t.ok(swapped.text !== null, "结构化成员可替换");
   t.includes(swapped.text, "id: gokifu-compact", "真实成员换成棋谱引擎");
   t.eq(blocks[0].text.includes("preset-example"), false, "被提取的块在 dedent 前只包含真实 preset 内容");
+  const ordinaryConfigInsert = [
+    "plugins:",
+    "  - insert:",
+    "      - id: preset-example",
+    "        name: '@deepseek-ai/dsh-agent-preset'",
+    "        config: {}",
+    "",
+  ].join("\n");
+  t.eq(extractPresetBlocks(ordinaryConfigInsert).length, 0, "普通插件配置里的 insert 不是宿主补丁操作，不能提取");
 };
 
 tests["R18-02 foreign：块标量正文里的锚点/别名文本不参与真实锚点检查"] = (t) => {

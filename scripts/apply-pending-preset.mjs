@@ -71,9 +71,26 @@ function atomicReplace(livePath, text) {
 }
 
 if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fileURLToPath(import.meta.url))) {
-  const home = flagValue("home") || resolveHome();
-  const profileValue = flagValue("profile");
   const rawArgs = process.argv.slice(2);
+  const homeFlagIndex = rawArgs.findIndex((a) => a === "--home" || a.startsWith("--home="));
+  let home;
+  if (homeFlagIndex >= 0) {
+    const rawFlag = rawArgs[homeFlagIndex];
+    let rawValue;
+    if (rawFlag.includes("=")) rawValue = rawFlag.slice("--home=".length);
+    else {
+      rawValue = rawArgs[homeFlagIndex + 1];
+      if (rawValue === undefined || rawValue.startsWith("-")) rawValue = undefined;
+    }
+    if (typeof rawValue !== "string" || rawValue.trim() === "") {
+      console.error("apply-pending-preset · --home 需要一个非空的目录路径；未处理任何 .pending");
+      process.exit(2);
+    }
+    home = rawValue.trim();
+  } else {
+    home = resolveHome();
+  }
+  const profileValue = flagValue("profile");
   const profileFlagIndex = rawArgs.findIndex((a) => a === "--profile" || a.startsWith("--profile="));
   let profile = "desktop";
   if (profileFlagIndex >= 0) {

@@ -12,7 +12,9 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import nodeOs from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import nodeZlib from "node:zlib";
 export const tests = {};
+const HAS_ZSTD = typeof nodeZlib.zstdCompressSync === "function" && typeof nodeZlib.zstdDecompressSync === "function";
 import { foldBoundaryOf, foldClosureOf } from "../src/rooms/kifu-model.mjs";
 import { collectConstraints } from "../src/rooms/ledger.mjs";
 // ★ AX-06（2026-11-07）：事实守卫的契约镜像与纯函数（渲染器/抽取器）从**真源码**导入，
@@ -3007,6 +3009,9 @@ tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t
   // ③ 自动补账不碰 resume
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 6000);
   t.eq(/resolveAgent|resume|closeoutNow/.test(tick), false, "自动补账不许 resume 会话");
+};
+tests["C525b 自动补账无头行为：真实请求无 sessionId 且 foldMark 落盘（运行时需支持 zstd）"] = async (t) => {
+  if (!HAS_ZSTD) { t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过自动补账行为用例"); return; }
   // ④ 真实请求与磁盘结果：不传 sessionId、参数走夹具默认模型、foldMark 真落盘。
   const run = await runAutoBackfillTickFixture({
     prefix: "c525-headless-",
@@ -3358,6 +3363,9 @@ tests["C570 日志没了的欠账不该每轮白占名额"] = async (t) => {
   t.eq(/rankDebts\((withLog|pickPool)/.test(tick), true, "排序与挑选用过滤后的列表");
   t.includes(tick, "logByDir", "日志判定仍以一次遍历的清单为准但按目录名精确建索引");
   t.eq(tick.includes("allLogs.find((p) => p.includes(want))"), false, "不得再用路径子串匹配会话日志");
+};
+tests["C570b 日志缺失不占补账名额行为：abc 被跳过、abc-extra 完成补账（运行时需支持 zstd）"] = async (t) => {
+  if (!HAS_ZSTD) { t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过自动补账行为用例"); return; }
   // 行为验证：abc 缺日志，max=1 时也不能白占名额，abc-extra 必须被选中并真的完成补账。
   const run = await runAutoBackfillTickFixture({
     prefix: "c570-missing-log-",
@@ -3510,8 +3518,8 @@ function ax06Sections(text) {
 /** AX-06：guard=false 的**行为指纹**（同一夹具冻结）。
  *  ★ C721（2026-12-16）：交叉优化向摘要 prompt 追加 4 条写入侧规则（数据/指令边界、工件逐字、历史口吻、媒体句柄）
  *    ⇒ 指纹随提示词更新；guard=false 的「隐式默认 = 显式 false」逐字一致与其余契约不变。 */
-const AX06_LEGACY_INSTRUCTION_SHA256 = "e960c961f8dc154981b9d98f9c6b0d4a56fe067100a03afe40d1ed43f07a18b3";
-const AX06_LEGACY_INSTRUCTION_CHARS = 5485;
+const AX06_LEGACY_INSTRUCTION_SHA256 = "13e94e257ba1194e259607add201049ff9781203be1b30f9bcf4a394f1d296a6";
+const AX06_LEGACY_INSTRUCTION_CHARS = 5544;
 const AX06_LEGACY_OUTPUT_BLOCKS = [
   "## 目标\n- mock summary",
   "\n\n## 约束（机械保留，逐字；不由模型改写）\n- 不许动 prod 配置",

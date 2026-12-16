@@ -923,7 +923,8 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
     write(pkgFile, JSON.stringify(manifest, null, 2) + "\n");
     const after = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1-rc.5" });
     t.eq(named(after, "peer 范围覆盖宿主版本")?.ok, false, "精确钉死 ⇒ 版本闸这条必须红");
-    t.eq(after.failed, 1, "只该红这一条（其余判据不受影响）");
+    t.eq(named(after, "engines.dsh 存在且与 peer 口径一致")?.ok, false, "精确钉死的 peer 区间不覆盖 engines.dsh 范围 ⇒ 口径一致闸同样红");
+    t.eq(after.failed, 2, "版本闸与 engines/peer 口径闸各红一条（其余判据不受影响）");
 
     // 反例：四条 peer 与 engines.dsh 都是 ^0.2.0、宿主 0.3.0 ⇒ 宽松检查失败，严格检查没跑，
     // 标准 semver 这一项必须显示「未核对」而不是绿灯通过。

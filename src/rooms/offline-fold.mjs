@@ -288,16 +288,34 @@ export function readDefaultModel(home, profile = "") {
       break;
     }
   }
+  let pendingSplitItem = false;
   for (const line of lines) {
     // 块标量正文里的 `- id: agent-default-model` 只是文本，不是真实条目（其正文缩进常被当成更深层）。
     if (scalars.skipLine(line)) continue;
     const trimmed = line.trim();
     const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
-    const targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
+    const idValueRe = /^id\s*:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/;
+    // 根序列项 `-` 独占一行、`id: agent-default-model` 写在下一行（与 config 同级）也要识别。
+    if (rootIndent !== null && lead === rootIndent && /^-\s*(?:#.*)?$/.test(trimmed)) {
+      pendingSplitItem = true;
+      continue;
+    }
+    let targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
+    let startedFromSplit = null;
+    if (pendingSplitItem) {
+      pendingSplitItem = false;
+      if (rootIndent !== null && lead > rootIndent && idValueRe.test(trimmed)) {
+        targetRow = true;
+        startedFromSplit = lead;
+      } else if (trimmed === "" || trimmed.startsWith("#")) {
+        pendingSplitItem = true;
+        continue;
+      }
+    }
     if (targetRow) {
       inBlock = true;
-      blockIndent = lead;
-      itemIndent = null;
+      blockIndent = startedFromSplit !== null ? rootIndent : lead;
+      itemIndent = startedFromSplit;
       configIndent = null;
       fieldIndent = null;
       provider = null;

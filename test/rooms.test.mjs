@@ -311,9 +311,11 @@ export function specifiersOf(text) {
   // 默认/命名/命名空间子句都限制在标识符、逗号、花括号与 `as` 之中，
   // 不再用 `[^;]*?` 横跨引号/字符串，避免把 `" from '../scripts/x'"` 这种字符串例句当依赖。
   const ident = String.raw`[A-Za-z_$][\w$]*`;
-  const ws = String.raw`[ \t\r\n]*`;
+  // token 级空白/注释：单个外层量词覆盖三类片段，避免相邻 ws 量词在长行上回溯 O(n²)。
+  const ws = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
   const named = String.raw`\{[^};]*\}`;
-  const clause = String.raw`(?:(?:${ident}${ws},?${ws})?${named}|${ident}|\*${ws}(?:as${ws}${ident})?)`;
+  const namespace = String.raw`\*${ws}(?:as${ws}${ident})?`;
+  const clause = String.raw`(?:${ident}${ws},${ws}${named}|${named}|${ident}${ws},${ws}${namespace}|${namespace}|${ident})`;
   const fromRe = new RegExp(
     String.raw`(?:^|\n)[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
     "g",
@@ -516,6 +518,9 @@ export const tests = {
       ['import b from "./rooms/preset-format.mjs";', false],
       ['import c from "../test/graph-fixtures.mjs";', false],
       ['const s =\n  " from \'../scripts/install.mjs\'";', false],
+      ['import a, * as ns from "../scripts/x.mjs";', true],
+      ['import /* 注释 */ { x } /* 注释 */ from "../lib/y.mjs";', true],
+      ['export a, * as ns from "../scripts/z.mjs";', true],
     ];
     for (const [text, expect] of cases) {
       const found = specifiersOf(text).some(isReverseDependency);

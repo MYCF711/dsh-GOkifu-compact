@@ -751,13 +751,13 @@ export const tests = {
     const extra = T.fieldsFromState({
       fields: [
         { key: "foreignPresets", type: "text", label: "第三方预设", desc: "旧字段描述", where: "preset", readOnly: true },
-        { key: "extraText", type: "text", label: "扩展项", hint: "新提示", where: "preset" },
+        { key: "extraText", type: "text", label: "扩展项", hint: "新提示", desc: "不同描述的 desc 回退项", where: "preset" },
       ],
     });
     t.eq(extra.length, 2, "两个 host 扩展字段都进入面板");
     t.eq(extra[0].hint, "旧字段描述", "host 没有 hint 时回退 desc");
     t.eq(extra[0].readOnly, true, "host 只读标记保留到客户端字段");
-    t.eq(extra[1].hint, "新提示", "有 hint 时优先 hint");
+    t.eq(extra[1].hint, "新提示", "hint 与 desc 并存时优先读 hint（desc 仅作回退）");
     t.eq(Object.prototype.hasOwnProperty.call(extra[1], "readOnly"), false, "非只读字段不误加 readOnly");
 
     const state = fixture({

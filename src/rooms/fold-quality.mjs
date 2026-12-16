@@ -258,8 +258,19 @@ export function sanitizeSummaryIds(text, graph, range) {
   // 全角标点直接作为 URL 终止符纳入否定类：否则同一行的多个 URL 会被贪心并成一个 token，
   // 截断只留下第一个，后面 URL 内的 n9999 就失去保护。
   const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9._-])www\.[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
-  for (const match of src.matchAll(uriRe)) {
-    let token = match[0];
+  // 用可控制扫描位置的 exec 循环：如果 URL 因未配对右括号被截断，下一次从实际保留的
+  // URL 末尾继续找后续链接（matchAll 会跳到原始匹配末尾，漏掉被一并吞进 raw token 的第二条链接）。
+  uriRe.lastIndex = 0;
+  let uriMatch = uriRe.exec(src);
+  while (uriMatch !== null) {
+    const rawMatch = uriMatch[0] ?? "";
+    const matchIndex = uriMatch.index;
+    if (rawMatch.length === 0) {
+      uriRe.lastIndex = matchIndex + 1;
+      uriMatch = uriRe.exec(src);
+      continue;
+    }
+    let token = rawMatch;
     // 中文括注/句读（如 `https://…/n123（对应节点 n999）`）不属于 URL：遇全角标点立即截断，
     // 否则括注里的 n999 会被当成 URL 内容而跳过保护检查。
     const cjkStop = token.search(/[\u3000-\u303f\uff00-\uffef]/);
@@ -282,18 +293,23 @@ export function sanitizeSummaryIds(text, graph, range) {
     token = trimUnmatchedClose(token, "(", ")");
     token = trimUnmatchedClose(token, "[", "]");
     while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
-    if (token === "") continue;
-    // 标签紧贴 URL 时（如 `URL:https://example.com/n123`），整段 token 以标签开头但不是 URI 本体；
-    // 仅保护标签后的真实 URL 部分，避免把 `URL:` 当 scheme 后反而丢掉内部地址。
-    const labeled = /^(?:URL|url|Link|link):(?=(?:https?:\/\/|www\.))/.exec(token);
-    if (labeled !== null) {
-      protectedRanges.push([match.index + labeled[0].length, match.index + token.length]);
+    if (token === "") {
+      uriRe.lastIndex = matchIndex + 1;
+      uriMatch = uriRe.exec(src);
       continue;
     }
-    // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
-      protectedRanges.push([match.index, match.index + token.length]);
+    const actualUrlEnd = matchIndex + token.length;
+    // 标签紧贴 URL 时（如 `URL:https://example.com/n123`），整段 token 以标签开头但不是 URI 本体；
+    // 仅保护标签后实际保留的 URL 部分，避免把 `URL:` 当 scheme 后反而丢掉内部地址。
+    const labeled = /^(?:URL|url|Link|link):(?=(?:https?:\/\/|www\.))/.exec(token);
+    if (labeled !== null) {
+      protectedRanges.push([matchIndex + labeled[0].length, actualUrlEnd]);
+    } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
+      // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
+      protectedRanges.push([matchIndex, actualUrlEnd]);
     }
+    uriRe.lastIndex = Math.max(matchIndex + 1, actualUrlEnd);
+    uriMatch = uriRe.exec(src);
   }
   const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {

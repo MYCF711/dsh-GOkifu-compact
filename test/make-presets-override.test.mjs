@@ -139,7 +139,7 @@ tests["C84-6 产物口径：现跑生成器得到的 patch 必须与已提交的
     // 与 CLI 共用同一个真实生成入口（读取/转换/自检都在里面，测试不再自行组装三步转换）。
     generated = generator.generateBundlePatch(asar);
   } catch (error) {
-    if (String(error?.message ?? error).includes("宿主 asar 里读不到")) {
+    if (String(error?.message ?? error).includes("asar 里读不到")) {
       t.skip(`宿主 asar 里读不到官方 preset（宿主版本变了？）；先重跑生成器再验`);
       return;
     }

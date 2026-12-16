@@ -46,10 +46,10 @@ import { summarizeCacheUsage } from "./cache-usage.mjs";
 //   模块级零副作用；ui.mjs 是**宿主半**（webServer 路由 + DEFAULTS），CLI 不该为一段发现逻辑拉它进来。
 import { presetsWithCompaction } from "./install.mjs";
 import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
-import { extractForeignRows, planHomePatch } from "../src/rooms/user-patch.mjs";
+import { extractForeignRows, planHomePatch, profileExistsUnderHome } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { buildOverrideRow, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
+import { buildOverrideRow, createBlockScalarTracker, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -60,6 +60,96 @@ import { readProfileBundlesState } from "../src/rooms/profile-io.mjs";
 const asJson = process.argv.includes("--json");
 const home = process.env.DSH_HOME ?? nodePath.join(os.homedir(), ".dsh");
 const profilePatch = nodePath.join(home, "profiles", "desktop", "cordis.patch.yml");
+
+/**
+ * 从补丁文本提取全部条目 ID：只认顶层序列条目与顶层宿主 `- insert:`（含 `-\n  insert:`）
+ * 的直接子项；块标量里的示例、嵌套 config/plugins 列表都不算。ID 支持引号与行尾注释。
+ */
+export function extractPatchEntryIds(text) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const tracker = createBlockScalarTracker();
+  const skip = lines.map((line) => tracker.skipLine(line));
+  const isSignificant = (idx) => !skip[idx] && lines[idx].trim() !== "" && !lines[idx].trim().startsWith("#");
+  const parseEntryId = (entryContent) => {
+    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(String(entryContent ?? "").trim());
+    if (m === null) return null;
+    let raw = m[1].trim();
+    if (raw === "" || raw.startsWith("#")) return null;
+    const quote = raw[0];
+    if (quote === "'" || quote === '"') {
+      let value = "";
+      let i = 1;
+      let closed = false;
+      for (; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (quote === "'" && ch === "'" && raw[i + 1] === "'") { value += "'"; i += 1; continue; }
+        if (quote === '"' && ch === "\\" && i + 1 < raw.length) { value += raw[i + 1]; i += 1; continue; }
+        if (ch === quote) { closed = true; break; }
+        value += ch;
+      }
+      if (!closed || !/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+      raw = value;
+    } else {
+      const hash = raw.search(/[ \t]#/);
+      raw = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+    }
+    return raw === "" ? null : raw;
+  };
+  const ids = [];
+  const allowedChildren = new Set();
+  const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!isSignificant(i)) continue;
+    const raw = lines[i];
+    const lead = raw.match(/^[ \t]*/)[0].length;
+    if (lead !== 0 || !/^-[ \t]/.test(raw)) continue;
+    const content = raw.replace(/^-[ \t]*/, "");
+    const id = parseEntryId(content);
+    if (id !== null) ids.push(id);
+    // 找这个顶层操作的范围与顶层 insert 的直接子项。
+    let opEnd = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!isSignificant(j)) continue;
+      if (lines[j].match(/^[ \t]*/)[0].length === 0) { opEnd = j; break; }
+    }
+    let insertKeyIndent = null;
+    let searchFrom = i + 1;
+    if (INSERT_KEY_RE.test(content.trim())) {
+      insertKeyIndent = 0;
+    } else if (/^-[ \t]*(?:#.*)?$/.test(raw.trim())) {
+      let mapIndent = null;
+      for (let j = i + 1; j < opEnd; j += 1) {
+        if (!isSignificant(j)) continue;
+        const lineLead = lines[j].match(/^[ \t]*/)[0].length;
+        if (lineLead === 0) break;
+        if (mapIndent === null) mapIndent = lineLead;
+        if (lineLead === mapIndent && INSERT_KEY_RE.test(lines[j].slice(lineLead).trim())) {
+          insertKeyIndent = mapIndent;
+          searchFrom = j + 1;
+          break;
+        }
+      }
+    }
+    if (insertKeyIndent === null) continue;
+    let childIndent = null;
+    for (let j = searchFrom; j < opEnd; j += 1) {
+      if (!isSignificant(j)) continue;
+      const lineLead = lines[j].match(/^[ \t]*/)[0].length;
+      const lineContent = lines[j].slice(lineLead);
+      if (lineLead <= insertKeyIndent) break;
+      if (!/^-[ \t]/.test(lineContent)) {
+        if (childIndent === null) break;
+        continue;
+      }
+      if (childIndent === null) childIndent = lineLead;
+      if (lineLead === childIndent) {
+        const childId = parseEntryId(lineContent.replace(/^-[ \t]*/, ""));
+        if (childId !== null) ids.push(childId);
+      }
+    }
+  }
+  return ids;
+}
 /* ★ W5：preset 两代兼容发现（新版：profiles/desktop/package.json 的 dsh.profile.bundles 声明的
    bundle 包；旧版：<home>/preset-bundles/<dir>/cordis.patch.yml）。
    语义：两代都没有 ⇒ warn「合法中间态」；有 preset 但没挂 gokifu 引擎行 ⇒ error。 */
@@ -241,29 +331,39 @@ add(
   let drift = false;
   let checked = false;
   let layoutError = null;
+  let rejectedSelfIds = [];
   try {
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     if (nodeFs.existsSync(homePatch) && findShadowedUserPresets(profileText).length > 0) {
       checked = true;
       const homeText = nodeFs.readFileSync(homePatch, "utf8");
-      const plan = planHomePatch(profileText, homeText, { foreignRows: extractForeignRows(homeText) });
+      // 与退出钩子使用相同的归属/存在性夹具：自愈行归属其它 profile 时请求会被拒绝，
+      // 此时即使 plan.needed=false 也不能误报“一致”。
+      const plan = planHomePatch(profileText, homeText, {
+        foreignRows: extractForeignRows(homeText),
+        profile: "desktop",
+        profileExists: (name) => profileExistsUnderHome(home, name),
+      });
       layoutError = typeof plan?.layoutError === "string" && plan.layoutError !== "" ? plan.layoutError : null;
       drift = plan.needed === true;
+      rejectedSelfIds = plan.selfRequestConflict ? [...(plan.selfRequestRejectedIds ?? [])] : [];
     }
   } catch (error) {
     layoutError = `规划机器级 patch 失败：${String(error?.message ?? error)}`;
   }
   add(
     "机器级层与用户层一致（未漂移）",
-    layoutError !== null ? "warn" : !drift ? "ok" : "warn",
+    layoutError !== null || rejectedSelfIds.length > 0 ? "warn" : !drift ? "ok" : "warn",
     layoutError !== null
       ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
-      : checked === false
-        ? "没有需要复核的机器级层登记（用户层未遮蔽）"
-        : drift
-          ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
-          : "home 层与用户层一致（只差 compaction 成员）",
+      : rejectedSelfIds.length > 0
+        ? `自愈请求被拒绝：机器级托管段归属其它 profile，当前 profile=desktop 请求登记的行未写入：${rejectedSelfIds.join(", ")}`
+        : checked === false
+          ? "没有需要复核的机器级层登记（用户层未遮蔽）"
+          : drift
+            ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
+            : "home 层与用户层一致（只差 compaction 成员）",
   );
 }
 
@@ -966,15 +1066,34 @@ mark('节点文档一致');
   const native = [];
   const seen = new Set();
   const c94Errors = [];
-  // 机器级 patch 是宿主最后应用的一层；其中已换成棋谱引擎、且与源块逐字对齐的 preset 才是最终生效后端。
+  // 机器级 patch 是宿主最后应用的一层；按块顺序独立追踪每个 preset ID 的引擎归属与 disabled 状态：
+  // disabled:true 抑制接管；后续 disabled:false（未替换引擎）恢复接管；原生块覆盖则清空引擎归属。
   const effectiveEngineBlocks = new Map();
   const homePatchFile = nodePath.join(home, "cordis.patch.yml");
   if (nodeFs.existsSync(homePatchFile)) {
     try {
-      // O19：按顺序扫描同 ID 块，最后一个块决定生效后端（引擎后又被原生块覆盖则清空接管记录）。
+      const states = new Map();
       for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
-        if (hasEngineCompaction(block.text)) effectiveEngineBlocks.set(block.id, [block.text.trim()]);
-        else if (hasNativeCompaction(block.text)) effectiveEngineBlocks.set(block.id, []);
+        const disabledInfo = directDisabledInfo(block.text, block.indent, block.keyIndent);
+        const state = states.get(block.id) ?? { engine: false, engineText: null, disabled: false, uncertain: false };
+        if (hasEngineCompaction(block.text)) {
+          state.engine = true;
+          state.engineText = block.text.trim();
+          state.disabled = disabledInfo.value === true;
+          state.uncertain = disabledInfo.uncertain === true;
+        } else if (hasNativeCompaction(block.text)) {
+          state.engine = false;
+          state.engineText = null;
+          state.disabled = disabledInfo.value === true;
+          state.uncertain = disabledInfo.uncertain === true;
+        } else if (disabledInfo.value !== null || disabledInfo.uncertain === true) {
+          state.disabled = disabledInfo.value === true;
+          state.uncertain = disabledInfo.uncertain === true;
+        }
+        states.set(block.id, state);
+      }
+      for (const [id, state] of states) {
+        if (state.engine && !state.disabled && !state.uncertain) effectiveEngineBlocks.set(id, [state.engineText]);
       }
     } catch (error) {
       c94Errors.push(`无法读取机器级 patch：${String(error?.message ?? error)}`);
@@ -1084,7 +1203,7 @@ mark('节点文档一致');
       } catch (error) {
         readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
       }
-      const hasManualUiRow = /^\s*- id:\s*gokifu-ui\s*$/m.test(manualPatch);
+      const hasManualUiRow = extractPatchEntryIds(manualPatch).includes("gokifu-ui");
       const hasGokifu = inBundle || hasManualUiRow;
       if (inBundle && hasManualUiRow) mountIssues.push(`${entry.name}（bundle 与手工 gokifu-ui 行并存 = 双挂载）`);
       if (!hasGokifu) continue;

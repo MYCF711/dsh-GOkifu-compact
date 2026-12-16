@@ -22,7 +22,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryBoundary } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
@@ -788,6 +788,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (retried?.ok === true) {
           this.#applyIdRemap(key, retried.idRemap);
           this.brokenDeltas.delete(key);
+          // Round19：记录本图刚从不可读 delta 恢复，紧随其后的补历史优先使用本地日志而非宿主快照。
+          if (!(this._deltaRecoveredGraphs instanceof WeakSet)) this._deltaRecoveredGraphs = new WeakSet();
+          this._deltaRecoveredGraphs.add(g);
         }
       }
       return g;
@@ -1010,8 +1013,22 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           }
           const args = parseArgs(block.arguments);
           const callKey = block.id ?? edgeId;
-          replayState.pendingEdges.set(callKey, edgeId);
-          (replayState.callInfo ??= new Map()).set(callKey, { name: block.name, args });
+          // Round19：已有边若已拿到真实工具结果（结果事件坐标晚于调用事件，或已有真实裁决），
+          // 只留在 stepEdges 里等待边界归属，绝不再登记为待结算；此前因缺结果被关闭的
+          // unverified/no-result 边（end 仍等于 start）仍要登记，修复后的真实结果才能接上。
+          const span = edge?.evidence && typeof edge.evidence === "object"
+            ? { start: Number(edge.evidence.start), end: Number(edge.evidence.end) }
+            : null;
+          const hasResultCoordinate = span !== null && Number.isFinite(span.start) && Number.isFinite(span.end) && span.end > span.start;
+          const hasRealVerdict = edge !== undefined && (
+            edge.result === "success" ||
+            edge.result === "failure" ||
+            (edge.result === "unverified" && edge.verify?.kind !== undefined && edge.verify.kind !== "no-result")
+          );
+          if (!(hasResultCoordinate || hasRealVerdict)) {
+            replayState.pendingEdges.set(callKey, edgeId);
+            (replayState.callInfo ??= new Map()).set(callKey, { name: block.name, args });
+          }
           (replayState.stepEdges ??= []).push(edgeId);
           for (const p of touchedPaths(block.name, args)) {
             replayState.touched.push(p);
@@ -1354,6 +1371,16 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             st.orphanToolResults.set(entry.callId, { kind: "evidence", evidence: { callId: entry.callId, seq: Number(entry.seq), verdicts: entry.verdicts } });
           }
         }
+        // Round19：待补期间首个真实 step/end 边界随图持久化；重启后恢复成最小事件，
+        // 回放补回旧工具边时仍以该边界收口，而不是把它们交给后续步骤。
+        const boundary = normalizeHistoryBoundary(g.historyBoundary);
+        if (boundary !== null) {
+          const currentSeq = Number(st.lastStepEndEvent?.seq);
+          if (!st.lastStepEndEvent || !Number.isFinite(currentSeq) || currentSeq > boundary.seq) {
+            st.lastStepEndEvent = { type: "step/end", seq: boundary.seq, ...(boundary.turn !== undefined ? { data: { turn: boundary.turn } } : {}) };
+            st.lastStepEndSeq = boundary.seq;
+          }
+        }
       }
       const rawCutoff = wasPending
         ? Math.min(
@@ -1370,11 +1397,13 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
       // I8：先恢复 delta，再判断棋谱是否为空；delta 暂时不可读时绝不能把仅含基线的图当空图
       // 启动快照回放（否则 seq 2 会被重复建节点，恢复后按冲突 ID 重映射仍留两份）。
+      let deltaRecovered = this._deltaRecoveredGraphs instanceof WeakSet && this._deltaRecoveredGraphs.has(g);
       if (this.persist.isDeltaUnreadable?.(session.id, g) === true) {
         const retried = this.persist.retryDeltaRecovery?.({ id: session.id }, g);
         if (retried?.ok === true) {
           this.#applyIdRemap(session.id, retried.idRemap);
           this.brokenDeltas.delete(session.id);
+          deltaRecovered = true;
         } else {
           st.rehydrated = false;
           st.rehydratePending = true;
@@ -1493,7 +1522,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       let logHeaderState = "none";
       let logWrongIdentity = false;
       const hasSnapshotApi = typeof session?.snapshotEvents === "function";
-      if (!retryThrottled) {
+      // Round19：delta 恢复成功后的补历史优先用本地日志（恢复后的图已来自本地持久化），
+      // 本地日志不可用时再退回宿主快照；正常接管仍保持“宿主快照优先于本地日志”。
+      const deferSnapshotForLocalLog =
+        deltaRecovered && Array.isArray(logLookup.files) && logLookup.files.length > 0;
+      if (!retryThrottled && !deferSnapshotForLocalLog) {
         snapshot = this.#historyFromSnapshot(session, cutoff);
         if (snapshot === null && hasSnapshotApi) snapshotApiFailed = true;
       }
@@ -1680,6 +1713,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (replayPassMismatch) throw new Error("历史日志两遍回放内容校验不一致");
         }
       }
+      if (source === null && deferSnapshotForLocalLog && !retryThrottled) {
+        snapshot = this.#historyFromSnapshot(session, cutoff);
+        if (snapshot === null && hasSnapshotApi) snapshotApiFailed = true;
+        if (snapshot !== null && snapshot.length > 0) {
+          // 让任何上一轮日志候选的诊断统计先复位，避免把已回退成功的快照历史标成损坏待补。
+          ({ replayed, changed } = this.#replayHistoryIntoGraph(
+            g,
+            st,
+            cutoff,
+            (take) => {
+              for (const event of snapshot) {
+                if (take(event) === false) break;
+              }
+            },
+            { preserveCursor: wasPending, recoverOrphanEvent: findOrphanEvent },
+          ));
+          source = "session.snapshotEvents";
+          logStream = null;
+          logHeaderState = "none";
+          logWrongIdentity = false;
+        }
+      }
       const logCorrupt =
         logStream !== null && ((Number(logStream.badFrames) || 0) > 0 || (Number(logStream.badLines) || 0) > 0);
       const logReadFailed = logStream !== null && (logStream.readError === true || logStream.unsupported === true);
@@ -1706,11 +1761,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           resetLogRetryBudget();
           if (g.historyPending !== undefined) delete g.historyPending;
           if (g.historyOrphans !== undefined) delete g.historyOrphans;
+          if (g.historyBoundary !== undefined) delete g.historyBoundary;
           if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
           if (wasPending) this.#flush(session, { full: true });
         } else {
           // 可重试失败：保留待补标记（写入图后重启也能知道这只是缺历史，不是已完成）。
-          const scanIncomplete = logFile === null && !logScanComplete;
+          const scanIncomplete = !logScanComplete;
           if (!retryThrottled && (logReadFailed || logCorrupt || snapshotApiFailed || logWrongIdentity || scanIncomplete)) {
             noteLogRetry();
           }
@@ -1738,6 +1794,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (replayed > 0) this.persist.clearHistoryTruncated?.(session.id, g);
         if (g.historyPending !== undefined) delete g.historyPending;
         if (g.historyOrphans !== undefined) delete g.historyOrphans;
+        if (g.historyBoundary !== undefined) delete g.historyBoundary;
         if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
         if (wasPending && replayed === 0) this.#flush(session, { full: true });
       }
@@ -2179,6 +2236,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           }
         }
         const result = observeEvent(g, event, st);
+        if (result.boundaryRecorded === true) {
+          // 待补期间首个实时步骤边界必须立即落基线，进程重启后仍能据此收口旧工具边。
+          try {
+            this.#flush(session, { full: true });
+          } catch {
+            /* 落盘失败仍保留内存边界，后续事件/重试会再写 */
+          }
+        }
         if (!result.changed) return;
         this.#scheduleFlush(session);
       } catch (error) {
@@ -4255,6 +4320,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let logFile = null;
       let logStats = null;
       let events = [];
+      let chosenCoversRange = false;
+      let prefixFallback = null;
+      let sawRangeIncomplete = false;
       let sawCorrupt = false;
       let sawReadError = false;
       let sawHeaderOnly = false;
@@ -4321,11 +4389,35 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           logStats = stats;
           continue;
         }
-        // 找到完整且含可折事件的候选：绑定并停止搜索。
-        logFile = candidate;
-        logStats = stats;
-        events = foldableEvents;
-        break;
+        // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
+        // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
+        // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
+        const candidateSeqs = foldableEvents.map((event) => Number(event.seq)).filter((seq) => Number.isFinite(seq));
+        const candidateMinSeq = candidateSeqs.length > 0 ? Math.min(...candidateSeqs) : Number.POSITIVE_INFINITY;
+        const candidateMaxSeq = candidateSeqs.length > 0 ? Math.max(...candidateSeqs) : Number.NEGATIVE_INFINITY;
+        const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
+        if (coversRange) {
+          // 找到完整且含可折事件的候选：绑定并停止搜索。
+          logFile = candidate;
+          logStats = stats;
+          events = foldableEvents;
+          chosenCoversRange = true;
+          break;
+        }
+        if (candidateMinSeq <= rangeStart) {
+          // 只覆盖前缀：可保留该段折痕，但后面必须标 partial，不能据此结清整个欠账。
+          if (prefixFallback === null) prefixFallback = { candidate, stats, events: foldableEvents };
+        } else {
+          // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
+          sawRangeIncomplete = true;
+          logStats = stats;
+        }
+      }
+      if (logFile === null && prefixFallback !== null) {
+        logFile = prefixFallback.candidate;
+        logStats = prefixFallback.stats;
+        events = prefixFallback.events;
+        chosenCoversRange = false;
       }
       if (logFile === null) {
         if (sawReadError) {
@@ -4336,6 +4428,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           this.ctx.logger?.warn?.(
             `chess-context: 离线补折跳过 ${id}：候选日志不完整（坏帧=${Number(logStats?.badFrames) || 0} / 坏行=${Number(logStats?.badLines) || 0}），保留欠账`,
           );
+          return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
+        }
+        if (sawRangeIncomplete) {
+          this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：候选日志不能覆盖完整欠账区间`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
         }
         if (sawHeaderOnly) {
@@ -4452,7 +4548,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const key = JSON.stringify(mark);
         marksBeforeKeys.set(key, (marksBeforeKeys.get(key) ?? 0) + 1);
       }
-      const result = await Promise.race([
+      let result = await Promise.race([
         runOfflineFold({
           deadline: foldDeadline,
           maxTokensCap: offlineTokens,
@@ -4485,7 +4581,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           foldDeadlineTimer?.unref?.();
         }),
       ]);
+      // 只覆盖前缀/后缀的候选不是完整历史：即使模型成功折了其中一段，也不许把未核实的
+      // 尾部当成已覆盖（否则 writeback 的 partial=false 会让 closeoutSettles 误结清，
+      // 后续欠账筛选再也选不到该会话）。把尾缺口显式标出来，保留折痕但继续欠账。
+      if (!chosenCoversRange && result && Array.isArray(result.chunks) && result.chunks.length > 0) {
+        const coveredEnd = Number(result.coveredEnd ?? result.chunks.at(-1)?.end ?? rangeStart);
+        const uncoveredTail = Math.max(1, Number(result.uncoveredTail) || 0);
+        result = {
+          ...result,
+          uncoveredTail,
+          ...(Number.isFinite(Number(result.uncoveredTailStart)) ? {} : { uncoveredTailStart: Math.max(rangeStart, coveredEnd + 1) }),
+          ...(Number.isFinite(Number(result.uncoveredTailEnd)) ? {} : { uncoveredTailEnd: rangeEnd }),
+        };
+      }
       const outcome = offlineFoldOutcome(result, { rangeStart, rangeEnd, maxSeq: rangeEnd });
+      if (!chosenCoversRange && (result?.chunks ?? []).length > 0) outcome.partial = true;
       if ((result?.chunks ?? []).length === 0) {
         this.ctx.logger?.warn?.(`chess-context: 离线补折没产出（${result?.failed ?? "empty"}），保持原结局`);
         return outcome;

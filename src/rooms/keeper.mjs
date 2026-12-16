@@ -567,6 +567,7 @@ export function observeEvent(g, event, state) {
     case "step/end": {
       // 记录真实发生的步骤结束事件：即便本步只有历史工具调用、实时 keeper 没建出节点，
       // 恢复时也必须用它作为边界，不能用“有没有 agent 节点”来猜步骤是否结束。
+      let boundaryRecorded = false;
       if (event.type === "step/end" && Number.isFinite(Number(event.seq))) {
         const seq = Number(event.seq);
         // C733（Round18 M6）：历史待补期间，cutoff 之后**首个** step/end 才是历史未结束步骤的
@@ -579,6 +580,21 @@ export function observeEvent(g, event, state) {
             if (!state.lastStepEndEvent || !Number.isFinite(keptSeq) || keptSeq < pendingCutoff) {
               state.lastStepEndEvent = event;
               state.lastStepEndSeq = seq;
+              // Round19：待补期间实时 keeper 可能因缺少历史工具边而不建步骤节点，
+              // 把首个边界的最小信息（类型/seq/可选 turn）写进图基线，重启回放仍能把旧边挂到它。
+              if (g && typeof g === "object") {
+                const rawTurn = event.data?.turn;
+                const boundary = {
+                  type: "step/end",
+                  seq,
+                  ...(typeof rawTurn === "number" && Number.isFinite(rawTurn) ? { turn: rawTurn } : {}),
+                };
+                const prev = g.historyBoundary;
+                if (!prev || Number(prev.seq) !== seq || Number(prev.turn) !== Number(boundary.turn)) {
+                  g.historyBoundary = boundary;
+                  boundaryRecorded = true;
+                }
+              }
             }
           }
         } else {
@@ -616,7 +632,7 @@ export function observeEvent(g, event, state) {
         state.stepEdges = [];
         changed = true;
       }
-      return { changed };
+      return { changed, ...(boundaryRecorded ? { boundaryRecorded: true } : {}) };
     }
 
     default:

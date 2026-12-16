@@ -100,6 +100,8 @@ import {
   buildOverrideRows,
   createBlockScalarTracker,
   listBundlePatchFiles,
+  extractPresetBlocks,
+  hasDirectConfigField,
 } from "./rooms/foreign-presets.mjs";
 
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
@@ -1559,7 +1561,21 @@ function physicalTargetIdentity(target) {
   }
 }
 
-function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) {
+function presetFileTargetPaths(file) {
+  const pending = `${file}${PENDING_SUFFIX}`;
+  return [file, pending, `${pending}${PENDING_META_SUFFIX}`];
+}
+
+function resolvedTargetIds(paths) {
+  const wanted = new Set();
+  for (const target of paths) {
+    const resolved = resolvePhysicalTarget(target);
+    wanted.add(physicalTargetIdentity(resolved));
+  }
+  return wanted;
+}
+
+function findSharedProfilePresetOwner(home, profile, targets) {
   const profilesRoot = nodePath.join(home, "profiles");
   let entries = [];
   try {
@@ -1568,6 +1584,7 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
     throw new Error(`无法枚举其它 profile 以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
   }
+  const wantedTargets = resolvedTargetIds(targets);
   for (const entry of entries) {
     if (entry.name === profile || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
     let isReadableDir = entry.isDirectory();
@@ -1592,11 +1609,9 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
       throw new Error(`无法完整扫描 profile (${entry.name}) 的 preset 目标（${detail.errors[0] ?? "扫描不完整"}）；不能确认目标独立，已拒绝保存`);
     }
     const otherPresets = detail.files;
-    const wantedTargets = new Set([physicalTargetIdentity(liveTarget), physicalTargetIdentity(pendingTarget)]);
     for (const other of otherPresets) {
-      const otherLive = physicalTargetIdentity(other.file);
-      const otherPending = physicalTargetIdentity(`${other.file}${PENDING_SUFFIX}`);
-      if (wantedTargets.has(otherLive) || wantedTargets.has(otherPending)) return entry.name;
+      const otherIds = resolvedTargetIds(presetFileTargetPaths(other.file));
+      for (const id of otherIds) if (wantedTargets.has(id)) return entry.name;
     }
   }
   return null;
@@ -1605,24 +1620,24 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
 export function assertProfilePresetTargetsIndependent(home, profile, presets) {
   const seen = [];
   const describe = (file) => {
-    const liveTarget = resolvePhysicalTarget(file);
-    const pendingTarget = resolvePhysicalTarget(`${file}${PENDING_SUFFIX}`);
-    const owner = findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget);
+    const targets = presetFileTargetPaths(file);
+    const ids = resolvedTargetIds(targets);
+    const owner = findSharedProfilePresetOwner(home, profile, targets);
     if (owner !== null) {
       throw new Error(
         `当前 profile (${profile}) 的 preset 与 profile (${owner}) 共享同一物理文件或暂存目标（可能是符号链接指向同一 checkout）：为避免一次保存改动另一个 profile 的暂存配置，已拒绝保存`,
       );
     }
-    const liveIdentity = physicalTargetIdentity(liveTarget);
-    const pendingIdentity = physicalTargetIdentity(pendingTarget);
     for (const prev of seen) {
-      if (prev.targets.has(liveIdentity) || prev.targets.has(pendingIdentity)) {
-        throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
+      for (const id of ids) {
+        if (prev.targets.has(id)) {
+          throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
+        }
       }
     }
-    seen.push({ file, targets: new Set([liveIdentity, pendingIdentity]) });
+    seen.push({ file, targets: ids });
   };
-  for (const preset of presets) describe(preset.file);
+  for (const preset of presets) describe(typeof preset === "string" ? preset : preset.file);
 }
 
 export function saveConfig(patch, options = {}) {
@@ -1718,8 +1733,12 @@ export function saveConfig(patch, options = {}) {
     plans.push({ preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256: pendingTextSha256(text), backupText });
   }
   // 配置/语法全部校验通过后再做跨 profile 物理目标独立性检查（只读，不写盘）；
-  // 这样非法配置优先报自己的解析错误，不会先被其它 profile 的扫描问题掩盖。
-  if (plans.length > 0) assertProfilePresetTargetsIndependent(home, profile, presets);
+  // 范围覆盖本次将写入（正文/meta）以及只清理旧暂存（reload 且正文未变）的全部目标，
+  // 这样非法配置优先报自己的解析错误，也不会在无新写入计划时误删另一 profile 的暂存。
+  const isolationFiles = new Set();
+  for (const plan of plans) isolationFiles.add(plan.preset.file);
+  for (const item of staleCleanup) isolationFiles.add(item.file);
+  if (isolationFiles.size > 0) assertProfilePresetTargetsIndependent(home, profile, [...isolationFiles].map((file) => ({ file })));
 
   const readSnapshot = (filePath) => {
     try {
@@ -1748,9 +1767,10 @@ export function saveConfig(patch, options = {}) {
       const stamp = `${process.pid}-${Date.now()}-${index}`;
       const tmpPending = `${plan.pendingPath}.tmp-${stamp}`;
       const tmpMeta = `${plan.metaPath}.tmp-${stamp}`;
+      // 先登记再写：正文写成功、meta 写失败时 catch 也能清掉已落盘的临时正文。
+      prepared.push({ plan, tmpPending, tmpMeta });
       nodeFs.writeFileSync(tmpPending, plan.text, "utf8");
       nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256: plan.liveSha256, pendingSha256: plan.pendingSha256 }), "utf8");
-      prepared.push({ plan, tmpPending, tmpMeta });
     }
   } catch (error) {
     for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
@@ -2216,10 +2236,40 @@ function matchForeignPresetsSpecDetailed(text) {
       const direct = splitDirectMappingEntry(innerContent);
       if (direct === null || direct.key !== "foreignPresets") continue;
       let fieldRest = direct.rest;
+      let consumedNextLines = false;
+      const inlineFieldRest = fieldRest.trim();
+      if (inlineFieldRest === "" || inlineFieldRest.startsWith("#")) {
+        // 下一行缩进标量（如 `foreignPresets:\n  all`）：只收集比字段更深缩进、且不是兄弟键/列表项的行。
+        const continued = [];
+        for (let j = k + 1; j < lines.length; j += 1) {
+          const next = lines[j];
+          if (next.trim() === "") continue;
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          const nextContent = next.slice(nextLead);
+          if (nextContent.startsWith("#")) continue;
+          if (nextLead <= fieldIndent) break;
+          continued.push(nextContent);
+        }
+        if (continued.length > 0) {
+          const first = continued[0].trim();
+          if (/^[-?]/.test(first) && !/^-?[0-9]/.test(first)) {
+            return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（块序列/映射写法）" };
+          }
+          if (first.startsWith("|") || first.startsWith(">")) {
+            return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（块标量不支持）" };
+          }
+          if (first.startsWith("[") || first.startsWith("{") || first.startsWith('"') || first.startsWith("'")) {
+            fieldRest = continued.join("\n");
+          } else {
+            fieldRest = continued.map((line) => line.trim()).join(" ");
+          }
+          consumedNextLines = true;
+        }
+      }
+      const trimmedFieldRest = fieldRest.trim();
       // YAML 双引号标量允许跨行：只要还没闭合，就把更深缩进的续行原样并入（保留换行，
       // 由 parseForeignPresetScalarInfo 处理反斜杠续行或普通换行折叠）。
-      const trimmedFieldRest = fieldRest.trim();
-      if ((trimmedFieldRest.startsWith("[") || trimmedFieldRest.startsWith("{")) && !flowCollectionClosed(fieldRest)) {
+      if (!consumedNextLines && (trimmedFieldRest.startsWith("[") || trimmedFieldRest.startsWith("{")) && !flowCollectionClosed(fieldRest)) {
         let j = k + 1;
         while (j < lines.length && !flowCollectionClosed(fieldRest)) {
           const next = lines[j];
@@ -2237,7 +2287,7 @@ function matchForeignPresetsSpecDetailed(text) {
           return { found: true, value: null, error: "无法解析 config.foreignPresets 列表（flow 集合未闭合）" };
         }
       }
-      if (/^[ \t]*"/.test(fieldRest) && !doubleQuotedClosed(fieldRest)) {
+      if (!consumedNextLines && /^[ \t]*"/.test(fieldRest) && !doubleQuotedClosed(fieldRest)) {
         let j = k + 1;
         while (j < lines.length && !doubleQuotedClosed(fieldRest)) {
           const next = lines[j];
@@ -2293,27 +2343,88 @@ function readUserForeignPresetsState(home, profile = "desktop") {
   }
 }
 
+/** 收集一份 patch/bundle 文本里按顺序出现的 foreignPresets 声明（含同预设后置覆盖的重置声明）。 */
+function collectForeignPresetDeclarations(text) {
+  const source = String(text ?? "").replace(/\r\n/g, "\n");
+  const lines = source.split("\n");
+  const declarations = [];
+  const tracker = createBlockScalarTracker();
+  const skip = lines.map((line) => tracker.skipLine(line));
+  // ① 顶层直接引擎条目（`- id: gokifu-compact`，用户层/插件 bundle 常见）。
+  const directRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (skip[i]) continue;
+    const line = lines[i];
+    if ((/^[ \t]*/.exec(line)?.[0] ?? "").length !== 0) continue;
+    const m = directRe.exec(line);
+    if (m === null) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (skip[j]) continue;
+      if (lines[j].trim() === "") continue;
+      if (/^-[ \t]/.test(lines[j]) || lines[j] === "-") { end = j; break; }
+    }
+    const blockText = lines.slice(i, end).join("\n");
+    const hit = matchForeignPresetsSpecDetailed(blockText);
+    if (hit.found) declarations.push({ index: i, key: "gokifu-compact", hit });
+    else if (hasDirectConfigField(blockText, 0, m[1].length + m[2].length)) declarations.push({ index: i, key: "gokifu-compact", reset: true });
+  }
+  // ② 顶层/顶层 insert 的 preset-* 块：块里引擎成员的 foreignPresets，或后置 config 整块替换。
+  let searchFrom = 0;
+  for (const block of extractPresetBlocks(source)) {
+    let start = searchFrom;
+    while (start < lines.length && lines[start] !== (block.lines[0] ?? "")) start += 1;
+    const index = start < lines.length ? start : lines.length;
+    searchFrom = Math.min(lines.length, index + Math.max(1, block.lines.length));
+    const hit = matchForeignPresetsSpecDetailed(block.text);
+    if (hit.found) {
+      declarations.push({ index, key: block.id, hit });
+    } else if (block.inserted === true || hasDirectConfigField(block.text, block.indent, block.keyIndent)) {
+      // 宿主同 ID 覆盖契约：带 config 的覆盖/重新 insert 整块替换配置；若后置声明不含
+      // foreignPresets 键，先前声明的值不会沿用（重置为关闭）。仅 disabled/name 等部分更新才保留。
+      declarations.push({ index, key: block.id, reset: true });
+    }
+  }
+  declarations.sort((a, b) => a.index - b.index);
+  return declarations;
+}
+
+/** 按 bundle patch 文件顺序计算最终生效的 foreignPresets（同一 preset ID 后置声明胜出）。 */
+function resolvePresetFilesForeignState(presetFiles, extraError = null) {
+  const states = new Map();
+  const order = [];
+  for (const file of Array.isArray(presetFiles) ? presetFiles : []) {
+    if (file === null || typeof file !== "object" || typeof file.text !== "string") continue;
+    const declarations = collectForeignPresetDeclarations(file.text);
+    for (const decl of declarations) {
+      if (decl.reset === true) {
+        if (!states.has(decl.key)) continue; // 没有更早声明时，默认关闭不抢先压过其它 preset 的显式配置
+        states.set(decl.key, { value: "", error: null, file: file.file ?? null });
+        continue;
+      }
+      if (!states.has(decl.key)) order.push(decl.key);
+      states.set(decl.key, { value: decl.hit.value ?? "", error: decl.hit.error ?? null, file: file.file ?? null });
+    }
+  }
+  if (order.length === 0) return null;
+  const state = states.get(order[0]);
+  if (state.error !== null) {
+    const own = `bundle preset 的 foreignPresets 写法无法识别：${state.error}`;
+    return {
+      value: "",
+      source: "preset",
+      file: state.file,
+      error: extraError !== null ? `${extraError}；${own}` : own,
+    };
+  }
+  return { value: state.value, source: "preset", file: state.file, error: extraError };
+}
+
 function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
   // ① 用户层 patch 优先；② 用户层没写才用活动 bundle 清单发现 preset（安装器 / make-preset 生成的那份）。
   // 不读机器级 `$DSH_HOME/cordis.patch.yml`：那是本插件自己写的产物（覆盖行从别人的 preset 抄来）。
   const userState = options?.userState === undefined ? readUserForeignPresetsState(home, profile) : options.userState;
   if (userState !== null) return userState;
-  /** 详细解析 bundle preset 的 foreignPresets：解析错误必须保留（不能当未命中/关闭）。 */
-  const hitPresetFile = (file, extraError = null) => {
-    const hit = matchForeignPresetsSpecDetailed(file?.text);
-    if (!hit.found) return null;
-    const fileName = file?.file ?? null;
-    if (hit.error !== null) {
-      const own = `bundle preset 的 foreignPresets 写法无法识别：${hit.error}`;
-      return {
-        value: "",
-        source: "preset",
-        file: fileName,
-        error: extraError !== null ? `${extraError}；${own}` : own,
-      };
-    }
-    return { value: hit.value, source: "preset", file: fileName, error: extraError };
-  };
   try {
     const includePending = options?.includePending !== false;
     if (options?.presetScan !== undefined) {
@@ -2327,11 +2438,8 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
         };
       }
       const presetFiles = Array.isArray(scan?.files) ? scan.files : [];
-      for (const file of presetFiles) {
-        const hit = hitPresetFile(file);
-        if (hit !== null) return hit;
-      }
-      return { value: "", source: "default", file: null, error: null };
+      const resolved = resolvePresetFilesForeignState(presetFiles, null);
+      return resolved ?? { value: "", source: "default", file: null, error: null };
     }
     let presetFiles;
     if (Array.isArray(options?.presetFiles)) {
@@ -2357,10 +2465,8 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
       if (manifestError !== null) {
         // 清单错误与详细发现错误都要保留，不能后续错误覆盖前者。
         const combinedError = detailError === null ? manifestError : `${manifestError}；${detailError}`;
-        for (const file of presetFiles) {
-          const hit = hitPresetFile(file, combinedError);
-          if (hit !== null) return hit;
-        }
+        const resolved = resolvePresetFilesForeignState(presetFiles, combinedError);
+        if (resolved !== null) return resolved;
         return {
           value: "",
           source: "default",
@@ -2369,10 +2475,8 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
         };
       }
     }
-    for (const file of presetFiles) {
-      const hit = hitPresetFile(file);
-      if (hit !== null) return hit;
-    }
+    const resolved = resolvePresetFilesForeignState(presetFiles, null);
+    if (resolved !== null) return resolved;
   } catch (error) {
     return { value: "", source: "default", file: null, error: `无法读取 bundle preset：${String(error?.message ?? error)}` };
   }

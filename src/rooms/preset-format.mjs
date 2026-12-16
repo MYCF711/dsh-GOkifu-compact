@@ -181,23 +181,32 @@ export function engineBlock() {
  */
 /** 解析映射行开头的直接键（支持裸键与单/双引号键）。 */
 function parseMappingKeyContent(content) {
-  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(String(content ?? ""));
+  const source = String(content ?? "");
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"(?:[^"\\]|\\.)*")\s*:/.exec(source);
   if (m === null) return null;
   let key;
   if (m[1] !== undefined) key = m[1];
   else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
-  else key = m[3].replace(/\\(["\\])/g, "$1");
-  return { key, rest: String(content).slice(m[0].length) };
+  else {
+    const token = /^"(?:[^"\\]|\\.)*"/.exec(source)[0];
+    key = token.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  // 原始键 token（含引号，不含冒号后的空白）：未编辑字段写回时保留引号形状。
+  const rawKeyMatch = /^(?:[A-Za-z0-9_.-]+|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")/.exec(source);
+  const rawKey = rawKeyMatch === null ? null : rawKeyMatch[0];
+  return { key, rawKey, rest: source.slice(m[0].length) };
 }
+
+const KEY_STYLES = Symbol("gokifu.presetKeyStyles");
 
 export function parseEngineBlock(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
   // 以便 `config: |` 仍按不支持的写法报错。
   const tracker = createBlockScalarTracker();
-  const rawSkip = lines.map((line) => tracker.skipLine(line));
-  const skip = rawSkip.map((skipped, i) => {
-    if (!skipped) return false;
+  const kinds = lines.map((line) => tracker.skipLineKind(line));
+  const skip = kinds.map((kind, i) => {
+    if (!kind.skip) return false;
     const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
     return !isBlockScalarHeader(lines[i].slice(lead));
   });
@@ -240,11 +249,13 @@ export function parseEngineBlock(text) {
   const rawStartLine = first;
   const rawEndLine = end;
   const config = {};
+  const keyStyles = {};
   let configIndent = -1;
   let fieldIndent = -1;
   let configError = null;
   for (let i = start + 1; i < end; i += 1) {
-    if (skip[i]) continue;
+    const propCandidate = kinds[i]?.propertyLine === true && !isBlockScalarHeader(lines[i].slice((/^[ \t]*/.exec(lines[i]) ?? [""])[0].length));
+    if (skip[i] && !propCandidate) continue;
     const line = lines[i];
     if (line.trim().length === 0) continue;
     const lead = /^(\s*)/.exec(line)[1].length;
@@ -255,6 +266,11 @@ export function parseEngineBlock(text) {
       if (lead !== directFieldIndent) continue;
       const entry = parseMappingKeyContent(content);
       if (entry === null || entry.key !== "config") continue;
+      if (propCandidate) {
+        // `config: &cfg` 这类节点属性行不能被跳过器静默当成普通行，否则会返回空配置。
+        configError = `config 带节点属性（${content.slice(0, 60)}），无法安全保留其它字段`;
+        break;
+      }
       const rest = entry.rest.trim();
       if (rest !== "" && !rest.startsWith("#")) {
         // 内联 flow mapping 无法在不重写其它字段的情况下安全保留，拒绝暂存。
@@ -278,6 +294,7 @@ export function parseEngineBlock(text) {
       break;
     }
     const fieldName = field.key;
+    if (field.rawKey !== null && field.rawKey !== fieldName) keyStyles[fieldName] = field.rawKey;
     const rawValue = field.rest.trim();
     if (rawValue === "" || rawValue.startsWith("#") || isBlockScalarHeader(rawValue) || /^[!&]/.test(rawValue)) {
       configError = `config 字段 ${fieldName} 是嵌套/块标量或节点属性，无法安全保留`;
@@ -301,11 +318,11 @@ export function parseEngineBlock(text) {
       if (inner === "") value = "";
       else {
         const items = inner.split(",").map((item) => {
-          let t = item.trim();
-          if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) t = t.slice(1, -1).trim();
-          return t;
+          const parsedItem = parseScalar(item);
+          if (typeof parsedItem !== "string") return null;
+          return parsedItem.trim();
         });
-        if (items.some((item) => item === "" || /[\[\]{}]/.test(item))) {
+        if (items.some((item) => item === null || item === "" || /[\[\]{}]/.test(item))) {
           configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
           break;
         }
@@ -319,6 +336,9 @@ export function parseEngineBlock(text) {
       break;
     }
     config[fieldName] = value;
+  }
+  if (Object.keys(keyStyles).length > 0) {
+    Object.defineProperty(config, KEY_STYLES, { value: keyStyles, enumerable: true });
   }
   return configError === null
     ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
@@ -576,10 +596,14 @@ export function renderEngineBlock(config, indent = "") {
     "  name: '" + PKG_NAME + "/engine'",
     "  config:",
   ];
+  const keyStyles = config?.[KEY_STYLES] ?? {};
   for (const [key, value] of Object.entries(config ?? {})) {
     const note = KEY_COMMENTS[key];
     const pad = " ".repeat(Math.max(1, 20 - key.length));
-    lines.push("    " + key + ": " + formatScalar(value) + (note ? pad + "# " + note : ""));
+    let keyText = key === "" ? "''" : key;
+    if (Object.prototype.hasOwnProperty.call(keyStyles, key)) keyText = keyStyles[key];
+    else if (!/^[A-Za-z0-9_.-]+$/.test(key)) keyText = JSON.stringify(key);
+    lines.push("    " + keyText + ": " + formatScalar(value) + (note ? pad + "# " + note : ""));
   }
   return lines.map((line) => indent + line).join("\n");
 }

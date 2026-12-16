@@ -258,7 +258,23 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let deltaDropped = null;
     let graphUnreadable = false;
     let graphUnreadableReason = null;
-    let historyTruncated = hasHistoryIncompleteMarker(p);
+    const markerPresent = hasHistoryIncompleteMarker(p);
+    let historyTruncated = markerPresent;
+    // 修复基线已提交但 .history-incomplete 删除失败时，标记里写入 pendingCleanup + 基线哈希；
+    // 重载后只有当前基线与待清理基线一致才把它当作“清理待办”，而不是历史缺失保护。
+    let pendingCleanupBase = null;
+    if (markerPresent) {
+      try {
+        const markerText = port.readFileSync(p.historyIncompleteFile, "utf8");
+        const parsed = JSON.parse(markerText);
+        if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "") {
+          pendingCleanupBase = parsed.baseHash;
+        }
+      } catch {
+        /* 非法/旧版标记按历史不完整处理 */
+      }
+    }
+    let cleanupMarkerMatches = false;
     let staleBaseSeen = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
@@ -267,6 +283,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       else historyPendingOnDisk.delete(key);
       const base = base16(text);
       baseHash.set(key, base);
+      if (pendingCleanupBase !== null) {
+        cleanupMarkerMatches = pendingCleanupBase === base;
+        historyTruncated = !cleanupMarkerMatches;
+      }
       let dtext = null;
       let deltaReadFailed = false;
       try {
@@ -361,6 +381,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         // 不能在坏尾或旧基线帧之后直接 append；成功替换基线并清空 delta 后才清除。
         needsFullRewrite.add(graph);
       }
+      if (cleanupMarkerMatches) {
+        // 上一轮基线已提交且 delta 已清空，只剩历史标记删除失败；重载后直接重试删除，
+        // 删除仍失败则登记清理待办，让下一次 flush 的修复基线提交继续重试。
+        try {
+          port.rmSync(p.historyIncompleteFile, { force: true });
+        } catch (error) {
+          pendingHistoryMarkerClear.add(graph);
+          needsFullRewrite.add(graph);
+          warn(`chess-context: 历史不完整标记清理待办重试失败：${String(error?.message ?? error)}`);
+        }
+      }
       rememberLoadedGraph(graph, key, { deltaUnreadable: graphUnreadable, reason: graphUnreadableReason });
       return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped, deltaUnreadable: graphUnreadable };
     } catch (error) {
@@ -371,6 +402,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (isMissingFileError(error)) {
         historyPendingOnDisk.delete(key);
         const freshGraph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
+        // 坏图隔离时已写过 .history-incomplete，但进程可能在首次写新基线前退出：
+        // 重载看到基线 ENOENT 仍必须保留历史截断保护，不能当完全干净的新会话。
+        if (markerPresent && pendingCleanupBase === null) {
+          incompleteGraphs.add(freshGraph);
+          historyTruncatedGraphs.add(freshGraph);
+          needsFullRewrite.add(freshGraph);
+        }
         rememberLoadedGraph(freshGraph, key, { deltaUnreadable: false });
         return {
           graph: freshGraph,
@@ -378,7 +416,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           repaired: false,
           repairedReason: null,
           truncatedFrames,
-          incomplete: truncatedFrames > 0,
+          incomplete: truncatedFrames > 0 || (markerPresent && pendingCleanupBase === null),
           deltaDropped,
           deltaUnreadable: false,
           fresh: true,
@@ -876,6 +914,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let baselineReplaced = false;
     let deltaCleared = false;
     let idRemap = null;
+    let markerClearError = null;
     const gst = recoveryState(graph);
     if (gst.deltaUnreadable === true) {
       const recovery = recoverUnreadableDelta(key, graph, p);
@@ -916,6 +955,15 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // 历史不完整标记只能在包含完整历史的修复基线已经替换成功后才删除并解除清理保护；
       // 删除失败时保留标记/保护，下一次 flush 继续全量重写后重试。
       if (pendingHistoryMarkerClear.has(graph)) {
+        // 基线已提交：先把标记改写成带当前基线哈希的清理待办，再尝试删除。删除失败时即使
+        // 进程立即退出/冷回收，下一次 load 也能确认基线完整并持久重试清理，而不是永久卡在保护态。
+        const pendingMarker = JSON.stringify({ version: 1, pendingCleanup: true, baseHash: base16(text) });
+        let markerPersistError = null;
+        try {
+          port.writeFileSync(p.historyIncompleteFile, pendingMarker, "utf8");
+        } catch (error) {
+          markerPersistError = String(error?.message ?? error);
+        }
         try {
           port.rmSync(p.historyIncompleteFile, { force: true });
           pendingHistoryMarkerClear.delete(graph);
@@ -924,7 +972,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         } catch (error) {
           needsFullRewrite.add(graph);
           keepFullRewrite = true;
-          warn(`chess-context: 历史不完整标记删除失败，继续保留清理保护：${String(error?.message ?? error)}`);
+          markerClearError = markerPersistError === null
+            ? String(error?.message ?? error)
+            : `${String(error?.message ?? error)}；清理待办写入失败：${markerPersistError}`;
+          warn(`chess-context: 历史不完整标记删除失败，继续保留清理待办并稍后重试：${markerClearError}`);
         }
       }
       // 基线替换只清掉“这一次提交已覆盖”的临时不完整；截断历史缺的记录并没有被补回来。
@@ -1023,7 +1074,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       clearDirty(graph);
       step("clearDirty");
-      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced, deltaCleared, ...(idRemap === null ? {} : { idRemap }) };
+      const markerFailure = markerClearError === null
+        ? {}
+        : { repaired: true, repairedReason: `历史不完整标记删除失败（基线已提交）：${markerClearError}`, markerClearFailed: true, markerClearError };
+      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced, deltaCleared, ...(idRemap === null ? {} : { idRemap }), ...markerFailure };
     } catch (error) {
       // ★ A2-2 行为变更②：不吞错、也**不清 dirty** —— 下次 flush 会把这一轮变更一起写下去。
       // baselineReplaced 表示 graph.json rename 已成功（即便后续 delta 清理失败），

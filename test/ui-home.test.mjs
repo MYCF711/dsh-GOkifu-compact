@@ -192,7 +192,7 @@ export const tests = {
    */
   "③ 引擎写过的 home 走真实 /gokifu/api 体检，必须报 installed/mounted 为 true（不许把装好的报成「未启用」）"(t) {
     const home = writeLiveHome(mkFixture("health"));
-    return withEnv({ DSH_HOME: home, DSH_GOKIFU_NO_HEAL: "1" }, async () => {
+    return withEnv({ DSH_HOME: home, DSH_GOKIFU_NO_HEAL: "1", DSH_PROFILE: undefined }, async () => {
       try {
         const ui = await freshUi();
         const routes = [];

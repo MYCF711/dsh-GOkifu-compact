@@ -282,18 +282,20 @@ tests["S8 跨相邻帧拆开的 UTF-8 字节由增量解码器还原；损坏间
     t.includes(events[1]?.data?.text ?? "", "压缩中文😀", "跨帧中文/emoji 不得变成 U+FFFD");
     t.eq(JSON.stringify(events[1]).includes("\uFFFD"), false, "不得有替换字符");
 
-    // 中间夹损坏字节：后一帧的半个字符不应与前一段拼接；解码器要重置。
-    // 随后追加独立完整事件：必须只交付一次，而跨损坏间隙的拆分事件残片不得交付。
+    // 损坏路径：f1 以半个 emoji 结尾，中间夹损坏字节，随后立即放完整 seq2 事件 f3。
+    // 若只清行缓存而不重置 UTF-8 解码器，f1 残留的半个 emoji 会在 f3 前产生前导替换字符，导致 seq2 JSON 解析失败。
     const completeLine = Buffer.from(`${JSON.stringify({ seq: 2, type: "assistant/message", data: { text: "独立完整事件" } })}\n`, "utf8");
     const f3 = nodeZlib.zstdCompressSync(completeLine);
-    nodeFs.writeFileSync(file, Buffer.concat([f1, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 1]), f2, f3]));
+    const damagedBytes = Buffer.from([0xf0, 0x9f, 0x28, 0xb5, 0x2f, 0xfd, 0, 1]);
+    nodeFs.writeFileSync(file, Buffer.concat([f1, damagedBytes, f3]));
     const brokenEvents = [];
     const brokenStats = streamSessionEvents(file, (e) => brokenEvents.push(e));
     t.ok(brokenStats.badFrames >= 1, "损坏间隔计入坏帧");
     t.eq(JSON.stringify(brokenEvents).includes("😀"), false, "损坏间隔后的残字节不能被当作完整 emoji");
+    t.eq(brokenEvents.filter((e) => e?.seq === 1).length, 0, "跨损坏间隙的 seq1 事件不得交付残片");
     t.eq(brokenEvents.filter((e) => e?.seq === 2).length, 1, "损坏间隔后的独立完整事件只交付一次");
     t.eq(brokenEvents.filter((e) => e?.seq === 2)[0]?.data?.text, "独立完整事件", "独立完整事件内容完整");
-    t.eq(brokenEvents.some((e) => e?.seq === 1), false, "被损坏间隔拆开的 seq1 事件不得交付残片");
+    t.eq(JSON.stringify(brokenEvents.find((e) => e?.seq === 2)).includes("\uFFFD"), false, "损坏后先前的半个 emoji 不得泄入后续事件（解码器必须重置）");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }

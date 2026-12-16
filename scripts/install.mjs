@@ -409,7 +409,17 @@ export function run(argv = process.argv.slice(2)) {
     return 1;
   }
 
-  const targets = presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true));
+  // `--preset` 名称筛选之后再按物理文件去重：不同 bundle/声明路径可经软链接指向同一份 preset，
+  // 同一物理文件在一次 install/revert 中只能被修改/备份/还原一次。
+  const targets = [];
+  const seenTargetReal = new Set();
+  for (const candidate of presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true))) {
+    let real = candidate.file;
+    try { real = nodeFs.realpathSync(candidate.file); } catch { /* 保留原路径 */ }
+    if (seenTargetReal.has(real)) continue;
+    seenTargetReal.add(real);
+    targets.push(candidate);
+  }
   if (targets.length === 0) {
     // 两代都找过：新版看 profile 的 dsh.profile.bundles，旧版看 preset-bundles/ —— 报错要把两处都点出来。
     console.error(

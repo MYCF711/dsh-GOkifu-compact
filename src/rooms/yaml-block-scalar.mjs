@@ -122,16 +122,18 @@ export function createBlockScalarTracker() {
             pendingBoundary = null;
             return { skip: true, blockScalar: true, propertyLine: true };
           }
+          // 独立的节点属性行（`&prompt` / `!!str`）继承父键缩进作为块标量边界；
+          // 典型 `suffix:\n  &prompt\n  |\n  - id: ...`：正文与属性同列，边界若取属性列会把正文漏成真成员。
+          if (isNodePropertiesOnly(content)) {
+            pendingBoundary = pendingKeyIndent;
+            pendingKeyIndent = null;
+            return { skip: true, blockScalar: true, propertyLine: true };
+          }
           const propertyParent = blockScalarPropertyParentIndent(content);
           if (propertyParent !== null) {
             // 当前行自己已有键（`suffix: !!str`）：标量边界必须用该键的列，
             // 不能用外层父键（如 `config:`）的列，否则同列的 `plugins:` 会被吞进正文。
             pendingBoundary = lead + propertyParent;
-            pendingKeyIndent = null;
-            return { skip: true, blockScalar: true, propertyLine: true };
-          }
-          if (lead === pendingKeyIndent && isNodePropertiesOnly(content)) {
-            pendingBoundary = pendingKeyIndent;
             pendingKeyIndent = null;
             return { skip: true, blockScalar: true, propertyLine: true };
           }
@@ -385,36 +387,89 @@ export function hasExternalAnchorReference(blockText) {
   const lines = String(blockText ?? "").replace(/\r\n/g, "\n").split("\n");
   const tracker = createBlockScalarTracker();
   const anchors = new Set();
+  let flowDepth = 0;
+  // 只把 YAML 节点起始位置的 `&name` 当锚点定义、`*name` 当别名引用；
+  // `note: overview &shared` / `text *shared` 里的普通标量文本不是锚点定义/别名。
   const scanTokens = (clean, allowAlias) => {
     let quote = null;
+    let nodeStart = true;
+    let atLineStart = true;
     for (let i = 0; i < clean.length; i += 1) {
       const ch = clean[i];
       if (quote === '"') {
         if (ch === "\\") i += 1;
-        else if (ch === '"') quote = null;
+        else if (ch === '"') { quote = null; nodeStart = false; }
         continue;
       }
       if (quote === "'") {
         if (ch === "'" && clean[i + 1] === "'") i += 1;
-        else if (ch === "'") quote = null;
+        else if (ch === "'") { quote = null; nodeStart = false; }
         continue;
       }
       if (ch === '"' || ch === "'") {
         quote = ch;
+        atLineStart = false;
         continue;
       }
-      if (ch !== "&" && ch !== "*") continue;
-      const before = i === 0 ? "" : clean[i - 1];
-      if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
-      const m = /^[^\s\[\]{},]+/.exec(clean.slice(i + 1));
-      if (m === null) continue;
-      if (ch === "&") {
-        anchors.add(m[0]);
-      } else if (allowAlias && !anchors.has(m[0])) {
-        // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
-        return true;
+      if (ch === "#" && (i === 0 || /\s/.test(clean[i - 1]))) break;
+      if (ch === " " || ch === "\t" || ch === "\r") continue;
+      if (ch === "[" || ch === "{") {
+        flowDepth += 1;
+        nodeStart = true;
+        atLineStart = false;
+        continue;
       }
-      i += m[0].length;
+      if (ch === "]" || ch === "}") {
+        flowDepth = Math.max(0, flowDepth - 1);
+        nodeStart = false;
+        atLineStart = false;
+        continue;
+      }
+      if (ch === ",") {
+        nodeStart = flowDepth > 0;
+        atLineStart = false;
+        continue;
+      }
+      if (ch === ":" && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
+        nodeStart = true;
+        atLineStart = false;
+        continue;
+      }
+      if (ch === "-" && nodeStart && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
+        // 序列项指示符：后面的节点仍处于节点起始位置。
+        nodeStart = true;
+        atLineStart = false;
+        continue;
+      }
+      atLineStart = false;
+      if (ch === "!" && nodeStart) {
+        // tag 属性也是节点属性，后面仍可跟 &anchor 或节点本体。
+        i += 1;
+        while (i < clean.length && !/\s/.test(clean[i])) i += 1;
+        i -= 1;
+        continue;
+      }
+      if ((ch === "&" || ch === "*") && nodeStart) {
+        const m = /^[^\s\[\]{},]+/.exec(clean.slice(i + 1));
+        if (m === null) continue;
+        const finish = i + 1 + m[0].length - 1;
+        if (ch === "&") {
+          anchors.add(m[0]);
+          // anchor 是节点属性，后面还可以接 tag/块标量头/节点本体。
+          i = finish;
+          nodeStart = true;
+          continue;
+        }
+        if (allowAlias && !anchors.has(m[0])) {
+          // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
+          return true;
+        }
+        i = finish;
+        nodeStart = false;
+        continue;
+      }
+      // 普通标量开始：直到结构分隔符前都不再是节点起始位置。
+      nodeStart = false;
     }
     return false;
   };

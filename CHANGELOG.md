@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C734 | CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验 |
 | C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
 | C732 | CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布 |
 | C731 | CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接 |
@@ -661,6 +662,16 @@
 # 更新记录
 
 ## 未发布
+
+### C734 · CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验
+
+逐项处理 fork PR #2 第十九轮全量审查（review `6382187735`，commit `d8b49c1`；1 Architecture context + 多组 Major/Minor/Nitpick），并新增 `test/coderabbit-r19-fixes.test.mjs` 回归：
+
+- **引擎/回放**：待补历史期间首个真实 `step/end` 边界以 `historyBoundary` 最小信息（类型/seq/可选 turn）随图持久化并在重启重放时恢复，旧工具边仍指向该边界；`replaySkipped` 按证据坐标/真实裁决区分已结算边与缺结果边，真实结果边保留在 `stepEdges` 而不再登记 pending；delta 恢复后的补历史优先本地日志、不可用再回退宿主快照；扫描不完整（即使已有日志候选）也计入失败重试额度；离线补折候选须覆盖整个欠账区间，仅前缀候选会继续找完整副本并强制 `partial` 保留欠账。
+- **持久化/恢复**：缺失基线但有不完整标记时返回不完整状态并登记保护；清理 `.history-incomplete` 标记失败时持久化 `pendingCleanup` 待办并保留基线成功回执，重载后校验基线哈希安全重试删除。
+- **YAML/preset/UI**：`foreignPresets` 仅接受顶层或顶层宿主补丁 `- insert:` 直接子项（支持可变缩进且遇兄弟键正确结束），`disabled` 解析同行与下一缩进布尔并聚类不确定状态，块标量 `&`/`*` 只认节点属性位置；`parseEngineBlock` 保留原键引号形态并把节点属性行判为 `configError`；根序列独占 `-` 的 `id`、`foreignPresets:` 下一缩进标量续行与同 preset 后置声明覆盖/重置语义统一；物理目标隔离覆盖 live/pending/meta 全目标，暂存失败不泄漏临时正文。
+- **安全/脚本/文档**：home 补丁锁增加 verified 标记与 claim 顺序校验，`readProfile`/`readHome` 仅 ENOENT 视为空；`doctor` C94 独立追踪每个 ID 的 `disabled` 状态并传入真实 profile，机器级层报告自愈请求冲突；`install` 按 realpath 跨批次去重；`verify-install` 以区间并集与端点开闭校验 `engines.dsh`/peer 口径一致；`apply-pending-preset --home` 缺失/非法值提前 exit 2；同步发布说明直接编辑配置的首个生效来源规则与 facts-prompt 路径不补造坐标规则。
+- **测试**：更新 R18 顶层 insert 夹具、R14 快照探针、AX06 指令指纹、R14-06 URL 括号续扫、verify-install 精确钉死口径双红；全量测试 **2763 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C733 · CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化
 

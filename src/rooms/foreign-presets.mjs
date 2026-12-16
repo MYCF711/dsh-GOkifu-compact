@@ -121,28 +121,64 @@ export function extractPresetBlocks(text) {
   // comment/blank/scalar 正文都标记为 skip；它们既不触发新条目，也不结束当前块。
   const tracker = createBlockScalarTracker();
   const skip = lines.map((line) => tracker.skipLine(line));
-  // 只接受真正属于补丁条目的 preset：顶层序列条目（列 0），或任意缩进下 `insert:` 序列的**直接子项**。
-  // C733（Round18 M4）：宿主 bundle 常见 `plugins:` 下的 `  - insert:`，其子项列是 6 格而不是 4 格；
-  // 所以不能写死“父行必须列 0/子项固定四格”，而要找当前项的最近缩进祖先判断它是否就是 insert 值。
-  // 普通插件 config 列表里缩进的 `- id: preset-example` 最近祖先仍是 config/plugins，仍不会被提升到机器层。
-  const isAllowedEntry = (index, indent) => {
-    if (indent === 0) return true;
-    for (let j = index - 1; j >= 0; j -= 1) {
-      if (skip[j]) continue;
-      const raw = lines[j];
-      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
-      const lead = trimStartLength(raw);
-      if (lead >= indent) continue;
-      const content = raw.slice(lead).trim();
-      return /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(content);
+  // 只接受真正属于补丁条目的 preset：顶层序列条目（列 0），或**顶层**宿主补丁操作
+  // `- insert:`（含 `-\n  insert:` 写法）的直接子项。普通插件 config/plugins 里嵌套的
+  // `- insert:` 只是插件配置示例，不是宿主插入操作，绝不能提升到机器级 patch。
+  const allowedInsertChildren = new Set();
+  const isSignificant = (idx) => !skip[idx] && lines[idx].trim() !== "" && !lines[idx].trim().startsWith("#");
+  const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!isSignificant(i)) continue;
+    const raw = lines[i];
+    const lead = trimStartLength(raw);
+    if (lead !== 0 || !/^-\s/.test(raw)) continue;
+    let opEnd = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!isSignificant(j)) continue;
+      if (trimStartLength(lines[j]) === 0) { opEnd = j; break; }
     }
-    return false;
-  };
+    const rest = raw.replace(/^-[ \t]*/, "").trim();
+    let insertKeyIndent = null;
+    let searchFrom = i + 1;
+    if (INSERT_KEY_RE.test(rest)) {
+      insertKeyIndent = 0;
+    } else if (/^-\s*(?:#.*)?$/.test(raw.trim())) {
+      let mapIndent = null;
+      for (let j = i + 1; j < opEnd; j += 1) {
+        if (!isSignificant(j)) continue;
+        const lineLead = trimStartLength(lines[j]);
+        if (lineLead === 0) break;
+        if (mapIndent === null) mapIndent = lineLead;
+        if (lineLead === mapIndent && INSERT_KEY_RE.test(lines[j].slice(lineLead).trim())) {
+          insertKeyIndent = mapIndent;
+          searchFrom = j + 1;
+          break;
+        }
+      }
+    }
+    if (insertKeyIndent === null) continue;
+    let childIndent = null;
+    for (let j = searchFrom; j < opEnd; j += 1) {
+      if (!isSignificant(j)) continue;
+      const lineLead = trimStartLength(lines[j]);
+      const content = lines[j].slice(lineLead);
+      if (lineLead <= insertKeyIndent) break;
+      if (!/^-\s/.test(content)) {
+        // 兄弟键（例如同一顶层补丁操作的 config:）缩进不大于子序列项时，insert 的直接子项已结束；
+        // 不能把兄弟配置里更深的示例列表误当成 insert 直接子项。
+        if (childIndent === null || lineLead <= childIndent) break;
+        continue;
+      }
+      if (childIndent === null) childIndent = lineLead;
+      if (lineLead < childIndent) break;
+      if (lineLead === childIndent) allowedInsertChildren.add(j);
+    }
+  }
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
     const parsed = parsePresetEntryLine(lines[i]);
     if (parsed === null) continue;
-    if (!isAllowedEntry(i, parsed.indent)) continue;
+    if (parsed.indent !== 0 && !allowedInsertChildren.has(i)) continue;
     const indent = parsed.indent;
     let j = i + 1;
     for (; j < lines.length; j += 1) {
@@ -357,13 +393,15 @@ export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idInde
   return false;
 }
 
-function directDisabledValue(blockText, idIndent = 0, keyIndent = idIndent + 2) {
+/** 读取 preset 块的直接 disabled 布尔值；支持同行与下一缩进标量。无法确认时返回 uncertain=true。 */
+export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent + 2) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
   const skip = lines.map((line) => scalars.skipLine(line));
   const contentLines = lines.slice(1);
   const fieldIndent = keyIndent;
   let disabled = null;
+  let uncertain = false;
   for (let i = 0; i < contentLines.length; i += 1) {
     const raw = contentLines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
@@ -373,12 +411,37 @@ function directDisabledValue(blockText, idIndent = 0, keyIndent = idIndent + 2) 
     if (lead !== fieldIndent) continue;
     const entry = directMappingEntry(content);
     if (entry === null || entry.key !== "disabled") continue;
-    let value = stripYamlComment(entry.rest).trim().toLowerCase();
+    let value = stripYamlComment(entry.rest).trim();
+    if (value === "" || value.startsWith("#")) {
+      // YAML 允许值写在后续缩进行（`disabled:\n    true`）；只接受更深缩进的第一个标量行。
+      let nextValue = null;
+      for (let j = i + 2; j < lines.length; j += 1) {
+        const next = lines[j];
+        if (next.trim() === "") continue;
+        const nextLead = trimStartLength(next);
+        const nextContent = next.slice(nextLead);
+        if (nextContent.startsWith("#")) continue;
+        if (nextLead > fieldIndent && !isBlockScalarHeader(nextContent)) nextValue = nextContent.trim();
+        break;
+      }
+      if (nextValue === null) {
+        disabled = null;
+        uncertain = false;
+        continue;
+      }
+      value = nextValue;
+    }
+    value = stripYamlComment(value).trim().toLowerCase();
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1).trim().toLowerCase();
-    if (value === "true") disabled = true;
-    else if (value === "false") disabled = false;
+    if (value === "true") { disabled = true; uncertain = false; }
+    else if (value === "false") { disabled = false; uncertain = false; }
+    else { disabled = null; uncertain = true; }
   }
-  return disabled;
+  return { value: disabled, uncertain };
+}
+
+function directDisabledValue(blockText, idIndent = 0, keyIndent = idIndent + 2) {
+  return directDisabledInfo(blockText, idIndent, keyIndent).value;
 }
 
 function hasDirectDisabledTrue(blockText, idIndent = 0, keyIndent = idIndent + 2) {
@@ -410,8 +473,11 @@ function directFieldNodes(lines, fieldIndent) {
       }
       // 尾部空行留给下一个字段，避免吞掉格式空行。
       while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
-    } else if (/^\s*[\[{|>&!*]/.test(entry.rest) && directMappingEntry(content.split(/:/)[0] + ":") !== null) {
-      // 多行 flow 集合/后续属性：缩进更深的续行并入当前字段。
+    } else if (
+      (/^\s*[\[{|>&!*]/.test(entry.rest) || entry.rest.trim() === "" || entry.rest.trim().startsWith("#")) &&
+      directMappingEntry(content.split(/:/)[0] + ":") !== null
+    ) {
+      // 多行 flow 集合/后续属性/下一行标量（如 `disabled:\n    true`）：缩进更深的续行并入当前字段。
       while (end < lines.length) {
         const next = lines[end];
         if (next.trim() === "") { end += 1; continue; }
@@ -558,14 +624,19 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
         if (official.has(block.id)) continue;
         const native = hasNativeCompaction(block.text);
         const hasConfig = hasDirectConfigField(block.text, block.indent, block.keyIndent);
-        const disabledValue = directDisabledValue(block.text, block.indent, block.keyIndent);
+        const disabledInfo = directDisabledInfo(block.text, block.indent, block.keyIndent);
+        const disabledValue = disabledInfo.value;
         const disabledTrue = disabledValue === true;
+        if (disabledInfo.uncertain) {
+          // 状态未知的 preset 不能当作可接管候选，同时让扫描明确报不完整。
+          noteError(`无法确认 ${name} 中 preset ${block.id} 的 disabled 状态（第 ${block.indent + 1} 缩进块）`);
+        }
         let source = null;
-        if (native) {
+        if (native && !disabledInfo.uncertain) {
           source = { pkg: name, file, id: block.id, indent: block.indent, keyIndent: block.keyIndent, text: block.text };
           out.push(source);
         }
-        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue, disabledValue, text: block.text, indent: block.indent, keyIndent: block.keyIndent });
+        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue, disabledValue, disabledUncertain: disabledInfo.uncertain === true, text: block.text, indent: block.indent, keyIndent: block.keyIndent });
       }
     }
   };

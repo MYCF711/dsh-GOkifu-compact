@@ -355,15 +355,6 @@ export function rangeLowerBound(range) {
   return rangeLowerBoundInfo(range)?.version ?? null;
 }
 
-/** 下界边界本身是否被某个范围接纳（排他下界按「紧邻其上的版本」检查）。 */
-function lowerBoundAcceptedByRange(lowerBound, range) {
-  if (lowerBound.inclusive) return satisfies(lowerBound.version, range);
-  // 排他下界本身不被接纳；检查其紧邻后继，并复用公开 satisfies 以免漏掉预发布比较子规则。
-  const parsed = parseVersion(lowerBound.version);
-  if (parsed === null) return false;
-  return satisfies(versionSuccessor(parsed), range, { includePrerelease: true });
-}
-
 /**
  * 当前宿主 DSH 版本：显式入参 → 环境变量 → `<DSH_HOME>/dsh-runtimes/<*>/runtime.json` 的 `desktopVersion`
  * （与在跑宿主同一来源）。全部拿不到时返回 null，调用方降级为「只判范围形态」而不是假绿。
@@ -396,6 +387,83 @@ export function resolveHostDshVersion(options = {}) {
  * @param {{hostVersion?:string|null}} [options]
  * @returns {{ok:boolean, hostVersion:string|null, peersMissing:string[], rangeProblems:string[], enginesProblems:string[], metadataWarnings:string[], enginesDetail:string}}
  */
+/** 把解析后的 clause 视作版本区间并检查 inner 是否被 outer 完全包含（含端点开闭）。 */
+function clauseInterval(clause) {
+  return {
+    lower: clause.lower,
+    lowerInclusive: clause.lower === null ? false : clause.lowerInclusive,
+    upper: clause.upper,
+    upperInclusive: clause.upper === null ? false : clause.upperInclusive,
+  };
+}
+
+function compareLowerPoints(a, aInc, b, bInc) {
+  if (a === null && b === null) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  const c = compareVersion(a, b);
+  if (c !== 0) return c;
+  // 同一个版本点：包含端点的一侧起点更早。
+  if (aInc === bInc) return 0;
+  return aInc ? -1 : 1;
+}
+
+function mergeClauseIntervals(intervals) {
+  const sorted = [...intervals].sort((a, b) => compareLowerPoints(a.lower, a.lowerInclusive, b.lower, b.lowerInclusive));
+  const merged = [];
+  for (const item of sorted) {
+    if (merged.length === 0) { merged.push({ ...item }); continue; }
+    const cur = merged[merged.length - 1];
+    let connected = false;
+    if (cur.upper === null || item.lower === null) connected = true;
+    else {
+      const c = compareVersion(item.lower, cur.upper);
+      connected = c < 0 || (c === 0 && (cur.upperInclusive || item.lowerInclusive));
+    }
+    if (!connected) { merged.push({ ...item }); continue; }
+    if (cur.upper === null) continue;
+    if (item.upper === null) {
+      cur.upper = null;
+      cur.upperInclusive = false;
+      continue;
+    }
+    const c = compareVersion(item.upper, cur.upper);
+    if (c > 0) {
+      cur.upper = item.upper;
+      cur.upperInclusive = item.upperInclusive;
+    } else if (c === 0) {
+      cur.upperInclusive = cur.upperInclusive || item.upperInclusive;
+    }
+  }
+  return merged;
+}
+
+function intervalCoversClause(outer, inner) {
+  // 下界：outer 的起点必须不晚于 inner 的起点；同点且 inner 要求包含而 outer 排他则不覆盖。
+  if (inner.lower === null) {
+    if (outer.lower !== null) return false;
+  } else if (outer.lower !== null) {
+    const c = compareVersion(outer.lower, inner.lower);
+    if (c > 0) return false;
+    if (c === 0 && inner.lowerInclusive && !outer.lowerInclusive) return false;
+  }
+  // 上界：outer 的终点必须不早于 inner 的终点；同点且 inner 要求包含而 outer 排他则不覆盖。
+  if (inner.upper === null) {
+    if (outer.upper !== null) return false;
+  } else if (outer.upper !== null) {
+    const c = compareVersion(outer.upper, inner.upper);
+    if (c < 0) return false;
+    if (c === 0 && inner.upperInclusive && !outer.upperInclusive) return false;
+  }
+  return true;
+}
+
+function clauseLabel(clause) {
+  const lower = clause.lower === null ? "(-∞" : `${clause.lowerInclusive ? "[" : "("}${clause.lower}`;
+  const upper = clause.upper === null ? "+∞)" : `${clause.upper}${clause.upperInclusive ? "]" : ")"}`;
+  return `${lower}, ${upper}`;
+}
+
 export function evaluateManifest(manifest, options = {}) {
   const hostVersion = options.hostVersion ?? null;
   const peers = manifest?.peerDependencies ?? {};
@@ -435,11 +503,20 @@ export function evaluateManifest(manifest, options = {}) {
     if (rangeIsUnsatisfiable(engineRange)) enginesProblems.push(`engines.dsh=${engineRange} 是不可满足的空范围`);
     else if (lower === null) enginesProblems.push(`engines.dsh=${engineRange} 不是本判定支持的范围写法`);
     else {
-      const lowerLabel = `${lower.inclusive ? "" : ">"}${lower.version}`;
+      const engineClauses = (parseRange(engineRange) ?? []).filter((clause) => !clauseIsEmpty(clause)).map(clauseInterval);
       for (const name of DSH_PEERS) {
         const range = peers[name];
         if (typeof range !== "string" || rangeLowerBoundInfo(range) === null) continue;
-        if (!lowerBoundAcceptedByRange(lower, range)) enginesProblems.push(`engines.dsh 下界 ${lowerLabel} 不在 ${name}=${range} 内（两处闸门口径不一致）`);
+        const peerClauses = parseRange(range)?.filter((clause) => !clauseIsEmpty(clause)).map(clauseInterval) ?? [];
+        const mergedPeer = mergeClauseIntervals(peerClauses);
+        // 检查 engines.dsh 的每个非空分段都被 peer 范围的并集覆盖（不能只看下界；多段并集/少一段都要正确）。
+        for (const engineInterval of engineClauses) {
+          if (!mergedPeer.some((outer) => intervalCoversClause(outer, engineInterval))) {
+            enginesProblems.push(
+              `engines.dsh 分段 ${clauseLabel(engineInterval)} 未被 ${name}=${range} 的范围并集覆盖（两处闸门口径不一致）`,
+            );
+          }
+        }
       }
     }
     if (hostVersion !== null) {

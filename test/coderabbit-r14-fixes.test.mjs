@@ -217,7 +217,7 @@ tests["R14-05 historyOrphans：只落最小结算证据、fromJSON 清洗旧事�
         role: "tool",
         toolCallId: "c1",
         source: { kind: "tool", callId: "c1" },
-        content: [{ type: "text", text: "FAILED\n" + "B".repeat(500) + "_TAIL_SECRET_SHOULD_NOT_BE_STORED\n[exit code: 1]" }],
+        content: [{ type: "text", text: "_HEAD_SECRET_SHOULD_NOT_BE_STORED\nFAILED\n" + "B".repeat(500) + "_TAIL_SECRET_SHOULD_NOT_BE_STORED\n[exit code: 1]" }],
         isError: true,
       },
     },
@@ -229,9 +229,13 @@ tests["R14-05 historyOrphans：只落最小结算证据、fromJSON 清洗旧事�
   const evidenceJson = JSON.stringify(evidence);
   t.eq(evidence.event, undefined, "证据对象不得含原始 event");
   t.eq(evidence.message, undefined, "证据对象不得含原始 message");
+  t.eq(evidenceJson.includes("_HEAD_SECRET_SHOULD_NOT_BE_STORED"), false, "证据只留长度受限摘要，不得在截断后保存工具输出开头正文");
   t.eq(evidenceJson.includes("_TAIL_SECRET_SHOULD_NOT_BE_STORED"), false, "证据只留长度受限摘要，不得保存完整工具输出正文");
   t.eq(evidenceJson.includes("content"), false, "证据不得包含消息 content 结构");
-  t.eq((evidence.verdicts.shell?.errorSnippet ?? "").length <= 400, true, "错误摘要最多 400 字符");
+  for (const [kind, verdict] of Object.entries(evidence.verdicts ?? {})) {
+    t.eq(verdict?.errorSnippet ?? "", "", `${kind} verdict 的 errorSnippet 必须为空（不能把截断正文当错误摘要保存）`);
+  }
+  t.ok((evidence.verdicts.shell?.errorSnippet ?? "").length <= 400, "错误摘要最多 400 字符");
   t.ok(evidence.verdicts.shell?.result === "failure", "按工具类别预计算 shell 失败结论");
 
   g.historyOrphans = [
@@ -347,17 +351,22 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
       t.eq(JSON.stringify(userSeqs()), JSON.stringify([10]), "当前事件未重复");
 
       failDelta = false;
-      await ctx2.emitRaw("session/event", { id: sid, seq: 12 }, {
+      const session2 = { id: sid, seq: 12, snapshotEvents: () => { snapshotCalls += 1; throw new Error("snapshot should not be called after delta recovery"); } };
+      await ctx2.emitRaw("session/event", session2, {
         type: "user/message",
         seq: 11,
         data: { id: "u11", role: "user", content: [{ type: "text", text: "恢复后的新事件" }], source: { kind: "prompt", rpcId: "r11" } },
       });
       const g2 = engine.graphs.get(sid);
+      const st2 = engine.runtime.get(sid);
       const seqs = Object.values(g2.nodes).filter((n) => n.kind === "user").map((n) => n.seq).sort((a, b) => a - b);
+      t.eq(JSON.stringify(seqs), JSON.stringify([2, 6, 10, 11]), "恢复后用户 seq 完整且恰为 [2,6,10,11]");
       t.eq(new Set(seqs).size, seqs.length, `恢复后同一 seq 不得出现重复用户节点：${JSON.stringify(seqs)}`);
       t.eq(seqs.filter((s) => s === 2).length, 1, "delta 中 seq2 与回放/合并结果只保留一份");
       t.eq(seqs.includes(11), true, "恢复后的当前事件正常落账");
-      t.eq(snapshotCalls, 0, "恢复后也不应回头调用宿主快照");
+      t.eq(g2.historyPending ?? 0, 0, "恢复后 historyPending 已清除");
+      t.eq(st2?.rehydratePending, false, "恢复后运行态不再待补");
+      t.eq(snapshotCalls, 0, "恢复后也不应回头调用宿主快照（第二次事件带探针）");
       for (const timer of engine.flushTimers.values()) clearTimeout(timer);
     } finally {
       nodeFs.readFileSync = originalRead;

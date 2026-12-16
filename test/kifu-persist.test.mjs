@@ -921,5 +921,46 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     t.eq(clean.ok, true, "完整 G2 tree 写成功");
     t.eq(nodeFs.existsSync(keep1), false, "完整 G2 仍应按自己的图正常清理多余节点文档");
     t.eq(nodeFs.existsSync(keep2), false, "完整 G2 稳态清理正常");
+
+    // 可写但仍标历史不完整的图：首次 tree 写与稳态 tree 写两条 pruneStaleNodeDocs 路径都必须保留多余文档。
+    const p3 = sessionPaths(root, "s3");
+    nodeFs.mkdirSync(p3.dir, { recursive: true });
+    nodeFs.writeFileSync(p3.graphFile, JSON.stringify(buildGraph("s3"), null, 1), "utf8");
+    nodeFs.writeFileSync(p3.deltaFile, "", "utf8");
+    nodeFs.writeFileSync(p3.historyIncompleteFile, JSON.stringify({ version: 1 }), "utf8");
+    const store3 = createPersistStore({ port: createFsPort(), root });
+    const loaded3 = store3.load({ id: "s3", cwd: "D:/tmp/proj" });
+    t.eq(loaded3.incomplete, true, "带 .history-incomplete 标记的图加载为历史不完整（但仍允许写盘）");
+    const nodesDir3 = p3.nodesDir;
+    nodeFs.mkdirSync(nodesDir3, { recursive: true });
+    const stableDocA = nodePath.join(nodesDir3, "n901.md");
+    nodeFs.writeFileSync(stableDocA, "首次 tree 写必须保留的旧节点文档\n", "utf8");
+    const firstIncomplete = store3.flush({ id: "s3", cwd: "D:/tmp/proj" }, loaded3.graph, { tree: true });
+    t.eq(firstIncomplete.ok, true, "历史不完整图首次 tree 写可正常落盘");
+    t.eq(nodeFs.existsSync(stableDocA), true, "首次 tree 写不得按历史不完整图删除多余节点文档");
+    const stableDocB = nodePath.join(nodesDir3, "n902.md");
+    nodeFs.writeFileSync(stableDocB, "稳态 tree 写必须保留的旧节点文档\n", "utf8");
+    const steadyIncomplete = store3.flush({ id: "s3", cwd: "D:/tmp/proj" }, loaded3.graph, { tree: true });
+    t.eq(steadyIncomplete.ok, true, "历史不完整图稳态 tree 写可正常落盘");
+    t.eq(nodeFs.existsSync(stableDocA), true, "稳态 tree 写仍保留旧文档 A");
+    t.eq(nodeFs.existsSync(stableDocB), true, "稳态 tree 写不得按历史不完整图删除多余节点文档");
+
+    // 对照：完整图在相同 tree 写路径下必须真的清理这些多余文档。
+    const p4 = sessionPaths(root, "s4");
+    nodeFs.mkdirSync(p4.dir, { recursive: true });
+    nodeFs.writeFileSync(p4.graphFile, JSON.stringify(buildGraph("s4"), null, 1), "utf8");
+    nodeFs.writeFileSync(p4.deltaFile, "", "utf8");
+    const store4 = createPersistStore({ port: createFsPort(), root });
+    const loaded4 = store4.load({ id: "s4", cwd: "D:/tmp/proj" });
+    t.eq(loaded4.incomplete, false, "无标记完整图加载为完整图");
+    nodeFs.mkdirSync(p4.nodesDir, { recursive: true });
+    const controlDocA = nodePath.join(p4.nodesDir, "n901.md");
+    const controlDocB = nodePath.join(p4.nodesDir, "n902.md");
+    nodeFs.writeFileSync(controlDocA, "完整图应清理的旧文档 A\n", "utf8");
+    nodeFs.writeFileSync(controlDocB, "完整图应清理的旧文档 B\n", "utf8");
+    const cleanControl = store4.flush({ id: "s4", cwd: "D:/tmp/proj" }, loaded4.graph, { tree: true });
+    t.eq(cleanControl.ok, true, "完整图对照 tree 写成功");
+    t.eq(nodeFs.existsSync(controlDocA), false, "完整图首次/稳态 tree 写对照清理多余文档 A");
+    t.eq(nodeFs.existsSync(controlDocB), false, "完整图首次/稳态 tree 写对照清理多余文档 B");
   });
 };

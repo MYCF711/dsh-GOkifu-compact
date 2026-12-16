@@ -563,6 +563,22 @@ export function normalizeHistoryPending(raw) {
   return null;
 }
 
+/** 清洗待补历史期间首个真实 step/end 边界的最小持久化形态（只留事件类型、seq 与可选 turn）。 */
+export function normalizeHistoryBoundary(raw) {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.type !== undefined && raw.type !== "step/end") return null;
+  const rawSeq = raw.seq;
+  let seq;
+  if (typeof rawSeq === "number") seq = rawSeq;
+  else if (typeof rawSeq === "string" && /^\d+$/.test(rawSeq.trim())) seq = Number(rawSeq.trim());
+  else return null;
+  if (!Number.isSafeInteger(seq) || seq <= 0) return null;
+  const rawTurn = raw.turn !== undefined ? raw.turn : raw.data?.turn;
+  const out = { type: "step/end", seq };
+  if (typeof rawTurn === "number" && Number.isFinite(rawTurn)) out.turn = rawTurn;
+  return out;
+}
+
 /** 清洗落盘的孤立工具结果：只接受最小结算证据，丢弃旧版完整事件/未知字段。 */
 function sanitizeHistoryOrphans(raw) {
   if (!Array.isArray(raw)) return [];
@@ -625,6 +641,11 @@ export function fromJSON(text, { heal = false } = {}) {
     const clean = sanitizeHistoryOrphans(obj.historyOrphans);
     if (clean.length > 0) obj.historyOrphans = clean;
     else delete obj.historyOrphans;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "historyBoundary")) {
+    const clean = normalizeHistoryBoundary(obj.historyBoundary);
+    if (clean !== null) obj.historyBoundary = clean;
+    else delete obj.historyBoundary;
   }
   // ★ P0 历史数据修复：v1.3.4 及以前，keeper 把 worldstate.hash() 返回的
   //   { hash, mode, files } 对象直接写进了节点字段。这里在加载边界统一收敛成字符串，
@@ -1522,6 +1543,9 @@ export function deltaFromDirty(g, dirty = peekDirty(g)) {
       ...(normalizeHistoryPending(g.historyPending) !== null
         ? { historyPending: normalizeHistoryPending(g.historyPending) }
         : {}),
+      ...(normalizeHistoryBoundary(g.historyBoundary) !== null
+        ? { historyBoundary: normalizeHistoryBoundary(g.historyBoundary) }
+        : {}),
     },
   };
 }
@@ -1548,6 +1572,13 @@ export function applyDelta(g, delta, { heal = false } = {}) {
       const pending = normalizeHistoryPending(s.historyPending);
       if (pending !== null) g.historyPending = pending;
       // 缺失/非法类型保留旧值，不抛错，也不调用不可信对象的转换钩子。
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(s, "historyBoundary")) {
+    if (s.historyBoundary === null) delete g.historyBoundary;
+    else {
+      const boundary = normalizeHistoryBoundary(s.historyBoundary);
+      if (boundary !== null) g.historyBoundary = boundary;
     }
   }
   for (const id of delta.orderDrop ?? []) {

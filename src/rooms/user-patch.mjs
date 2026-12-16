@@ -22,7 +22,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { isSafeProfileName } from "./profile-io.mjs";
-import { createBlockScalarTracker, findCompactionPluginMembers, hasExternalAnchorReference } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, findCompactionPluginMembers, hasExternalAnchorReference, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -221,22 +221,62 @@ export function stripManagedSection(homeText) {
   return text.slice(0, at).replace(/\s+$/, "");
 }
 
+/** 识别行尾 keep-chomp 块标量（`|+` / `>+` 等）覆盖的尾部行；这些行属于标量正文，不能当分隔符裁掉。 */
+function protectedKeepScalarLines(lines) {
+  const protectedLine = new Array(lines.length).fill(false);
+  const tracker = createBlockScalarTracker();
+  let activeKeep = false;
+  const headerKeeps = (content) => {
+    const m = /(?:^|[\s:])([|>][+\-0-9]*)\s*(?:#.*)?$/.exec(content.trim());
+    return m !== null && m[1].includes("+");
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trim = line.trim();
+    const lead = line.length - line.trimStart().length;
+    const content = line.slice(lead);
+    const kind = tracker.skipLineKind(line);
+    const isPropertyHeader = kind.blockScalar && kind.propertyLine === true && isBlockScalarHeader(content);
+    if (activeKeep) {
+      if (trim === "") {
+        protectedLine[i] = true;
+        continue;
+      }
+      if (kind.blockScalar) {
+        if (isPropertyHeader) {
+          activeKeep = headerKeeps(content);
+        } else {
+          protectedLine[i] = true;
+        }
+        continue;
+      }
+      activeKeep = false;
+    }
+    if (isPropertyHeader) activeKeep = headerKeeps(content);
+  }
+  return protectedLine;
+}
+
 /** 从 home 层现有文本里读出外来覆盖子段（doctor 漂移检查要用同一份写入计划，不能漏掉这些行）。 */
 function rowsInSection(text, marker, stopMarker = null) {
   const src = String(text ?? "");
   const at = findTopLevelMarkerOffset(src, new Set([marker]));
   if (at < 0) return [];
-  let body = src.slice(at + marker.length).replace(/^\r?\n/, "");
+  let body = src.slice(at + marker.length).replace(/^\r?\n/, "").replace(/\r\n/g, "\n");
   if (stopMarker !== null) {
     const stop = findTopLevelMarkerOffset(body, new Set([stopMarker]));
     if (stop >= 0) body = body.slice(0, stop);
   }
+  // 段尾结构换行由写入端统一补回；去掉它才能正确数出 |+ 标量自己的尾部空行。
+  if (body.endsWith("\n")) body = body.slice(0, -1);
   const rows = [];
   for (const block of splitTopLevelBlocks(body).blocks) {
     const id = parsePresetRowId(block.lines[0] ?? "");
     if (id === null) continue;
-    const lines = [...block.lines];
-    while (lines.length > 0 && (lines[lines.length - 1].trim() === "" || lines[lines.length - 1].startsWith("#"))) lines.pop();
+    const protectedLine = protectedKeepScalarLines(block.lines);
+    let end = block.lines.length;
+    while (end > 0 && !protectedLine[end - 1] && (block.lines[end - 1].trim() === "" || block.lines[end - 1].startsWith("#"))) end -= 1;
+    const lines = block.lines.slice(0, end);
     if (lines.length > 0) rows.push({ id, text: lines.join(String.fromCharCode(10)) });
   }
   return rows;
@@ -500,20 +540,34 @@ export function acquireHomePatchLock(homePatch) {
   // 死亡/空文件则清掉；本版不再创建该单文件锁。
   const legacyLockPath = `${homePatch}.lock-gokifu`;
   const claimPrefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+  // verify 成功到 rename 完成之间登记唯一 verified 标记：后来者即使 OS 时间戳粒度相同/
+  // inode 倒置把自己排在前面，也不能绕过已通过 verify 的持有者同时提交。
+  const verifiedPath = `${homePatch}.lock-gokifu.verified`;
   const claimDir = nodePath.dirname(homePatch);
   const nonce = Math.floor(Math.random() * 0x7fffffff).toString(16);
   let claimPath = null;
   let claimToken = null;
   let claimTs = 0;
+  let ownVerified = false;
   const release = () => {
     if (claimPath === null) return;
+    const token = claimToken;
+    const hadVerified = ownVerified;
     try {
       nodeFs.unlinkSync(claimPath);
     } catch {
       /* 清理自己的唯一 claim 失败不改变写入结果；死进程 claim 由下一位按 pid 回收 */
     }
+    if (hadVerified) {
+      try {
+        if (readLock(verifiedPath) === token) nodeFs.unlinkSync(verifiedPath);
+      } catch {
+        /* 清理自己的 verified 标记失败由下一位按持有者活性回收 */
+      }
+    }
     claimPath = null;
     claimToken = null;
+    ownVerified = false;
   };
   const fail = (result) => {
     release();
@@ -639,6 +693,39 @@ export function acquireHomePatchLock(homePatch) {
     sleep(25);
   }
   if (!locked) return fail({ reason: "lock-timeout" });
+  const writeVerifiedMarker = () => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let fd = null;
+      try {
+        fd = nodeFs.openSync(verifiedPath, "wx");
+        ownVerified = true;
+        try {
+          nodeFs.writeFileSync(fd, claimToken, "utf8");
+          nodeFs.closeSync(fd);
+        } catch (error) {
+          try { nodeFs.closeSync(fd); } catch { /* ignore */ }
+          try { nodeFs.unlinkSync(verifiedPath); } catch { /* ignore */ }
+          ownVerified = false;
+          return { ok: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
+        }
+        return { ok: true };
+      } catch (error) {
+        if (error?.code !== "EEXIST") return { ok: false, reason: "lock-read-error", detail: String(error?.message ?? error) };
+        const existing = readLock(verifiedPath);
+        if (existing === claimToken) {
+          ownVerified = true;
+          return { ok: true };
+        }
+        const ownerPid = Number(String(existing ?? "").split(":")[0]);
+        if (existing !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) {
+          return { ok: false, reason: "lock-lost", detail: "另一持有者已通过 verify，等待其提交并释放锁" };
+        }
+        // 先前持有者已死或标记损坏：回收后重试一次独占创建。
+        try { nodeFs.unlinkSync(verifiedPath); } catch { /* 另一位回收者已清理 */ }
+      }
+    }
+    return { ok: false, reason: "lock-lost", detail: "无法登记 verified 标记" };
+  };
   const verify = () => {
     if (claimPath === null) return { ok: false, reason: "lock-lost" };
     if (readLock(claimPath) !== claimToken) return { ok: false, reason: "lock-lost" };
@@ -646,7 +733,7 @@ export function acquireHomePatchLock(homePatch) {
     if (listed.error !== null) return { ok: false, reason: "lock-read-error", detail: listed.error };
     const ownName = nodePath.basename(claimPath);
     if (listed.claims.length === 0 || listed.claims[0].name !== ownName) return { ok: false, reason: "lock-lost" };
-    return { ok: true };
+    return writeVerifiedMarker();
   };
   return { ok: true, verify, release };
 }
@@ -710,10 +797,26 @@ export function healHomePatch({
     detail: `自愈托管段归属其它 profile，当前 profile=${profile} 请求登记的行未写入：${(plan?.selfRequestRejectedIds ?? []).join(", ")}`,
   });
   const conflictResult = (plan, resolutionError) => {
+    const foreign = plan?.foreignConflict || plan?.foreignRequestConflict ? foreignNotice(plan) : null;
+    const self = plan?.selfRequestConflict ? selfConflictNotice(plan) : null;
     let result;
-    if (plan?.foreignConflict || plan?.foreignRequestConflict) result = foreignNotice(plan);
-    else if (plan?.selfRequestConflict) result = selfConflictNotice(plan);
-    else result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
+    if (foreign !== null && self !== null) {
+      result = {
+        ...foreign,
+        ...self,
+        reason: foreign.reason,
+        detail: `${foreign.detail}；${self.detail}`,
+        foreignNotice: foreign.detail,
+        selfNotice: self.detail,
+        selfConflictNotice: self.detail,
+      };
+    } else if (foreign !== null) {
+      result = { ...foreign, foreignNotice: foreign.detail };
+    } else if (self !== null) {
+      result = { ...self, selfNotice: self.detail, selfConflictNotice: self.detail };
+    } else {
+      result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
+    }
     if (resolutionError) result.warning = resolutionError;
     return result;
   };
@@ -729,8 +832,16 @@ export function healHomePatch({
     }
     const verifyLease = lock.verify;
 
-    const readProfile = () => (nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "");
-    const readHome = () => (nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "");
+    const readTextOrMissing = (file) => {
+      try {
+        return nodeFs.readFileSync(file, "utf8");
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "";
+        throw error;
+      }
+    };
+    const readProfile = () => readTextOrMissing(profilePatch);
+    const readHome = () => readTextOrMissing(homePatch);
     let resolutionError = null;
     const resolveAuth = () => {
       let rows = Array.isArray(foreignRows) ? foreignRows : [];
