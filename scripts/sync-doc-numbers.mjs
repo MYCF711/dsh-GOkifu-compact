@@ -272,8 +272,8 @@ export const TARGETS = Object.freeze([
   {
     file: "docs/knowledge/进度.md",
     what: "现状摘要 · 门禁实测日期",
-    re: /(\*\*当前实测数字\*\*（本轮门禁为 )(\d{4}-\d{2}-\d{2})( 当次输出)/g,
-    want: (m, v) => `${m[1]}${v.passedDate}${m[3]}`,
+    re: /(\*\*当前实测数字\*\*（本轮门禁为 )(\d{4}-\d{2}-\d{2}|未记录)( 当次输出)/g,
+    want: (m, v) => `${m[1]}${v.passedDate === "未记录" ? "未记录" : v.passedDate}${m[3]}`,
   },
   {
     file: "docs/knowledge/进度.md",

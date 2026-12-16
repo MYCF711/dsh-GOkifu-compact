@@ -436,7 +436,7 @@ tests["CR3F-10 UI/profile 与 apply-pending：目录别名共享物理 preset �
     t.ok(checkErr !== null, "apply-pending 复用的隔离检查必须发现别名");
     const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
     const blocked = spawnSync(process.execPath, [script, "--write", "--home", home, "--profile", "desktop"], { encoding: "utf8" });
-    t.eq(blocked.status, 0, `冲突时脚本不崩溃：${blocked.stderr}`);
+    t.ok(blocked.status !== 0, `冲突时脚本必须以非零退出（不能把未应用当成功）：${blocked.stdout}`);
     t.includes(`${blocked.stdout}\n${blocked.stderr}`, "共享同一物理文件", "脚本输出冲突原因");
     t.eq(nodeFs.readFileSync(desktop.file, "utf8"), desktop.text, "冲突时实时文件不变");
     t.eq(nodeFs.existsSync(`${desktop.file}.pending`), true, "冲突时保留 .pending");

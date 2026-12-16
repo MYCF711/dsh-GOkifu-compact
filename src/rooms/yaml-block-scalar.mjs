@@ -122,8 +122,11 @@ export function createBlockScalarTracker() {
             pendingBoundary = null;
             return { skip: true, blockScalar: true };
           }
-          if (blockScalarPropertyParentIndent(content) !== null) {
-            pendingBoundary = pendingKeyIndent;
+          const propertyParent = blockScalarPropertyParentIndent(content);
+          if (propertyParent !== null) {
+            // 当前行自己已有键（`suffix: !!str`）：标量边界必须用该键的列，
+            // 不能用外层父键（如 `config:`）的列，否则同列的 `plugins:` 会被吞进正文。
+            pendingBoundary = lead + propertyParent;
             pendingKeyIndent = null;
             return { skip: true, blockScalar: true };
           }
@@ -265,14 +268,17 @@ export function findCompactionPluginMembers(inputLines) {
     // 序列项本身可以是块标量头（例如 `- suffix: |-2`）：它是结构行而非正文，必须按原始缩进参与
     // 边界判断；正文里的伪造 `- id:` 缩进更深，不会与 seqIndent 相等。
     const first = nextNonBlank(headerIndex + 1);
-    if (first < 0 || leadOf(lines[first]) <= headerIndent) return;
+    if (first < 0) return;
     const seqIndent = leadOf(lines[first]);
+    // YAML 序列既可比键多缩进，也可与键同列；同列时必须是 `-` 项，不能是下一个映射键。
+    if (seqIndent < headerIndent) return;
     if (!lines[first].slice(seqIndent).startsWith("-")) return;
     for (let i = first; i >= 0; ) {
       const raw = lines[i];
       const lead = leadOf(raw);
       if (lead < seqIndent) break;
-      if (lead !== seqIndent || !raw.slice(lead).startsWith("-")) {
+      if (lead === seqIndent && !raw.slice(lead).startsWith("-")) break; // 同列映射键结束本序列
+      if (lead !== seqIndent) {
         i = nextNonBlank(i + 1);
         continue;
       }

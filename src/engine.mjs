@@ -51,7 +51,7 @@ import { createFsPort, createPersistStore, graphRoot, sessionPaths } from "./roo
 import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
-import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage } from "./rooms/offline-fold.mjs";
+import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, collectMessages } from "./rooms/offline-fold.mjs";
 import { findSessionLog, findSessionLogExact, findSessionLogExactCandidates, sessionLogMatchesId, streamSessionEvents, streamSessionEventsFromBuffer, streamSessionReadErrorStats, buildSessionLogIndexDetailed, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
@@ -95,9 +95,16 @@ async function verifyExistingOfflinePreset(presets) {
 async function ensureOfflineSummaryPreset(ctx) {
   let presets = null;
   try {
-    presets = ctx?.agentPresets ?? ctx?.get?.("agentPresets") ?? null;
+    presets = ctx?.agentPresets ?? null;
   } catch {
     presets = null;
+  }
+  if (!presets) {
+    try {
+      presets = ctx?.get?.("agentPresets") ?? null;
+    } catch {
+      presets = null;
+    }
   }
   if (!presets || typeof presets.register !== "function") return null;
   let pending = offlinePresetRegistry.get(presets);
@@ -111,12 +118,10 @@ async function ensureOfflineSummaryPreset(ctx) {
         plugins: [{ id: "offline-tool-guard", name: OFFLINE_GUARD_PLUGIN }],
       }))
       .then(async () => {
-        // 宿主提供 composition 查询时，注册后立即确认该 preset 实际只加载 offline-guard；
-        // 守卫加载/限制失败绝不能带着隐患继续派发子代理（fail-closed）。
-        if (typeof presets.inspectCompositions === "function") {
-          const verified = await verifyExistingOfflinePreset(presets);
-          if (!verified) throw new Error("离线补折 preset 注册后未通过 offline-guard 组合校验");
-        }
+        // 注册后必须立即确认该 preset 实际只加载 offline-guard；宿主缺少组合查询接口时
+        // 无法确认守卫与工具限制已生效，同样拒绝派发子代理（fail-closed）。
+        const verified = await verifyExistingOfflinePreset(presets);
+        if (!verified) throw new Error("离线补折 preset 注册后未通过 offline-guard 组合校验");
         return true;
       })
       .catch(async (error) => {
@@ -1125,16 +1130,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (!(st.callInfo instanceof Map)) st.callInfo = new Map();
         const handoffEdges = [];
         for (const [callId, edgeId] of replayState.pendingEdges ?? []) {
-          if (st.pendingEdges.has(callId) || g.edges?.[edgeId] === undefined) continue;
-          st.pendingEdges.set(callId, edgeId);
-          const callInfo = replayState.callInfo?.get(callId);
-          if (callInfo && !st.callInfo.has(callId)) st.callInfo.set(callId, callInfo);
-          const toolName = replayState.toolNameByCall?.get(callId);
-          if (toolName) {
-            if (!(st.toolNameByCall instanceof Map)) st.toolNameByCall = new Map();
-            if (!st.toolNameByCall.has(callId)) st.toolNameByCall.set(callId, toolName);
+          if (g.edges?.[edgeId] === undefined) continue;
+          // 已结算的边（可能刚由孤立结果结算）不回到 pendingEdges，但仍须留在 stepEdges，
+          // 让随后实时到达的 step/end 给它补上目的节点。
+          if (!st.pendingEdges.has(callId)) {
+            st.pendingEdges.set(callId, edgeId);
+            const callInfo = replayState.callInfo?.get(callId);
+            if (callInfo && !st.callInfo.has(callId)) st.callInfo.set(callId, callInfo);
+            const toolName = replayState.toolNameByCall?.get(callId);
+            if (toolName) {
+              if (!(st.toolNameByCall instanceof Map)) st.toolNameByCall = new Map();
+              if (!st.toolNameByCall.has(callId)) st.toolNameByCall.set(callId, toolName);
+            }
           }
           if (!handoffEdges.includes(edgeId)) handoffEdges.push(edgeId);
+        }
+        for (const edgeId of replayState.stepEdges ?? []) {
+          if (g.edges?.[edgeId] !== undefined && !handoffEdges.includes(edgeId)) handoffEdges.push(edgeId);
         }
         if (handoffEdges.length > 0) {
           const liveStepEdges = Array.isArray(st.stepEdges) ? st.stepEdges : [];
@@ -1233,6 +1245,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (!(Number(g.historyPending) > 0)) return false;
     const entries = Array.isArray(g.historyOrphans) ? [...g.historyOrphans] : [];
     const next = { callId, seq: Number(evidence.seq), verdicts: evidence.verdicts };
+    if (evidence.valueFacts && typeof evidence.valueFacts === "object") next.valueFacts = evidence.valueFacts;
     const idx = entries.findIndex((entry) => entry?.callId === callId);
     if (idx >= 0) entries[idx] = next;
     else entries.push(next);
@@ -1263,7 +1276,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         for (const entry of Array.isArray(g.historyOrphans) ? g.historyOrphans : []) {
           if (typeof entry?.callId !== "string" || entry.callId === "" || !entry.verdicts || typeof entry.verdicts !== "object") continue;
           if (!st.orphanToolResults.has(entry.callId)) {
-            st.orphanToolResults.set(entry.callId, { kind: "evidence", evidence: { callId: entry.callId, seq: Number(entry.seq), verdicts: entry.verdicts } });
+            st.orphanToolResults.set(entry.callId, { kind: "evidence", evidence: { callId: entry.callId, seq: Number(entry.seq), verdicts: entry.verdicts, ...(entry.valueFacts ? { valueFacts: entry.valueFacts } : {}) } });
           }
         }
       }
@@ -1471,7 +1484,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           expectedEventCount = partialCorrupt.eventCount;
           logStream = partialCorrupt.stats;
           lastHeaderState = partialCorrupt.headerState;
-        } else if (chosenLog === null && headerOnlyFallback !== null && !hadUnusableCandidate) {
+        } else if (chosenLog === null && headerOnlyFallback !== null && !hadUnusableCandidate && logScanComplete) {
           chosenLog = headerOnlyFallback.candidate;
           chosenBuffer = null;
           expectedEventCount = 0;
@@ -1546,6 +1559,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         // （包括 0 字节空文件 / 只有匹配文件头且无 seq 事件的日志）、或旧宿主没有历史接口且扫描完整无日志。
         // 部分损坏的日志、读取失败、身份不符、扫描不完整、非空垃圾字节都不能当作空历史。
         const logCleanEmpty =
+          logScanComplete &&
           logStream !== null &&
           !logReadFailed &&
           !logCorrupt &&
@@ -4048,6 +4062,41 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 实际读入前复核该文件 mtime（刚写入的活日志不读）。
       const logCandidates = Array.isArray(providedLogCandidates) ? providedLogCandidates : findSessionLogExactCandidates(home, id);
       if (logCandidates.length === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-log", partial: true };
+      const debt = debtOfGraph(graph);
+      // ★ C572（审核发现）：**有前段缺口时要从缺口起点开始**，不是从 lastFoldSeq+1。
+      //   否则第一次「尾巴优先」的折叠把 lastFoldSeq 推到接近 maxSeq 之后，
+      //   前面那段缺口就再也够不到（gap 永远清不掉，欠账永远在）。
+      const gapFrom = Number(debt?.gap?.from ?? 0);
+      const hasGapFrom = Number.isFinite(gapFrom) && gapFrom > 0;
+      const rangeStart = hasGapFrom
+        ? gapFrom
+        : debt.lastFoldSeq === null || debt.lastFoldSeq === undefined
+          ? 1
+          : Number(debt.lastFoldSeq) + 1;
+      // ★ C575（第二轮复核 P1）：**有缺口时范围要夹到缺口末端**。
+      //   否则 `fromHead` 从头向前填，会把缺口**之后已经折过的尾巴**一起塞进同一个 prompt：
+      //   实测 gap{from:21,events:30} + 已有 mark[51,100] ⇒ 本次 chunk = [21,100]，重叠 50 个事件、
+      //   写出第二条重叠的 foldMark ——「每段只摘要一次」这条核心承诺被破坏，而且按整段重新付钱。
+      const gapFromForEnd = Number(debt?.gap?.from ?? 0);
+      const gapEventsForEnd = Number(debt?.gap?.events ?? 0);
+      // ★ T75（P0）：**优先用真实 seq 终点**。`gap.events` 是「可折条数」不是跨度，
+      //   `from + events - 1` 在混合非消息事件时会把窗口算小 ⇒ 某些 seq 永久漏折。
+      //   新记录带 `gap.end`（最后一个未覆盖可折事件的真实 seq）；老记录没有时回退到旧公式。
+      const gapEndReal = Number(debt?.gap?.end);
+      const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
+        ? gapEndReal
+        : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
+      const rangeEndRaw = Number(debt.maxSeq) || 0;
+      // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
+      //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
+      //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
+      //   几个 ⇒ 区间外 id 全被 `sanitizeSummaryIds` 抹成 `n?`（小窗口可定位率 0.058 vs 0.787）。
+      //   判据与 `closeoutMinEvents` 同源：缺口 < 门槛 ⇒ **合并**（`rangeEnd = maxSeq`，一次折完、
+      //   账也诚实）；缺口 ≥ 门槛 ⇒ 逐字走 C575 原逻辑（C519 的大缺口语义一个字都不动）。
+      const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);
+      const rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
+      if (rangeEnd < rangeStart) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
+
       let logFile = null;
       let logStats = null;
       let events = [];
@@ -4101,6 +4150,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           logStats = stats;
           continue;
         }
+        // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
+        // 直接收工，错过另一个真正含该区间消息的候选。
+        const candidateFromSeq = (debt.gap !== undefined && debt.gap !== null) || (Array.isArray(graph.foldMarks) ? graph.foldMarks.length : 0) === 0
+          ? rangeStart
+          : null;
+        const provisional = collectMessages(attemptEvents, {
+          maxChars: Number(this.chess.offlineMaxChars) || 60_000,
+          fromSeq: candidateFromSeq,
+        }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
+        const providesInput = provisional.length > 0 && Math.max(...provisional) >= rangeStart && Math.min(...provisional) <= rangeEnd;
+        if (!providesInput) {
+          sawHeaderOnly = true;
+          logStats = stats;
+          continue;
+        }
         // 找到完整且含可折事件的候选：绑定并停止搜索。
         logFile = candidate;
         logStats = stats;
@@ -4129,40 +4193,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件（${logFile}）`);
         return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
       }
-      const debt = debtOfGraph(graph);
-      // ★ C572（审核发现）：**有前段缺口时要从缺口起点开始**，不是从 lastFoldSeq+1。
-      //   否则第一次「尾巴优先」的折叠把 lastFoldSeq 推到接近 maxSeq 之后，
-      //   前面那段缺口就再也够不到（gap 永远清不掉，欠账永远在）。
-      const gapFrom = Number(debt?.gap?.from ?? 0);
-      const hasGapFrom = Number.isFinite(gapFrom) && gapFrom > 0;
-      const rangeStart = hasGapFrom
-        ? gapFrom
-        : debt.lastFoldSeq === null || debt.lastFoldSeq === undefined
-          ? 1
-          : Number(debt.lastFoldSeq) + 1;
-      // ★ C575（第二轮复核 P1）：**有缺口时范围要夹到缺口末端**。
-      //   否则 `fromHead` 从头向前填，会把缺口**之后已经折过的尾巴**一起塞进同一个 prompt：
-      //   实测 gap{from:21,events:30} + 已有 mark[51,100] ⇒ 本次 chunk = [21,100]，重叠 50 个事件、
-      //   写出第二条重叠的 foldMark ——「每段只摘要一次」这条核心承诺被破坏，而且按整段重新付钱。
-      const gapFromForEnd = Number(debt?.gap?.from ?? 0);
-      const gapEventsForEnd = Number(debt?.gap?.events ?? 0);
-      // ★ T75（P0）：**优先用真实 seq 终点**。`gap.events` 是「可折条数」不是跨度，
-      //   `from + events - 1` 在混合非消息事件时会把窗口算小 ⇒ 某些 seq 永久漏折。
-      //   新记录带 `gap.end`（最后一个未覆盖可折事件的真实 seq）；老记录没有时回退到旧公式。
-      const gapEndReal = Number(debt?.gap?.end);
-      const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
-        ? gapEndReal
-        : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
-      const rangeEndRaw = Number(debt.maxSeq) || 0;
-      // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
-      //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
-      //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
-      //   几个 ⇒ 区间外 id 全被 `sanitizeSummaryIds` 抹成 `n?`（小窗口可定位率 0.058 vs 0.787）。
-      //   判据与 `closeoutMinEvents` 同源：缺口 < 门槛 ⇒ **合并**（`rangeEnd = maxSeq`，一次折完、
-      //   账也诚实）；缺口 ≥ 门槛 ⇒ 逐字走 C575 原逻辑（C519 的大缺口语义一个字都不动）。
-      const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);
-      const rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
-      if (rangeEnd < rangeStart) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
       // ★ C506：**优先用"上下文压缩设置里选的那个模型"**（summarizationProvider/Model），
       //   这才是用户能控制的地方；没选才退回 DSH 默认模型 / 当前路由。
       //   顺序：显式设置 > DSH 默认模型（agent-default-model）> 会话当前路由。
@@ -4259,8 +4289,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const foldDeadline = Date.now() + Math.max(Number(this.chess.offlineFoldTimeoutMs ?? 240_000), Math.round(offlineTokens * 25));
       // I3：发起模型调用时记录活动代次与当时折痕集合；返回后若代次变化或待补区间已被新折痕覆盖则拒绝旧结果。
       const callActiveGeneration = this.#activeGenerationOf(id);
-      const marksBeforeCount = Array.isArray(graph.foldMarks) ? graph.foldMarks.length : 0;
+      const marksBeforeList = Array.isArray(graph.foldMarks) ? graph.foldMarks : [];
       const marksBeforeJson = JSON.stringify(graph.foldMarks ?? []);
+      const marksBeforeKeys = new Map();
+      for (const mark of marksBeforeList) {
+        const key = JSON.stringify(mark);
+        marksBeforeKeys.set(key, (marksBeforeKeys.get(key) ?? 0) + 1);
+      }
       const result = await Promise.race([
         runOfflineFold({
           deadline: foldDeadline,
@@ -4303,24 +4338,31 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 否则会把基于旧状态算出的结果写进已恢复会话/新图。
       if (this.activeSessions?.has?.(id) === true) {
         this.ctx.logger?.warn?.(`chess-context: 离线补折在模型返回时发现会话 ${id} 已恢复活跃，放弃提交旧结果并保留欠账`);
-        return { ...outcome, folded: 0, chunks: 0, stopped: "session-active", partial: true };
+        return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "session-active", partial: true };
       }
       if (this.#activeGenerationOf(id) !== callActiveGeneration) {
         this.ctx.logger?.warn?.(`chess-context: 离线补折在模型返回时发现会话 ${id} 的活动代次已变化，放弃提交旧结果并保留欠账`);
-        return { ...outcome, folded: 0, chunks: 0, stopped: "active-generation-changed", partial: true };
+        return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "active-generation-changed", partial: true };
       }
       const marksNow = Array.isArray(graph.foldMarks) ? graph.foldMarks : [];
       if (JSON.stringify(marksNow) !== marksBeforeJson) {
-        const newMarks = marksNow.slice(marksBeforeCount);
+        const remaining = new Map(marksBeforeKeys);
+        const newMarks = [];
+        for (const mark of marksNow) {
+          const key = JSON.stringify(mark);
+          const count = remaining.get(key) ?? 0;
+          if (count > 0) remaining.set(key, count - 1);
+          else newMarks.push(mark);
+        }
         const overlap = newMarks.some((mark) => Number(mark?.seqStart) <= rangeEnd && Number(mark?.seqEnd) >= rangeStart);
         if (overlap) {
           this.ctx.logger?.warn?.(`chess-context: 离线补折区间 [${rangeStart}, ${rangeEnd}] 已被后续折叠覆盖，放弃提交旧结果并保留欠账`);
-          return { ...outcome, folded: 0, chunks: 0, stopped: "range-covered", partial: true };
+          return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "range-covered", partial: true };
         }
       }
       if (this.graphs.get(id) !== graph) {
         this.ctx.logger?.warn?.(`chess-context: 离线补折在模型返回时发现会话 ${id} 的常驻图身份已变化，放弃提交旧结果并保留欠账`);
-        return { ...outcome, folded: 0, chunks: 0, stopped: "graph-changed", partial: true };
+        return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "graph-changed", partial: true };
       }
       // ★ C502：记账逻辑搬到 rooms（可单测），引擎只负责"取输入 + 调模型"
       // 第六轮复审：先在**图副本**上登记折痕，再以磁盘提交点决定是否替换常驻图。
@@ -4395,6 +4437,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           ...outcome,
           folded: 0,
           chunks: 0,
+          coveredStart: null,
+          coveredEnd: null,
           stopped: "persist-error",
           partial: true,
           usage: null,

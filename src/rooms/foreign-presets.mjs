@@ -343,7 +343,7 @@ export function hasExternalAnchorReference(blockText) {
       if (ch !== "&" && ch !== "*") continue;
       const before = i === 0 ? "" : clean[i - 1];
       if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
-      const m = /^[A-Za-z0-9_-]+/.exec(clean.slice(i + 1));
+      const m = /^[^\s\[\]{},]+/.exec(clean.slice(i + 1));
       if (m === null) continue;
       if (ch === "&") {
         anchors.add(m[0]);
@@ -386,13 +386,13 @@ export function hasDirectConfigField(blockText, idIndent = 0) {
   return false;
 }
 
-function hasDirectDisabledTrue(blockText, idIndent = 0) {
+function directDisabledValue(blockText, idIndent = 0) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
   const skip = lines.map((line) => scalars.skipLine(line));
   const contentLines = lines.slice(1);
   const fieldIndent = idIndent + 2;
-  let disabledTrue = false;
+  let disabled = null;
   for (let i = 0; i < contentLines.length; i += 1) {
     const raw = contentLines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
@@ -402,10 +402,56 @@ function hasDirectDisabledTrue(blockText, idIndent = 0) {
     if (lead !== fieldIndent) continue;
     const entry = directMappingEntry(content);
     if (entry === null || entry.key !== "disabled") continue;
-    const value = stripYamlComment(entry.rest).trim().toLowerCase();
-    disabledTrue = value === "true";
+    let value = stripYamlComment(entry.rest).trim().toLowerCase();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1).trim().toLowerCase();
+    if (value === "true") disabled = true;
+    else if (value === "false") disabled = false;
   }
-  return disabledTrue;
+  return disabled;
+}
+
+function hasDirectDisabledTrue(blockText, idIndent = 0) {
+  return directDisabledValue(blockText, idIndent) === true;
+}
+
+/** 把后续同 ID 部分更新里的直接字段合并进原生块；只动源块自己的直接字段层。 */
+function mergePartialDirectFields(blockText, idIndent, updates) {
+  const lines = splitLines(blockText);
+  const fieldIndent = idIndent + 2;
+  for (const update of updates) {
+    const ulines = splitLines(update.text);
+    const uscalars = createBlockScalarTracker();
+    const uskip = ulines.map((line) => uscalars.skipLine(line));
+    for (let i = 0; i < ulines.length; i += 1) {
+      const raw = ulines[i];
+      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+      const lead = trimStartLength(raw);
+      const content = raw.slice(lead);
+      if (uskip[i] && !isBlockScalarHeader(content)) continue;
+      if (lead !== update.indent + 2) continue;
+      const entry = directMappingEntry(content);
+      if (entry === null || entry.key === "id") continue;
+      const desired = raw.slice(update.indent); // 去掉块自身缩进，保留字段相对缩进（2 空格）
+      // 源块字段缩进与 update 相同（通常都是 idIndent+2）；如不同则按差值平移。
+      const adjusted = " ".repeat(idIndent) + desired;
+      const scalars = createBlockScalarTracker();
+      let replaced = false;
+      for (let k = 1; k < lines.length; k += 1) {
+        const line = lines[k];
+        if (scalars.skipLine(line)) continue;
+        const kl = trimStartLength(line);
+        const kc = line.slice(kl);
+        if (kl !== fieldIndent) continue;
+        const ke = directMappingEntry(kc);
+        if (ke !== null && ke.key === entry.key) {
+          lines[k] = adjusted;
+          replaced = true;
+        }
+      }
+      if (!replaced) lines.push(adjusted);
+    }
+  }
+  return lines.join(LF);
 }
 
 export function buildOverrideRow(block) {
@@ -507,13 +553,14 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
         if (official.has(block.id)) continue;
         const native = hasNativeCompaction(block.text);
         const hasConfig = hasDirectConfigField(block.text, block.indent);
-        const disabledTrue = hasDirectDisabledTrue(block.text, block.indent);
+        const disabledValue = directDisabledValue(block.text, block.indent);
+        const disabledTrue = disabledValue === true;
         let source = null;
         if (native) {
           source = { pkg: name, file, id: block.id, indent: block.indent, text: block.text };
           out.push(source);
         }
-        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue });
+        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue, disabledValue, text: block.text, indent: block.indent });
       }
     }
   };
@@ -592,10 +639,25 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
   for (let i = 0; i < blocksSeen.length; i += 1) {
     const seen = blocksSeen[i];
     if (!(seen.native && seen.source !== null)) continue;
-    const replacedLater = blocksSeen.slice(i + 1).some(
-      (later) => later.id === seen.id && later.native !== true && (later.inserted || later.hasConfig || later.disabledTrue),
-    );
-    if (replacedLater) seen.source.shadowedByLater = true;
+    let finalDisabled = seen.disabledValue === true;
+    let configReplaced = false;
+    const partialUpdates = [];
+    for (let j = i + 1; j < blocksSeen.length; j += 1) {
+      const later = blocksSeen[j];
+      if (later.id !== seen.id) continue;
+      if (later.native === true) break; // 另一个原生定义走独立的歧义候选，不混入合并
+      if (later.inserted || later.hasConfig) {
+        configReplaced = true;
+        break;
+      }
+      if (later.disabledValue !== null) finalDisabled = later.disabledValue;
+      partialUpdates.push(later);
+    }
+    if (configReplaced || finalDisabled) {
+      seen.source.shadowedByLater = true;
+    } else if (partialUpdates.length > 0) {
+      seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates);
+    }
   }
   return { sources: out, complete: errors.length === 0, errors };
 }

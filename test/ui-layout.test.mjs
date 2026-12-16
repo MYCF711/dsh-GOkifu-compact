@@ -422,11 +422,11 @@ tests["C694 应用脚本必须真实存在（文案指向的路径不许是幽�
 
 tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset 按指定 profile 应用且缺省仍为 desktop"] = (t) => {
   const clientSrc = nodeFs.readFileSync(CLIENT, "utf8");
-  t.includes(clientSrc, "--profile ${saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\"}", "提示命令必须带本次保存的 profile");
+  t.includes(clientSrc, "--profile ${shellQuote(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\")}", "提示命令必须带本次保存的 profile 并做 shell 引用");
   const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
   const scriptSrc = nodeFs.readFileSync(script, "utf8");
   t.includes(scriptSrc, 'flagValue("profile")', "脚本必须解析 --profile");
-  t.includes(scriptSrc, "findPresetFiles(home, profile)", "脚本必须按指定 profile 找预设");
+  t.includes(scriptSrc, "findPresetFilesDetailed(home, profile)", "脚本必须按指定 profile 完整扫描预设");
 
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-apply-profile-"));
   try {

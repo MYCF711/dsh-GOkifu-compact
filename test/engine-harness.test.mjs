@@ -164,6 +164,13 @@ export function makeCtx({ window = 200_000, measureTotal = () => 10_000, failMod
       registeredPresets.push(definition);
       return async () => {};
     },
+    inspectCompositions() {
+      return registeredPresets.map((definition) => ({
+        id: definition.id,
+        modules: (definition.plugins ?? []).map((plugin) => ({ moduleName: plugin.name })),
+        leakedServices: [],
+      }));
+    },
   };
   const overlay = { agentPresets: defaultAgentPresets, ...services };
   const ctx = {
@@ -3000,6 +3007,18 @@ tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t
   // ③ 自动补账不碰 resume
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 6000);
   t.eq(/resolveAgent|resume|closeoutNow/.test(tick), false, "自动补账不许 resume 会话");
+  // ④ 真实请求与磁盘结果：不传 sessionId、参数走夹具默认模型、foldMark 真落盘。
+  const run = await runAutoBackfillTickFixture({
+    prefix: "c525-headless-",
+    sessions: [{ id: "c525-headless", events: 3 }],
+    rounds: 2,
+    max: 1,
+  });
+  t.eq(run.calls, ["c525-headless"], "必须真的发出一次无头自动补账请求");
+  t.eq(run.requestTargets, [{ provider: "fixture-provider", model: "fixture-model" }], "必须实际传入解析出的模型参数");
+  t.eq(run.requestHasSessionId, [false], "真实请求对象不得携带 sessionId");
+  t.eq(run.requestPurposes, ["compaction"], "真实请求仍标明 compaction 用途");
+  t.eq((run.graphs["c525-headless"]?.foldMarks ?? []).length, 1, "自动补账必须把 foldMark 真正写进磁盘图");
 };
 /**
  * 真跑一次自动补账 tick。所有会话、日志、模型与状态文件都在临时 home 里；
@@ -3022,7 +3041,7 @@ export async function runAutoBackfillTickFixture({
   const { default: zlib } = await import("node:zlib");
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const graphDir = nodePath.join(home, "chess-context");
-  const specs = sessions.map((spec) => ({ eventChars: offlineMaxChars <= 600 ? 550 : 24, fail: false, ...spec }));
+  const specs = sessions.map((spec) => ({ eventChars: offlineMaxChars <= 600 ? 550 : 24, fail: false, missingLog: false, ...spec }));
   const envKeys = ["DSH_HOME", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_MAX", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC"];
   const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
   const previousSummary = globalThis.__D460_SUMMARY_TEXT__;
@@ -3044,12 +3063,14 @@ export async function runAutoBackfillTickFixture({
           data: { message: { content: [{ type: "text", text: `第 ${seq} 步 ${"x".repeat(spec.eventChars)}` }] } },
         });
       }
-      const logDir = nodePath.join(home, "sessions", "--fixture--", `session-${spec.id}`);
-      nodeFs.mkdirSync(logDir, { recursive: true });
-      const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
-      nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`, "utf8")));
-      const old = (Date.now() - 600_000) / 1000;
-      nodeFs.utimesSync(logFile, old, old);
+      if (!spec.missingLog) {
+        const logDir = nodePath.join(home, "sessions", "--fixture--", `session-${spec.id}`);
+        nodeFs.mkdirSync(logDir, { recursive: true });
+        const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+        nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`, "utf8")));
+        const old = (Date.now() - 600_000) / 1000;
+        nodeFs.utimesSync(logFile, old, old);
+      }
 
       const sessionDir = nodePath.join(graphDir, "sessions", spec.id);
       nodeFs.mkdirSync(sessionDir, { recursive: true });
@@ -3085,15 +3106,19 @@ export async function runAutoBackfillTickFixture({
     const calls = [];
     const requestTargets = [];
     const requestOptions = [];
+    const requestHasSessionId = [];
+    const requestPurposes = [];
     let active = 0;
     let maxActive = 0;
     ctx.llm.stream = async function* (options) {
       const prompt = String(options?.messages?.at(-1)?.content?.[0]?.text ?? "");
-      const spec = specs.find((candidate) => prompt.includes(`goal-${candidate.id}`));
+      const spec = [...specs].sort((a, b) => b.id.length - a.id.length).find((candidate) => prompt.includes(`goal-${candidate.id}`));
       if (!spec) throw new Error("fixture: 模型请求里没有可识别的会话");
       calls.push(spec.id);
       requestTargets.push({ provider: options.provider ?? null, model: options.model ?? null });
       requestOptions.push({ thinking: options.thinking ?? null, reasoningEffort: options.reasoning_effort ?? null });
+      requestHasSessionId.push(Object.prototype.hasOwnProperty.call(options, "sessionId"));
+      requestPurposes.push(options.purpose ?? null);
       active += 1;
       maxActive = Math.max(maxActive, active);
       try {
@@ -3145,7 +3170,7 @@ export async function runAutoBackfillTickFixture({
       report = await engine.closeoutNow({ session, options: {} });
     }
     const graphs = Object.fromEntries(specs.map((spec) => [spec.id, engine.graphs.get(spec.id)]));
-    return { report, calls, requestTargets, requestOptions, maxActive, graphs };
+    return { report, calls, requestTargets, requestOptions, requestHasSessionId, requestPurposes, maxActive, graphs };
   } finally {
     clearTimeout(engine?._autoBackfill?.first);
     clearInterval(engine?._autoBackfill?.timer);
@@ -3328,6 +3353,16 @@ tests["C570 日志没了的欠账不该每轮白占名额"] = async (t) => {
   t.eq(/rankDebts\((withLog|pickPool)/.test(tick), true, "排序与挑选用过滤后的列表");
   t.includes(tick, "logByDir", "日志判定仍以一次遍历的清单为准但按目录名精确建索引");
   t.eq(tick.includes("allLogs.find((p) => p.includes(want))"), false, "不得再用路径子串匹配会话日志");
+  // 行为验证：abc 缺日志，max=1 时也不能白占名额，abc-extra 必须被选中并真的完成补账。
+  const run = await runAutoBackfillTickFixture({
+    prefix: "c570-missing-log-",
+    sessions: [{ id: "abc", events: 3, missingLog: true }, { id: "abc-extra", events: 3 }],
+    rounds: 2,
+    max: 1,
+  });
+  t.eq(run.calls, ["abc-extra"], "缺日志的 abc 必须被跳过，名额让给有日志的 abc-extra");
+  t.eq((run.graphs.abc?.foldMarks ?? []).length, 0, "缺日志的图不得被假补账");
+  t.eq((run.graphs["abc-extra"]?.foldMarks ?? []).length, 1, "abc-extra 必须真的完成补账并落盘");
 };
 
 tests["C583 积压越大每轮补越多（>100 ⇒ 5 个；预算 240→420s）"] = async (t) => {

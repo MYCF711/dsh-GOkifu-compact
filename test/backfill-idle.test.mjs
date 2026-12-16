@@ -192,7 +192,9 @@ async function makeFixture() {
   ctx.logger.info = (message) => infoLogs.push(String(message));
   // ★ 引擎的 `resolveHome()` 读环境变量 —— 只在本测试内指向夹具，退出时还原
   const savedHome = process.env.DSH_HOME;
+  const savedProfile = process.env.DSH_PROFILE;
   process.env.DSH_HOME = home;
+  process.env.DSH_PROFILE = "desktop";
   const engine = new Engine(ctx, { graphDir: chess, auto: false, closeoutMinEvents: 40 });
   // 模型桩：必须是异步生成器（引擎是 `for await`）
   ctx.llm.stream = async function* () {
@@ -213,6 +215,8 @@ async function makeFixture() {
     restore: () => {
       if (savedHome === undefined) delete process.env.DSH_HOME;
       else process.env.DSH_HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.DSH_PROFILE;
+      else process.env.DSH_PROFILE = savedProfile;
     },
   };
   return fixture;

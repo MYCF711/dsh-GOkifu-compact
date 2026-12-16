@@ -570,16 +570,25 @@ function sanitizeHistoryOrphans(raw) {
   for (const entry of raw) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     if (typeof entry.callId !== "string" || entry.callId === "") continue;
-    const seq = Number(entry.seq);
-    if (!Number.isFinite(seq) || seq < 0 || !entry.verdicts || typeof entry.verdicts !== "object" || Array.isArray(entry.verdicts)) continue;
+    const rawSeq = entry.seq;
+    let seq;
+    if (typeof rawSeq === "number") seq = rawSeq;
+    else if (typeof rawSeq === "string" && /^\d+$/.test(rawSeq.trim())) seq = Number(rawSeq.trim());
+    else continue;
+    if (!Number.isSafeInteger(seq) || seq < 0 || !entry.verdicts || typeof entry.verdicts !== "object" || Array.isArray(entry.verdicts)) continue;
     const verdicts = {};
     for (const bucket of ["shell", "write", "read", "local", "other"]) {
       const v = entry.verdicts[bucket];
       if (!v || typeof v !== "object" || Array.isArray(v)) continue;
       if (v.result !== "success" && v.result !== "failure" && v.result !== "unverified") continue;
-      const verify = v.verify && typeof v.verify === "object" && !Array.isArray(v.verify)
-        ? { kind: String(v.verify.kind ?? "none").slice(0, 40), summary: String(v.verify.summary ?? "").slice(0, 200) }
-        : { kind: "none", summary: "" };
+      const rawVerify = v.verify;
+      let verify = { kind: "none", summary: "" };
+      if (rawVerify !== null && rawVerify !== undefined) {
+        if (typeof rawVerify !== "object" || Array.isArray(rawVerify)) continue;
+        if (rawVerify.kind !== undefined && typeof rawVerify.kind !== "string") continue;
+        if (rawVerify.summary !== undefined && typeof rawVerify.summary !== "string") continue;
+        verify = { kind: (rawVerify.kind ?? "none").slice(0, 40), summary: (rawVerify.summary ?? "").slice(0, 200) };
+      }
       const cleanVerdict = {
         result: v.result,
         verify,
@@ -589,7 +598,28 @@ function sanitizeHistoryOrphans(raw) {
       verdicts[bucket] = cleanVerdict;
     }
     if (Object.keys(verdicts).length === 0) continue;
-    out.push({ callId: entry.callId, seq, verdicts });
+    const rawFacts = entry.valueFacts && typeof entry.valueFacts === "object" && !Array.isArray(entry.valueFacts) ? entry.valueFacts : null;
+    const valueFacts = {};
+    if (rawFacts !== null) {
+      for (const bucket of ["shell", "write", "read", "local", "other"]) {
+        const list = rawFacts[bucket];
+        if (!Array.isArray(list)) continue;
+        const clean = [];
+        for (const fact of list) {
+          if (!fact || typeof fact !== "object" || Array.isArray(fact)) continue;
+          if (typeof fact.kind !== "string") continue;
+          if (!(typeof fact.value === "string" || typeof fact.value === "number" || typeof fact.value === "boolean")) continue;
+          if (typeof fact.quote !== "string" || fact.quote === "") continue;
+          if (!Number.isSafeInteger(fact.evidenceSeq) || fact.evidenceSeq < 0) continue;
+          if (!Number.isSafeInteger(fact.validAtSeq) || fact.validAtSeq < 0) continue;
+          if (typeof fact.source !== "string" || fact.source === "") continue;
+          clean.push({ kind: fact.kind, value: fact.value, quote: fact.quote.slice(0, 320), evidenceSeq: fact.evidenceSeq, validAtSeq: fact.validAtSeq, source: fact.source });
+          if (clean.length >= 8) break;
+        }
+        if (clean.length > 0) valueFacts[bucket] = clean;
+      }
+    }
+    out.push({ callId: entry.callId, seq, verdicts, ...(Object.keys(valueFacts).length > 0 ? { valueFacts } : {}) });
   }
   return out.slice(-100);
 }

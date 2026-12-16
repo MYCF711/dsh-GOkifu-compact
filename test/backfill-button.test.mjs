@@ -429,10 +429,11 @@ tests["⑥ 落盘提交点：提交前失败保持欠账，提交后清 delta �
         return originalWrite.call(this, file, data, ...args);
       };
       const realFlush = engine.persist.flush.bind(engine.persist);
+      let __flushThrows = 0;
       engine.persist.flush = (...args) => {
         const result = realFlush(...args);
         // throw 模式模拟 engine 调用层异常：底层 flush 已经真实返回 baselineReplaced=true。
-        if (mode === "throw" && result?.baselineReplaced === true) throw new Error("post-commit delta explode");
+        if (mode === "throw" && result?.baselineReplaced === true) { __flushThrows += 1; throw new Error("post-commit delta explode"); }
         return result;
       };
       let report;
@@ -442,6 +443,7 @@ tests["⑥ 落盘提交点：提交前失败保持欠账，提交后清 delta �
         nodeFs.writeFileSync = originalWrite;
       }
       t.eq(deltaClearFailures, 1, `${mode}：故障必须恰好发生在 graph.json rename 之后的 delta 清理`);
+      t.eq(__flushThrows, mode === "throw" ? 1 : 0, `${mode}：要确认提交后异常注入确实抛到了引擎调用层`);
       t.eq(nodeFs.existsSync(deltaFile), true, `${mode}：旧 delta 文件仍存在（提交后清理失败的真实状态）`);
       t.eq(nodeFs.readFileSync(deltaFile, "utf8"), oldDelta, `${mode}：旧 delta 内容未被失败清理截断`);
       t.eq(report.segments, 1, `${mode}：post-commit 夹具必须先生成折痕`);

@@ -504,11 +504,12 @@ tests["F17 foreignPresets 只读引擎 config 直接字段：跨行值、块标�
     nodeFs.writeFileSync(
       patchFile,
       [
-        "notes: |",
-        "  - id: gokifu-compact",
-        "    name: 'dsh-gokifu-compact/engine'",
-        "    config:",
-        "      foreignPresets: all",
+        "- id: preset-notes",
+        "  notes: |",
+        "    - id: gokifu-compact",
+        "      name: 'dsh-gokifu-compact/engine'",
+        "      config:",
+        "        foreignPresets: all",
         "- id: gokifu-compact",
         "  name: 'dsh-gokifu-compact/engine'",
         "  config:",
@@ -517,7 +518,10 @@ tests["F17 foreignPresets 只读引擎 config 直接字段：跨行值、块标�
       ].join("\n"),
       "utf8",
     );
-    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "块标量里整段伪 preset 示例也不能冒充真实引擎块");
+    const explicitOff = ui.readForeignPresetsSpecInfo(root, "desktop");
+    t.eq(explicitOff.source, "user", "应读取到用户层显式关闭配置");
+    t.eq(explicitOff.value, "", "块标量里整段伪 preset 示例也不能冒充真实引擎块");
+    t.eq(explicitOff.error, null, "合法 YAML 的显式关闭不得报配置错误");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

@@ -14,9 +14,10 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { findPresetFiles, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
+import { findPresetFiles, findPresetFilesDetailed, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
 import { parseEngineBlock, ENTRY_ID } from "../src/rooms/preset-format.mjs";
 import { acquireHomePatchLock } from "../src/rooms/user-patch.mjs";
+import { isSafeProfileName } from "../src/rooms/profile-io.mjs";
 
 const argv = new Set(process.argv.slice(2));
 const WRITE = argv.has("--write");
@@ -75,6 +76,14 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
       process.exit(2);
     }
     profile = profileValue.trim();
+    if (!isSafeProfileName(profile)) {
+      console.error(`apply-pending-preset · 非法的 profile 名：${JSON.stringify(profile)}；未处理任何 .pending`);
+      process.exit(2);
+    }
+  }
+  if (!isSafeProfileName(profile)) {
+    console.error(`apply-pending-preset · profile 名不合法：${JSON.stringify(profile)}；未处理任何 .pending`);
+    process.exit(2);
   }
   console.log(`apply-pending-preset · home=${home} · profile=${profile} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
   // C726：live bundle 应用与退出钩子写机器级 patch 共用同一把 home 级锁，
@@ -87,42 +96,71 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
       process.exit(1);
     }
   }
-  let applied = 0, skipped = 0;
+  let applied = 0, skipped = 0, conflicts = 0;
+  let scanFailed = false;
   try {
-    for (const preset of findPresetFiles(home, profile)) {
-      const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-      if (!nodeFs.existsSync(pendingPath)) continue;
-      const pendingText = nodeFs.readFileSync(pendingPath, "utf8");
-      const check = validatePending(preset.file, pendingText);
-      if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
-      // 替换前按 saveConfig 同一套物理目标隔离检查复核所有其它 profile（含目录别名/符号链接），
-      // 与其它 profile 共享实时或暂存目标时拒绝应用并保留 .pending。
-      try {
-        assertProfilePresetTargetsIndependent(home, profile, [preset]);
-      } catch (error) {
-        console.error(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${String(error?.message ?? error)}`);
-        skipped += 1;
-        continue;
+    let scan;
+    try {
+      scan = findPresetFilesDetailed(home, profile);
+    } catch (error) {
+      scan = { files: [], complete: false, errors: [String(error?.message ?? error)] };
+    }
+    if (!scan.complete || (Array.isArray(scan.errors) && scan.errors.length > 0)) {
+      console.error(`apply-pending-preset · 扫描 ${profile} 的 preset 不完整：${scan.errors?.[0] ?? "未知错误"}；未处理任何 .pending`);
+      scanFailed = true;
+      process.exitCode = 1;
+    } else {
+      const batch = [];
+      for (const preset of scan.files) {
+        const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
+        if (!nodeFs.existsSync(pendingPath)) continue;
+        batch.push({ preset, pendingPath, pendingText: nodeFs.readFileSync(pendingPath, "utf8") });
       }
-      if (!WRITE) { console.log(`  · 将应用 ${nodePath.basename(preset.file)}（${pendingText.length} 字节）→ 备份 → 原子替换`); applied += 1; continue; }
-      const lease = lock.verify();
-      if (!lease.ok) {
-        console.error(`apply-pending-preset · home patch 锁失效（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；中止应用`);
-        process.exitCode = 1;
-        break;
+      // 批量替换前先确认本批待应用目标彼此独立，避免先替换一个后才发现第二个共享同一物理目标。
+      let batchConflict = false;
+      if (batch.length > 1) {
+        try {
+          assertProfilePresetTargetsIndependent(home, profile, batch.map((item) => item.preset));
+        } catch (error) {
+          console.error(`  ⊘ 批量应用被拒绝：${String(error?.message ?? error)}`);
+          conflicts += batch.length;
+          batchConflict = true;
+          process.exitCode = 1;
+        }
       }
-      const backup = nodeFs.existsSync(preset.file) ? backupLive(preset.file) : { skipped: true, reason: "实时文件不存在" };
-      atomicReplace(preset.file, pendingText);
-      nodeFs.rmSync(pendingPath, { force: true });
-      console.log(`  ✓ 已应用 ${nodePath.basename(preset.file)}${backup.skipped ? `（备份跳过：${backup.reason}）` : `（备份 ${nodePath.basename(backup.file)}）`}`);
-      applied += 1;
+      if (!batchConflict) for (const { preset, pendingPath, pendingText } of batch) {
+        const check = validatePending(preset.file, pendingText);
+        if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
+        // 替换前按 saveConfig 同一套物理目标隔离检查复核所有其它 profile（含目录别名/符号链接），
+        // 与其它 profile 共享实时或暂存目标时拒绝应用并保留 .pending。
+        try {
+          assertProfilePresetTargetsIndependent(home, profile, [preset]);
+        } catch (error) {
+          console.error(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${String(error?.message ?? error)}`);
+          conflicts += 1;
+          process.exitCode = 1;
+          continue;
+        }
+        if (!WRITE) { console.log(`  · 将应用 ${nodePath.basename(preset.file)}（${pendingText.length} 字节）→ 备份 → 原子替换`); applied += 1; continue; }
+        const lease = lock.verify();
+        if (!lease.ok) {
+          console.error(`apply-pending-preset · home patch 锁失效（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；中止应用`);
+          process.exitCode = 1;
+          break;
+        }
+        const backup = nodeFs.existsSync(preset.file) ? backupLive(preset.file) : { skipped: true, reason: "实时文件不存在" };
+        atomicReplace(preset.file, pendingText);
+        nodeFs.rmSync(pendingPath, { force: true });
+        console.log(`  ✓ 已应用 ${nodePath.basename(preset.file)}${backup.skipped ? `（备份跳过：${backup.reason}）` : `（备份 ${nodePath.basename(backup.file)}）`}`);
+        applied += 1;
+      }
     }
   } finally {
     if (lock !== null && lock.ok) lock.release();
   }
-  if (applied === 0 && skipped === 0) console.log("  没有待应用的 .pending —— 面板没存过东西，或已经应用过。");
-  else {
-    console.log(`  合计：${applied} 份${WRITE ? "已应用" : "待应用"} / ${skipped} 份跳过`);
+  if (!scanFailed && applied === 0 && skipped === 0 && conflicts === 0) console.log("  没有待应用的 .pending —— 面板没存过东西，或已经应用过。");
+  else if (!scanFailed) {
+    console.log(`  合计：${applied} 份${WRITE ? "已应用" : "待应用"} / ${skipped} 份跳过${conflicts > 0 ? ` / ${conflicts} 份冲突` : ""}`);
     if (WRITE && applied > 0) console.log("  ⇒ **重启 DSH 后才生效**（插件在 boot 时读 preset）。");
   }
 }

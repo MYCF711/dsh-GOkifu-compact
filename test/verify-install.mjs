@@ -273,11 +273,27 @@ export function satisfies(version, range, options = {}) {
  * union 取各段下界的最小值；同版本时只要有一段包含就当包含。
  * @returns {{version:string, inclusive:boolean}|null} 不认识的写法、或某段无下界时返回 null
  */
+function versionSuccessor(v) {
+  if (v.pre.length === 0) return `${v.major}.${v.minor}.${v.patch + 1}-0`;
+  return `${v.major}.${v.minor}.${v.patch}-${v.pre.join(".")}.0`;
+}
+
 function clauseIsEmpty({ lower, lowerInclusive, upper, upperInclusive }) {
-  if (lower === null || upper === null) return false;
-  const c = compareVersion(lower, upper);
+  // 找下界允许的最小版本，再看它是否落在上界内；相邻边界（如 >0.2.0 <0.2.1-0）
+  // 之间没有任何合法版本，不能只靠端点比较判成非空。
+  if (lower === null) {
+    const minimum = parseVersion("0.0.0-0");
+    if (upper === null) return false;
+    const c = compareVersion(`${minimum.major}.${minimum.minor}.${minimum.patch}-${minimum.pre.join(".")}`, upper);
+    return c > 0 || (c === 0 && !upperInclusive);
+  }
+  const parsedLower = parseVersion(lower);
+  if (parsedLower === null) return false;
+  const candidate = lowerInclusive ? lower : versionSuccessor(parsedLower);
+  if (upper === null) return false;
+  const c = compareVersion(candidate, upper);
   if (c > 0) return true;
-  if (c === 0) return !(lowerInclusive && upperInclusive);
+  if (c === 0) return !upperInclusive;
   return false;
 }
 

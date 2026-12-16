@@ -173,9 +173,28 @@ tests["R14-04 foreign-presets：metadata.examples 与 persona.suffix 块标量�
   t.includes(row.text, "id: gokifu-compact\n            name: 'dsh-gokifu-compact/engine'", "真实成员两行被替换");
   t.includes(row.text, "            - id: compaction-basic\n              name: '@deepseek-ai/dsh-compaction-basic'", "块标量示例逐字保留");
   t.includes(row.text, "              - id: compaction-basic\n                name: '@deepseek-ai/dsh-compaction-basic'", "metadata 示例逐字保留");
-  // replaceCompactionBlock 同样不能碰块标量正文里的示例行
-  const replaced = replaceCompactionBlock(text, ["          - id: gokifu-compact", "            name: 'dsh-gokifu-compact/engine'"]);
-  t.includes(replaced.text ?? replaced, "suffix: |-", "块标量头仍保留");
+  // replaceCompactionBlock 用独立夹具：仅含块标量示例与真实目标成员，传入相对缩进的替换行，
+  // 断言示例正文逐字保留、只有真实成员按原缩进被替换。
+  const replaceInput = [
+    "- id: preset-replace",
+    "  config:",
+    "    plugins:",
+    "      - id: persona",
+    "        config:",
+    "          suffix: |-",
+    "            - id: compaction-basic",
+    "              name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - id: compaction",
+    "        group: true",
+    "        config:",
+    "          - id: compaction-basic",
+    "            name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  const replaced = replaceCompactionBlock(replaceInput, ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'"]);
+  t.includes(replaced ?? "", "          - id: gokifu-compact\n            name: 'dsh-gokifu-compact/engine'", "真实 compaction 成员按原缩进替换为 gokifu-compact");
+  t.includes(replaced ?? "", "          suffix: |-\n            - id: compaction-basic\n              name: '@deepseek-ai/dsh-compaction-basic'", "块标量头与示例正文原样保留");
+  t.eq((replaced?.match(/id: gokifu-compact/g) ?? []).length, 1, "只替换一个真实目标成员，示例不得被改写");
 };
 
 tests["R14-05 historyOrphans：只落最小结算证据、fromJSON 清洗旧事件且可据此结算待补工具边"] = (t) => {
@@ -301,7 +320,8 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
       const infos = [];
       ctx2.logger.info = (m) => infos.push(String(m));
       engine = new Engine(ctx2, { graphDir: nodePath.join(root, "chess-context"), auto: false });
-      const session = { id: sid, seq: 11, snapshotEvents: () => { throw new Error("snapshot should not be called while delta unreadable"); } };
+      let snapshotCalls = 0;
+      const session = { id: sid, seq: 11, snapshotEvents: () => { snapshotCalls += 1; throw new Error("snapshot should not be called while delta unreadable"); } };
       await ctx2.emitRaw("session/event", session, {
         type: "user/message",
         seq: 10,
@@ -315,6 +335,7 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
       t.eq(st.rehydratePending, true, "运行态保持待补");
       t.eq(st.rehydrateCutoff, 10, "运行态保留 cutoff");
       t.eq(infos.some((m) => m.includes("snapshotEvents")), false, "不得记录快照来源回放");
+      t.eq(snapshotCalls, 0, "delta 不可读时不得调用宿主 snapshotEvents");
       t.eq(JSON.stringify(userSeqs()), JSON.stringify([10]), "当前事件未重复");
 
       failDelta = false;
@@ -328,6 +349,7 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
       t.eq(new Set(seqs).size, seqs.length, `恢复后同一 seq 不得出现重复用户节点：${JSON.stringify(seqs)}`);
       t.eq(seqs.filter((s) => s === 2).length, 1, "delta 中 seq2 与回放/合并结果只保留一份");
       t.eq(seqs.includes(11), true, "恢复后的当前事件正常落账");
+      t.eq(snapshotCalls, 0, "恢复后也不应回头调用宿主快照");
       for (const timer of engine.flushTimers.values()) clearTimeout(timer);
     } finally {
       nodeFs.readFileSync = originalRead;

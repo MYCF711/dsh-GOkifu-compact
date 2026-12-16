@@ -76,6 +76,10 @@ function zstdFrameEnd(b, start) {
     const blockType = (header >>> 1) & 3;
     const blockSize = header >>> 3;
     if (blockType === 3) return -1; // reserved
+    // RFC 8878：三类块的 Block_Size 都不能超过 Block_Maximum_Size（上限 128 KiB）。
+    // 不校验的话，损坏块头里的超大块长会把后面的完整帧整个吞进一个伪帧，重新同步也找不到它们。
+    if (blockSize > 128 * 1024) return -1;
+    if (blockType === 1 && blockSize === 0) return -1;
     if (blockType === 0 || blockType === 2) cur += blockSize; // raw / compressed
     else cur += 1; // RLE
     if (cur > b.length) return -1;
@@ -300,11 +304,17 @@ export function findSessionLogExact(home, sessionId) {
 export function sessionLogMatchesId(events, sessionId) {
   const norm = (value) => String(value ?? "").replace(/^session-/, "");
   const want = norm(sessionId);
-  if (want === "" || !Array.isArray(events)) return false;
-  const headers = events.filter((event) => event !== null && typeof event === "object" && event.type === "session");
-  if (headers.length === 0) return false;
-  // I13：任一 session 头不属于目标就拒绝整份日志，不能用首个头认证后续拼接的别的会话。
-  return headers.every((header) => typeof header.id === "string" && header.id !== "" && norm(header.id) === want);
+  if (want === "" || !Array.isArray(events) || events.length === 0) return false;
+  // 离线认证只认第一条记录上的会话头；任意位置出现匹配头也不能给拼接日志背书。
+  const first = events[0];
+  if (first === null || typeof first !== "object" || first.type !== "session") return false;
+  if (typeof first.id !== "string" || first.id === "" || norm(first.id) !== want) return false;
+  // 第二份会话头（即使恰好同 id）也拒绝，避免把拼接日志整体接受。
+  for (let i = 1; i < events.length; i += 1) {
+    const event = events[i];
+    if (event !== null && typeof event === "object" && event.type === "session") return false;
+  }
+  return true;
 }
 
 export function findSessionLog(home, sessionId) {

@@ -126,8 +126,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const treeWritten = new Set();
   /** 已进入 graph.json/delta 但还没写过 nodes/<id>.md 的节点（fold 时补写）。 */
   const nodesPendingMd = new Map();
-  /** 基线已替换但 delta 清理失败的会话：下一次 flush 必须全量重写基线并清掉残留旧帧。 */
-  const needsFullRewrite = new Set();
+  /** 按图对象记录全量重写请求（同会话多个图对象互不影响）。 */
+  const needsFullRewrite = new WeakSet();
+  /** 明确截断/毒帧被隔离而丢过历史的图：缺失记录真正恢复前不能因一次基线替换清掉 incomplete。 */
+  const historyTruncatedGraphs = new WeakSet();
   /**
    * 恢复门控按**图对象**绑定（而不是会话 ID）：同一会话可能被 load 出多个图对象，
    * 另一个对象成功读到 delta 不能解除仍缺增量的旧图的提交保护。
@@ -212,6 +214,24 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     if (deltaUnreadable) attachUnreadable(key, graph, reason);
   };
 
+  /** 把不可用的 delta 原样挪到 .bad-<ts>（不可 rename 时退化为清空），供 load/恢复路径复用。 */
+  function quarantineBadDelta(p) {
+    try {
+      const stamp = Date.now();
+      let badPath = `${p.deltaFile}.bad-${stamp}`;
+      let n = 1;
+      while (typeof port.existsSync === "function" && port.existsSync(badPath)) {
+        n += 1;
+        badPath = `${p.deltaFile}.bad-${stamp}-${n}`;
+      }
+      if (typeof port.renameSync === "function") port.renameSync(p.deltaFile, badPath);
+      else port.writeFileSync(p.deltaFile, "", "utf8");
+      return { ok: true, badPath };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+
   /**
    * 读回一个会话的图（基线 + delta 重放 + 坏尾截断）。
    * @returns {{graph: object, baseHash: string|undefined, repaired: boolean, repairedReason: string|null, truncatedFrames: number, incomplete: boolean}}
@@ -223,6 +243,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let deltaDropped = null;
     let graphUnreadable = false;
     let graphUnreadableReason = null;
+    let historyTruncated = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
@@ -256,6 +277,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           for (const f of frames) applyDelta(graph, f);
           if (badTail) {
             truncatedFrames = 1;
+            historyTruncated = true;
             // 截到最后一个好帧（防止后续追加接在半帧后面）
             const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
             port.writeFileSync(p.deltaFile, good, "utf8");
@@ -263,6 +285,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           } else if (staleBase) {
             // ★ C695：基线已重写留下的旧帧 —— **不是坏帧**，措辞别再吓人，也别再当"半写"处理。
             truncatedFrames = 1;
+            historyTruncated = true;
             // ★ 只保留**本基线**下的好帧（此前误删了它们）：基线之前的有效帧要留，
             //   被换掉基线之后的旧帧才丢。写回的东西与 badTail 分支同源，只是措辞不同。
             const keep = frames.map((f) => encodeDeltaFrame(base, f)).join("");
@@ -280,26 +303,26 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           //   并让下一次 flush 从空 delta 重新累积。
           truncatedFrames = 1;
           deltaDropped = String(deltaError?.message ?? deltaError);
-          try {
-            const badPath = `${p.deltaFile}.bad-${Date.now()}`;
-            if (typeof port.renameSync === "function") port.renameSync(p.deltaFile, badPath);
-            else port.writeFileSync(p.deltaFile, "", "utf8");
+          const rotated = quarantineBadDelta(p);
+          if (rotated.ok) {
+            historyTruncated = true;
             graphUnreadable = false;
             graphUnreadableReason = null;
-            warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(badPath)}，之后从空 delta 重新累积`);
-          } catch (rotateFailure) {
+            warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(rotated.badPath)}，之后从空 delta 重新累积`);
+          } else {
             graphUnreadable = true;
             graphUnreadableReason = `delta 不可用且无法隔离：${deltaDropped}`;
-            warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${String(rotateFailure?.message ?? rotateFailure)}`);
+            warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${rotated.error}`);
           }
         }
       }
       const incomplete = truncatedFrames > 0;
       if (incomplete) {
         incompleteGraphs.add(graph);
+        if (historyTruncated) historyTruncatedGraphs.add(graph);
         // I11：只要加载期出现截断/坏尾/旧基线帧/坏 delta 隔离，恢复后的第一次提交必须全量重写，
         // 不能在坏尾或旧基线帧之后直接 append；成功替换基线并清空 delta 后才清除。
-        needsFullRewrite.add(key);
+        needsFullRewrite.add(graph);
       }
       rememberLoadedGraph(graph, key, { deltaUnreadable: graphUnreadable, reason: graphUnreadableReason });
       return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped, deltaUnreadable: graphUnreadable };
@@ -358,6 +381,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
       incompleteGraphs.add(graph);
+      historyTruncatedGraphs.add(graph);
       rememberLoadedGraph(graph, key, { deltaUnreadable: false });
       return {
         graph,
@@ -443,16 +467,38 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       let frames = [];
       let incomplete = false;
+      let replayError = null;
       try {
         const decoded = decodeDeltaFrames(deltaText, base16(baseText));
         frames = decoded.frames ?? [];
         incomplete = decoded.badTail === true || decoded.staleBase === true;
       } catch (error) {
-        return { ok: false, error: `delta 尚未成功读取：${String(error?.message ?? error)}` };
+        replayError = error;
+      }
+      if (replayError !== null) {
+        // 可读但无法解码/重放：这是坏 delta，不是短暂读取失败。等隔离条件恢复后轮转坏文件，
+        // 以基线（无 delta）继续合并本地改动；缺少的历史记录仍保持 incomplete。
+        const rotated = quarantineBadDelta(p);
+        if (!rotated.ok) {
+          return { ok: false, error: `delta 无法重放且隔离失败：${String(replayError?.message ?? replayError)}；${rotated.error}` };
+        }
+        frames = [];
+        incomplete = true;
+        warn(`chess-context: delta 无法重放（${String(replayError?.message ?? replayError)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
       }
       // 只有所有解析/重放都成功后才构造磁盘完整图；任何异常都在只读副本上，不污染原图或磁盘。
-      const disk = fromJSON(baseText);
-      for (const frame of frames) applyDelta(disk, frame);
+      let disk = fromJSON(baseText);
+      try {
+        for (const frame of frames) applyDelta(disk, frame);
+      } catch (error) {
+        const rotated = quarantineBadDelta(p);
+        if (!rotated.ok) {
+          return { ok: false, error: `delta 重放失败且隔离失败：${String(error?.message ?? error)}；${rotated.error}` };
+        }
+        incomplete = true;
+        disk = fromJSON(baseText);
+        warn(`chess-context: delta 重放失败（${String(error?.message ?? error)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
+      }
       const local = fromJSON(toJSON(graph));
       const gst = recoveryState(graph);
       const dirty = peekDirty(graph);
@@ -471,11 +517,22 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const edgeRemap = new Map();
       const collisionNodeIds = new Set();
       const collisionEdgeIds = new Set();
-      for (const id of new Set([...Object.keys(local.nodes ?? {}), ...dirty.nodes, ...dirty.delNodes])) {
+      // 已从活节点表退休、但仍留在 superseded/retargetedFrom 历史里的 ID 也可能撞上磁盘新 ID。
+      const retiredNodeIds = new Set();
+      for (const node of Object.values(local.nodes ?? {})) {
+        for (const old of Array.isArray(node?.superseded) ? node.superseded : []) {
+          if (old && typeof old.id === "string" && old.id !== "") retiredNodeIds.add(old.id);
+        }
+        if (typeof node?.retargetedFrom === "string" && node.retargetedFrom !== "") retiredNodeIds.add(node.retargetedFrom);
+      }
+      for (const edge of Object.values(local.edges ?? {})) {
+        if (typeof edge?.retargetedFrom === "string" && edge.retargetedFrom !== "") retiredNodeIds.add(edge.retargetedFrom);
+      }
+      for (const id of new Set([...Object.keys(local.nodes ?? {}), ...dirty.nodes, ...dirty.delNodes, ...retiredNodeIds])) {
         if (gst.knownNodeIds.has(id)) continue;
         if (disk.nodes?.[id] === undefined) continue;
         collisionNodeIds.add(id);
-        if (local.nodes?.[id] === undefined) continue; // 本地创建后又删除：不要删掉磁盘记录
+        if (local.nodes?.[id] === undefined && !retiredNodeIds.has(id)) continue; // 本地创建后又删除：不要删掉磁盘记录
         const fresh = `n${++maxNode}`;
         nodeRemap.set(id, fresh);
       }
@@ -525,6 +582,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             if (Array.isArray(mark.edgeIds)) mark.edgeIds = mark.edgeIds.map(mapEdge);
           }
         }
+        if (local.stateIndex && typeof local.stateIndex === "object") {
+          for (const [stateKey, nodeId] of Object.entries(local.stateIndex)) {
+            if (typeof nodeId === "string") local.stateIndex[stateKey] = mapNode(nodeId);
+          }
+        }
         local.nextNode = Math.max(Number(local.nextNode) || 1, maxNode + 1);
         local.nextEdge = Math.max(Number(local.nextEdge) || 1, maxEdge + 1);
       }
@@ -556,6 +618,20 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         if (mappedDirtyEdges.has(eid)) continue;
         if (delEdgeSet.has(eid) || disk.edges?.[eid] === undefined) delete merged.edges[eid];
         else merged.edges[eid] = disk.edges[eid];
+      }
+      // 合并本地删除与磁盘新边后，端点必须仍然存在；有重映射就改指，否则拒绝整次合并（调用方保持原图与磁盘不动）。
+      for (const [eid, edge] of Object.entries(merged.edges ?? {})) {
+        if (!edge || typeof edge !== "object") continue;
+        for (const field of ["from", "to"]) {
+          const endpoint = edge[field];
+          if (typeof endpoint !== "string" || endpoint === "") continue;
+          if (merged.nodes?.[endpoint] !== undefined) continue;
+          if (nodeRemap.has(endpoint) && merged.nodes?.[nodeRemap.get(endpoint)] !== undefined) {
+            edge[field] = nodeRemap.get(endpoint);
+            continue;
+          }
+          throw new Error(`合并后边 ${eid} 的 ${field} 端点不存在：${endpoint}`);
+        }
       }
       let order = Array.isArray(disk.order) ? [...disk.order] : [];
       const droppedOrderIds = new Set([...mappedOrderDrop, ...mappedDelNodes]);
@@ -620,11 +696,15 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         delete merged.foldMarks;
       }
       if (localScalarChanged("foldCount")) {
-        const baseCount = Number(diskBase.foldCount) || 0;
+        const loadedJson = gst.loadedScalarJson.get("foldCount");
+        let loadedCount = Number(diskBase.foldCount) || 0;
+        if (loadedJson !== undefined) {
+          try { loadedCount = Number(JSON.parse(loadedJson)) || 0; } catch { /* 保留基线值 */ }
+        }
         const diskCount = Number(disk.foldCount);
         const localCount = Number(local.foldCount) || 0;
         if (Number.isFinite(diskCount)) {
-          merged.foldCount = Math.max(diskCount, baseCount) + Math.max(0, localCount - baseCount);
+          merged.foldCount = Math.max(diskCount, loadedCount) + Math.max(0, localCount - loadedCount);
         } else {
           merged.foldCount = localCount;
         }
@@ -697,10 +777,14 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     const recovery = recoverUnreadableDelta(key, graph, p);
     if (!recovery.ok) return recovery;
     clearUnreadable(key, graph);
-    // 只读到有效前缀/坏尾/旧基线帧的恢复仍是不完整图；完整恢复才清掉不完整保护。
-    if (recovery.incomplete === true) incompleteGraphs.add(graph);
-    else incompleteGraphs.delete(graph);
-    needsFullRewrite.add(key);
+    // 只读到有效前缀/坏尾/旧基线帧的恢复仍是不完整图；历史截断保护不能被一次恢复清掉。
+    if (recovery.incomplete === true) {
+      historyTruncatedGraphs.add(graph);
+      incompleteGraphs.add(graph);
+    } else if (!historyTruncatedGraphs.has(graph)) {
+      incompleteGraphs.delete(graph);
+    }
+    needsFullRewrite.add(graph);
     return { ...recovery, ok: true, recovered: true };
   }
 
@@ -726,13 +810,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // 恢复成功：清除本图不可读标记，并强制本次及后续（直到基线替换+delta 清理完成）全量提交，
       // 不把新帧追加到坏尾/旧基线帧后面。恢复若只读到坏尾/旧基线帧，保留不完整保护。
       clearUnreadable(key, graph);
-      if (recovery.incomplete === true) incompleteGraphs.add(graph);
-      else incompleteGraphs.delete(graph);
-      needsFullRewrite.add(key);
+      if (recovery.incomplete === true) {
+        historyTruncatedGraphs.add(graph);
+        incompleteGraphs.add(graph);
+      } else if (!historyTruncatedGraphs.has(graph)) {
+        incompleteGraphs.delete(graph);
+      }
+      needsFullRewrite.add(graph);
     }
     const graphHasPending = Number(graph.historyPending) > 0;
     // A1：待补历史标记必须写进基线未知字段（不能只留在 delta），旧版回滚重写基线时才会保留它。
-    const mustFull = full === true || needsFullRewrite.has(key) || graphHasPending || historyPendingOnDisk.has(key);
+    const mustFull = full === true || needsFullRewrite.has(graph) || graphHasPending || historyPendingOnDisk.has(key);
     // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
     // repaired 护栏，确保两个 pruneStaleNodeDocs 调用点都跳过按图清理节点文档。
     repaired = repaired === true || incomplete === true || incompleteGraphs.has(graph);
@@ -748,11 +836,12 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       clearUnreadable(key, graph);
-      incompleteGraphs.delete(graph);
+      // 基线替换只清掉“这一次提交已覆盖”的临时不完整；截断历史缺的记录并没有被补回来。
+      if (!historyTruncatedGraphs.has(graph)) incompleteGraphs.delete(graph);
       step("rename");
       port.writeFileSync(p.deltaFile, "", "utf8");
       deltaCleared = true;
-      needsFullRewrite.delete(key);
+      needsFullRewrite.delete(graph);
       step("delta");
       wroteBaseline = true;
     };
@@ -848,7 +937,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // ★ A2-2 行为变更②：不吞错、也**不清 dirty** —— 下次 flush 会把这一轮变更一起写下去。
       // baselineReplaced 表示 graph.json rename 已成功（即便后续 delta 清理失败），
       // 供引擎用只读基线校验确认提交状态，避免误报失败。
-      if (baselineReplaced && !deltaCleared) needsFullRewrite.add(key);
+      if (baselineReplaced && !deltaCleared) needsFullRewrite.add(graph);
       return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced, deltaCleared, ...(idRemap === null ? {} : { idRemap }) };
     }
   }

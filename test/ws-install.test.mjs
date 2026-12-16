@@ -899,7 +899,7 @@ tests["F1-4b 范围交集语义：caret/精确版不覆盖已有边界，<= 不�
   t.eq(inclusiveOk.ok, true, `同样包含范围应通过：${JSON.stringify(inclusiveOk.enginesProblems)}`);
 };
 
-tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.1-rc.5 下 20/20 全绿，改回精确钉死即转红"] = (t) => {
+tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.1-rc.5 下 20 项、0 个失败并保留 C707 警告，改回精确钉死即转红"] = (t) => {
   const fixture = makeHealthyHome("f1-5");
   try {
     const result = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1-rc.5" });
@@ -909,7 +909,11 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
       t.ok(check?.ok === true, `「${fragment}」在健康夹具上必须绿：${check?.detail}`);
     }
     t.eq(result.checks.length, 20, "检查项数量");
-    t.eq(result.failed, 0, `健康夹具应 0 红：${result.checks.filter((c) => !c.ok).map((c) => `${c.name} — ${c.detail}`).join(" / ")}`);
+    t.eq(result.failed, 0, `健康夹具应 0 个失败：${result.checks.filter((c) => !c.ok).map((c) => `${c.name} — ${c.detail}`).join(" / ")}`);
+    const c707 = named(result, "范围在标准 semver 下也成立");
+    t.eq(c707?.ok, false, "0.2.1-rc.5 在标准预发布语义下应触发 C707 警告");
+    t.eq(c707?.severity, "warn", "C707 警告不得标绿或算成失败");
+    t.includes(c707?.detail ?? "", "标准", "警告详情要说明声明面的标准 semver 问题");
 
     // 反例：把夹具清单改回精确钉死 ⇒ 版本闸必须转红（证明这 3 条不是常量绿）
     const pkgFile = nodePath.join(fixture.pkgSrc, "package.json");

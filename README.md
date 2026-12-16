@@ -347,8 +347,8 @@ npx dsh-gokifu-compact doctor
 
 **卸插件**（先停宿主，避免退出钩子再写托管段）：
 
-1. 停止 DSH 宿主，确认相关进程已经退出。
-2. 打开 `<DSH_HOME>/cordis.patch.yml`，若有 `# gokifu-compact:` 段头，从第一个段头删到文件末尾；保存后确认文件中已搜不到 `# gokifu-compact:`（保留前面的自有行）。
+1. 停止 DSH 宿主，确认**所有共享同一 `DSH_HOME` 的实例**都已退出。
+2. 打开 `<DSH_HOME>/cordis.patch.yml`，若有 `# gokifu-compact:` 段头，从第一个段头删到文件末尾（保留前面的自有行）。若同一 `DSH_HOME` 还有其它 profile 在使用托管覆盖，不要直接删除共享段：先隔离 `DSH_HOME`，或先协调处理其它 profile 的托管配置（参见 `UPDATING.md`）。删除后若文件里已没有任何 patch 行，写为 `[]` 或删除该文件，**不要留下空文件或纯注释文件**（宿主启动会失败）。保存后确认文件中已搜不到 `# gokifu-compact:`。
 3. 卸载插件：
 
 ```bash
@@ -362,7 +362,7 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 | 残留 | 位置 | 里面有什么 | 要不要删 |
 |---|---|---|---|
 | 棋谱与树 | `<DSH_HOME>/chess-context/` | `sessions/<sid>/graph.json`、`graph.json.delta.jsonl`、`index.md`、`nodes/*.md`、`build.json` | 想保留历史就留着；重新装回来还能接着用 |
-| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | **先停宿主**；再从此第一个 `# gokifu-compact:` 段头删到文件末尾并确认无残留，之后才卸载插件或换回旧版本；保留前面的自有行 |
+| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | **先停所有共享该 `DSH_HOME` 的实例**；共享目录中仍有其它 profile 使用覆盖时先隔离 `DSH_HOME` 或协调处理其它 profile；再从此第一个 `# gokifu-compact:` 段头删到文件末尾并确认无残留，之后才卸载插件或换回旧版本；保留前面的自有行。若清理后无剩余 patch 行，写为 `[]` 或删除文件，不要留空文件 |
 | 迁移 / 修复备份 | `<DSH_HOME>/chess-context/migrate-backups/` | 迁移与修复脚本写的 `.bak-<ts>` + sidecar | 确认不需要回滚后删 |
 | profile 备份 | `profiles/<name>/*.bak-before-chess-context-<ts>` | 安装器改 `cordis.patch.yml` / `package.json` 前的原样副本 | 确认新版稳定后删 |
 | 隔离实例 | `test/.harness/`（仅开发） | 测试用的假 home 与假图 | 可删（下次跑测试会重建） |
@@ -373,10 +373,12 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 # ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
 
 # ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
+#    先确认所有共享该 DSH_HOME 的实例都已停止；若其它 profile 仍依赖该共享覆盖，先隔离 DSH_HOME 或协调处理。
 #    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
 #    - `# gokifu-compact: 自动登记…`
 #    - `# gokifu-compact: 第三方 preset 覆盖…`
-#    保留文件前面的自有行；保存后确认文件中已搜不到 `# gokifu-compact:`（无残留后再换版本）
+#    保留文件前面的自有行；若已无任何剩余 patch 行，写为 `[]` 或删除文件（空文件/纯注释文件会让宿主启动失败）。
+#    保存后确认文件中已搜不到 `# gokifu-compact:`（无残留后再换版本）
 
 # ③ 换回旧版本
 dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6

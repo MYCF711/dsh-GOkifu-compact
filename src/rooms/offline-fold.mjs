@@ -22,6 +22,7 @@ import { FACT_KINDS, SUBJECTS, guardModelOutput } from "./fact-guard.mjs";
 import { extractValueFacts, resultKindForValueFacts } from "./tool-value-facts.mjs";
 import { classify } from "./verify.mjs";
 import { resolveProfileName } from "./profile-io.mjs";
+import { createBlockScalarTracker } from "./yaml-block-scalar.mjs";
 
 /** CJK 判定（与 ledger 的字符分类同口径）。 */
 const CJK_RE = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -292,7 +293,10 @@ export function readDefaultModel(home, profile = "") {
     const hash = text.search(/[ \t]#/);
     return (hash >= 0 ? text.slice(0, hash) : text).trim();
   };
+  const scalars = createBlockScalarTracker();
   for (const line of lines) {
+    // 块标量正文里的 `- id: agent-default-model` 只是文本，不是真实条目（其正文缩进常被当成更深层）。
+    if (scalars.skipLine(line)) continue;
     const trimmed = line.trim();
     const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
     const targetRow = /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);

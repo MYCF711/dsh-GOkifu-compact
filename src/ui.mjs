@@ -1475,6 +1475,15 @@ function resolvePhysicalTarget(target) {
   }
 }
 
+function physicalTargetIdentity(target) {
+  try {
+    const st = nodeFs.statSync(target);
+    return `inode:${st.dev}:${st.ino}`;
+  } catch {
+    return `path:${resolvePhysicalTarget(target)}`;
+  }
+}
+
 function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) {
   const profilesRoot = nodePath.join(home, "profiles");
   let entries = [];
@@ -1501,10 +1510,10 @@ function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) 
     } catch {
       continue;
     }
-    const wantedTargets = new Set([liveTarget, pendingTarget]);
+    const wantedTargets = new Set([physicalTargetIdentity(liveTarget), physicalTargetIdentity(pendingTarget)]);
     for (const other of otherPresets) {
-      const otherLive = resolvePhysicalTarget(other.file);
-      const otherPending = resolvePhysicalTarget(`${other.file}${PENDING_SUFFIX}`);
+      const otherLive = physicalTargetIdentity(other.file);
+      const otherPending = physicalTargetIdentity(`${other.file}${PENDING_SUFFIX}`);
       if (wantedTargets.has(otherLive) || wantedTargets.has(otherPending)) return entry.name;
     }
   }
@@ -1522,13 +1531,14 @@ export function assertProfilePresetTargetsIndependent(home, profile, presets) {
         `当前 profile (${profile}) 的 preset 与 profile (${owner}) 共享同一物理文件或暂存目标（可能是符号链接指向同一 checkout）：为避免一次保存改动另一个 profile 的暂存配置，已拒绝保存`,
       );
     }
+    const liveIdentity = physicalTargetIdentity(liveTarget);
+    const pendingIdentity = physicalTargetIdentity(pendingTarget);
     for (const prev of seen) {
-      const prevTargets = new Set([prev.liveTarget, prev.pendingTarget]);
-      if (prevTargets.has(liveTarget) || prevTargets.has(pendingTarget)) {
+      if (prev.targets.has(liveIdentity) || prev.targets.has(pendingIdentity)) {
         throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
       }
     }
-    seen.push({ file, liveTarget, pendingTarget });
+    seen.push({ file, targets: new Set([liveIdentity, pendingIdentity]) });
   };
   for (const preset of presets) describe(preset.file);
 }
@@ -1712,7 +1722,7 @@ function parseForeignPresetScalarInfo(rawRest) {
       value += ch;
     }
     if (!closed) return null;
-    if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+    if (!/^[ \t\r\n]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
     // 引号内空白是 YAML 字符串的一部分，不能 trim（否则 "\tall" 会被误当成全选 all）。
     return { value, quoted: true };
   }
@@ -1770,6 +1780,30 @@ function splitFlowTopLevel(text, sep) {
   }
   parts.push(text.slice(start));
   return parts.map((part) => part.trim()).filter((part) => part !== "");
+}
+
+function flowCollectionClosed(text) {
+  const src = String(text ?? "");
+  let depth = 0;
+  let quote = null;
+  let seenOpen = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && src[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < src.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) break;
+    if (ch === "[" || ch === "{") { depth += 1; seenOpen = true; }
+    else if (ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+      if (seenOpen && depth === 0) return true;
+    }
+  }
+  return seenOpen && depth === 0;
 }
 
 function parseInlineFlowMap(rawRest) {
@@ -1890,8 +1924,24 @@ function matchForeignPresetsSpecDetailed(text) {
     if (configIndex < 0) continue;
     const configIndent = new Set([/^[ \t]*/.exec(lines[configIndex])[0].length]).values().next().value;
     if (configInlineRest !== null && configInlineRest.startsWith("{") && !configInlineRest.startsWith("#")) {
-      const map = parseInlineFlowMap(configInlineRest);
-      if (map === null || !map.has("foreignPresets")) continue;
+      let inlineText = configInlineRest;
+      if (!flowCollectionClosed(inlineText)) {
+        let j = configIndex + 1;
+        while (j < lines.length && !flowCollectionClosed(inlineText)) {
+          const next = lines[j];
+          if (next.trim() === "") { inlineText += "\n"; j += 1; continue; }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= configIndent) break;
+          inlineText += "\n" + next;
+          j += 1;
+        }
+        if (!flowCollectionClosed(inlineText)) {
+          return { found: true, value: null, error: "内联 config 映射未闭合，无法读取 config.foreignPresets" };
+        }
+      }
+      const map = parseInlineFlowMap(inlineText);
+      if (map === null) return { found: true, value: null, error: "无法解析内联 config 映射" };
+      if (!map.has("foreignPresets")) continue;
       const value = parseForeignPresetValue(map.get("foreignPresets"));
       if (value === null) return { found: true, value: null, error: "无法解析内联 config.foreignPresets 标量" };
       return { found: true, value, error: null };
@@ -2631,8 +2681,9 @@ function applyInner(ctx) {
           return sendJson(res, 200, { ok: true, defaults: uiDefaults(), fieldLabels: uiFieldLabels(), configItems: CONFIG_ITEMS });
         }
         if (action === "save") {
-          const result = saveConfig(body.patch ?? {}, { home: resolveHome(), profile: profileName });
-          return sendJson(res, 200, { ok: true, ...result });
+          const home = resolveHome();
+          const result = saveConfig(body.patch ?? {}, { home, profile: profileName });
+          return sendJson(res, 200, { ok: true, home, ...result });
         }
         if (action === "health") {
           const home = resolveHome();

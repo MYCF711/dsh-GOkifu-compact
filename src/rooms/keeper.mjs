@@ -347,25 +347,42 @@ export function extractToolResultEvidence(event) {
   if (typeof callId !== "string" || callId === "" || !Number.isFinite(seq)) return null;
   const text = messageText(message);
   const isError = message.isError === true;
-  const verdictFor = (tool) => {
-    const verdict = classify({ tool, text, isError });
-    return {
-      result: verdict.result,
-      verify: { kind: verdict.verify?.kind ?? "none", summary: String(verdict.verify?.summary ?? "").slice(0, 200) },
-      errorSnippet: String(verdict.errorSnippet ?? "").slice(0, 400),
-      ...(verdict.weak ? { weak: verdict.weak } : {}),
-    };
+  // 预计算证据可被写入图文件/备份，所有桶的摘要都不得夹带工具输出正文。
+  const safeSummary = (kind, fallback) => {
+    if (kind === "exit" || kind === "diff" || kind === "test" || kind === "read" || kind === "none" || kind === "no-exit") return fallback;
+    if (kind === "write") return "write completed";
+    if (kind === "host-error") return "host reported error";
+    if (kind === "error-line") return "error line detected";
+    if (kind === "hard-error") return "hard error detected";
+    return String(kind ?? "none").slice(0, 40);
   };
+  const verdictFor = (tool) => {
+    const raw = classify({ tool, text, isError });
+    const kind = raw.verify?.kind ?? "none";
+    const verdict = {
+      result: raw.result,
+      verify: { kind, summary: safeSummary(kind, String(raw.verify?.summary ?? "").slice(0, 200)) },
+      errorSnippet: "",
+      ...(raw.weak ? { weak: raw.weak } : {}),
+    };
+    const facts = extractValueFacts({
+      tool,
+      result: text,
+      resultKind: resultKindForValueFacts(raw, tool, undefined),
+      evidenceSeq: seq,
+    });
+    return { verdict, facts };
+  };
+  const shell = verdictFor("bash");
+  const write = verdictFor("write");
+  const read = verdictFor("read");
+  const local = verdictFor("todo_write");
+  const other = verdictFor("x");
   return {
     callId,
     seq,
-    verdicts: {
-      shell: verdictFor("bash"),
-      write: verdictFor("write"),
-      read: verdictFor("read"),
-      local: verdictFor("todo_write"),
-      other: verdictFor("x"),
-    },
+    verdicts: { shell: shell.verdict, write: write.verdict, read: read.verdict, local: local.verdict, other: other.verdict },
+    valueFacts: { shell: shell.facts, write: write.facts, read: read.facts, local: local.facts, other: other.facts },
   };
 }
 
@@ -399,8 +416,26 @@ export function settleToolResultFromEvidence(g, state, evidence) {
   });
   const seq = Number(evidence.seq);
   if (edge.evidence && typeof edge.evidence === "object" && Number.isFinite(seq)) edge.evidence.end = seq;
-  // 未持久化原始输出，无法重新抽取结果值事实；清掉陈旧字段以免误导。
-  delete edge.valueFacts;
+  // 恢复预计算的值事实（只保留最小六字段）；旧证据没有该字段时清掉陈旧值。
+  const bucket = evidenceBucket(toolName);
+  const storedFacts = Array.isArray(evidence?.valueFacts?.[bucket]) ? evidence.valueFacts[bucket] : [];
+  const restoredFacts = storedFacts.filter((fact) =>
+    fact && typeof fact === "object" && !Array.isArray(fact) &&
+    typeof fact.kind === "string" && (typeof fact.value === "string" || typeof fact.value === "number" || typeof fact.value === "boolean") &&
+    typeof fact.quote === "string" && fact.quote !== "" &&
+    Number.isSafeInteger(fact.evidenceSeq) && fact.evidenceSeq >= 0 &&
+    Number.isSafeInteger(fact.validAtSeq) && fact.validAtSeq >= 0 &&
+    typeof fact.source === "string" && fact.source !== ""
+  ).slice(0, 8).map((fact) => ({
+    kind: fact.kind,
+    value: fact.value,
+    quote: fact.quote.slice(0, 320),
+    evidenceSeq: fact.evidenceSeq,
+    validAtSeq: fact.validAtSeq,
+    source: fact.source,
+  }));
+  if (restoredFacts.length > 0) edge.valueFacts = restoredFacts;
+  else delete edge.valueFacts;
   return { changed: true, note: `${edgeId} → ${verdict.result}` };
 }
 

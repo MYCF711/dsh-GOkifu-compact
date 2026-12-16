@@ -267,7 +267,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     const id = parsePresetRowId(block.lines[0] ?? "");
     if (id !== null) userIds.add(id);
   }
-  const requestedForeignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
+  const requestedForeignBase = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
   const existingForeignRows = extractForeignRows(homePatchText);
   const existingOwner = foreignOwnerOf(homePatchText);
   // 归属 profile 被移除/改名后，记录里的名字只是孤儿标记：其它 profile 正常退出时可回收旧覆盖段；
@@ -279,10 +279,6 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const ownedByOtherProfile =
     existingForeignRows.length > 0 && existingOwner !== null && existingOwner !== profile && ownerStillExists;
   const keepExistingForeign = ownedByOtherProfile || (extra?.preserveForeign === true && existingForeignRows.length > 0);
-  // 共享 DSH_HOME 的其它 profile 不拥有这个子段：即使它关闭/改了自己的选项，也不许清掉或换掉现有归属。
-  // 清单读取失败等无法重算授权时也保留已有托管段，由调用方报告原因并等待重试。
-  const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
-  const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
   // 自愈登记同样按归属 profile 保护：其它 profile 正常退出（空计划）不能剥掉当前归属的登记行；
   // 归属 profile 被移除/改名后，允许其它 profile 回收旧段。无归属标记的旧托管段按旧行为归当前调用者。
   const existingSelfRows = extractSelfRows(homePatchText);
@@ -304,12 +300,24 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const effectiveRows = conflictingIdSet.size > 0 ? selfRows.filter((row) => !conflictingIdSet.has(row.id)) : selfRows;
   // 归属标签必须跟实际保留的自愈行一致：全部被同 ID 冲突过滤掉的 profile 不能凭空留下空归属段。
   const selfOwner = effectiveRows.length > 0 ? (ownedSelfByOtherProfile ? existingSelfOwner : profile) : null;
+  // 最终保留的自愈行（含其它 profile 的自定义行）优先：本次新第三方请求若同 ID，拒绝该请求，
+  // 不生成“自愈行 + 后写默认行”的同 ID 覆盖；不冲突的第三方 ID 仍正常登记。
+  const effectiveSelfIds = new Set(effectiveRows.map((row) => row.id));
+  const foreignRequestRejectedIds = keepExistingForeign
+    ? []
+    : requestedForeignBase.filter((row) => effectiveSelfIds.has(row.id)).map((row) => row.id);
+  const requestedForeignRows = keepExistingForeign
+    ? requestedForeignBase
+    : requestedForeignBase.filter((row) => !effectiveSelfIds.has(row.id));
+  const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
+  const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
   const foreignConflict =
-    ownedByOtherProfile && requestedForeignRows.length > 0
+    ownedByOtherProfile && requestedForeignBase.length > 0
       ? existingOwner
       : conflictingIds.length > 0
         ? existingOwner ?? profile
         : null;
+  const foreignRequestConflict = foreignRequestRejectedIds.length > 0;
   const base = stripManagedSection(homePatchText);
   if (effectiveRows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
@@ -387,8 +395,9 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     };
   }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict };
+  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict };
   if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
+  if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
   return plan;
 }
 
@@ -606,6 +615,17 @@ export function healHomePatch({
   const foreignNotice = (plan) => {
     const owner = plan?.foreignConflict ?? null;
     const ids = Array.isArray(plan?.conflictingIds) ? [...plan.conflictingIds] : [];
+    const rejected = Array.isArray(plan?.foreignRequestRejectedIds) ? [...plan.foreignRequestRejectedIds] : [];
+    if (rejected.length > 0) {
+      return {
+        wrote: false,
+        reason: "foreign-conflict",
+        foreignConflict: owner,
+        conflictingIds: rejected,
+        foreignRequestConflict: true,
+        detail: `第三方覆盖请求与保留的自愈行同 ID，已拒绝：${rejected.join(", ")}`,
+      };
+    }
     if (ids.length > 0) {
       return {
         wrote: false,
@@ -625,7 +645,7 @@ export function healHomePatch({
   };
   const conflictResult = (plan, resolutionError) => {
     let result;
-    if (plan?.foreignConflict) result = foreignNotice(plan);
+    if (plan?.foreignConflict || plan?.foreignRequestConflict) result = foreignNotice(plan);
     else result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
     if (resolutionError) result.warning = resolutionError;
     return result;
@@ -730,11 +750,13 @@ export function healHomePatch({
       tempPath = null;
       const result = { wrote: true, ids: finalPlan.ids, path: homePatch };
       if (resolutionError) result.warning = resolutionError;
-      if (finalPlan.foreignConflict) {
+      if (finalPlan.foreignConflict || finalPlan.foreignRequestConflict) {
         const notice = foreignNotice(finalPlan);
-        result.foreignConflict = notice.foreignConflict;
+        if (typeof notice.foreignConflict === "string") result.foreignConflict = notice.foreignConflict;
+        else delete result.foreignConflict;
         result.foreignRequestSkipped = true;
         result.foreignNotice = notice.detail;
+        if (Array.isArray(notice.conflictingIds) && notice.conflictingIds.length > 0) result.conflictingIds = notice.conflictingIds;
       }
       return result;
     }

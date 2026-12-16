@@ -46,7 +46,12 @@ import {
 export const tests = {};
 
 /** 一次性的假 DSH_HOME。 */
-const mkHome = () => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-layout-"));
+const createdLayoutHomes = [];
+const mkHome = () => {
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-layout-"));
+  createdLayoutHomes.push(home);
+  return home;
+};
 
 /**
  * 按宿主形态写日志：**每条事件一个独立 zstd 帧**，首尾相接落进同一个文件。
@@ -293,6 +298,18 @@ tests["S8 跨相邻帧拆开的 UTF-8 字节由增量解码器还原；损坏间
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+// 所有用例统一兜底清理临时 home（断言中途抛错也不会漏目录）。
+for (const [name, fn] of Object.entries(tests)) {
+  tests[name] = async (t) => {
+    const before = createdLayoutHomes.length;
+    try {
+      return await fn(t);
+    } finally {
+      for (const dir of createdLayoutHomes.splice(before)) nodeFs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
 
 // 能力探测：测试自身用 zlib.zstdCompressSync 造帧，读取面依赖 zlib.zstdDecompressSync。
 // 运行时不具备任一能力时按用例显式跳过（而不是在注册后运行到 TypeError）。

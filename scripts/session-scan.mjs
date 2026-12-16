@@ -113,10 +113,18 @@ export function main(argv = process.argv.slice(2)) {
     console.log("需要 --file <session.v4.jsonl.zstd>，或 --session <id 前缀> + DSH_HOME");
     return 2;
   }
-  const { text, frames, okFrames, badFrames = 0 } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
+  const { text, frames, okFrames, badFrames = 0, unsupported = false, error = null } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
   const stats = ledgerStats(text);
+  if (unsupported) {
+    if (argv.includes("--json")) {
+      console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: false, unsupported: true, error, bytes: text.length, ...stats }, null, 2));
+    } else {
+      console.error(`会话扫描失败：${error ?? "当前 Node 不支持 zstd 解压"}`);
+    }
+    return 1;
+  }
   if (argv.includes("--json")) {
-    console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: badFrames === 0, bytes: text.length, ...stats }, null, 2));
+    console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: badFrames === 0, unsupported: false, bytes: text.length, ...stats }, null, 2));
     return 0;
   }
   console.log(`== 会话扫描 · ${nodePath.basename(nodePath.dirname(file))} ==`);

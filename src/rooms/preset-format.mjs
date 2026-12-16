@@ -183,6 +183,7 @@ export function parseEngineBlock(text) {
   const config = {};
   let configIndent = -1;
   let fieldIndent = -1;
+  let directFieldIndent = -1;
   let configError = null;
   for (let i = start + 1; i < end; i += 1) {
     if (skip[i]) continue;
@@ -192,6 +193,9 @@ export function parseEngineBlock(text) {
     const content = line.slice(lead);
     if (content.startsWith("#")) continue;
     if (configIndent < 0) {
+      // 只把引擎条目自己的直接字段当成引擎 config；metadata.config 等嵌套键必须跳过。
+      if (lead > indent.length && directFieldIndent < 0) directFieldIndent = lead;
+      if (directFieldIndent >= 0 && lead !== directFieldIndent) continue;
       const m = /^config\s*:(.*)$/.exec(content);
       if (m === null) continue;
       const rest = m[1].trim();
@@ -227,7 +231,31 @@ export function parseEngineBlock(text) {
       configError = `config 字段 ${m[1]} 是 YAML 集合/嵌套结构（${rawValue.slice(0, 24)}），无法安全保留类型`;
       break;
     }
-    const value = parseScalar(m[2]);
+    let value;
+    const quotedValue = rawValue.startsWith("'") || rawValue.startsWith('"');
+    if (m[1] === "foreignPresets" && !quotedValue && rawValue.startsWith("[")) {
+      const close = rawValue.indexOf("]");
+      if (close < 0 || rawValue.slice(close + 1).replace(/#.*$/, "").trim() !== "") {
+        configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
+        break;
+      }
+      const inner = rawValue.slice(1, close).trim();
+      if (inner === "") value = "";
+      else {
+        const items = inner.split(",").map((item) => {
+          let t = item.trim();
+          if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) t = t.slice(1, -1).trim();
+          return t;
+        });
+        if (items.some((item) => item === "" || /[\[\]{}]/.test(item))) {
+          configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
+          break;
+        }
+        value = items.join(",");
+      }
+    } else {
+      value = parseScalar(m[2]);
+    }
     if (value === undefined) {
       configError = `无法解析 config 字段 ${m[1]}`;
       break;

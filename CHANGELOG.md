@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C730 | CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-clos… |
 | C729 | CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保… |
 | C728 | CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离 |
 | C727 | CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存 |
@@ -657,6 +658,16 @@
 # 更新记录
 
 ## 未发布
+
+### C730 · CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-closed 组合校验
+
+逐项闭环 fork PR #2 第十五轮审查（review `6377588502`，commit `87f37ab`；23 Major / 16 Minor / 3 Nitpick + Security 附加意见），并补强测试与文档：
+
+- **引擎/证据**：`#maybeRehydrateHistory` 交接 `stepEdges` 且已结算边不回 `pendingEdges`；离线提交后各拒绝分支清 `coveredStart/coveredEnd` 防失败推进覆盖区间；候选日志先按欠账区间与起点输入验证；新折痕改按 JSON 键多重集差检测并查重叠；扫描不完整时不把空日志确认成空历史；`ensureOfflineSummaryPreset` 隔离 `agentPresets` getter 异常；孤儿证据保留并恢复合法 `valueFacts`（keeper 输出/恢复脱敏摘要与六字段值事实）；`offline-fold` 读取默认模型跳过块标量正文。
+- **安全 fail-closed**：离线补折 preset 注册后**必须**通过 `inspectCompositions()` 确认仅挂载 `offline-guard`（无接口/校验失败/重复注册不可证均拒绝派发），宿主 0.2/0.3 契约均提供该接口，测试夹具同步实现。
+- **preset/YAML/UI/CLI**：`foreign-presets` 保留带点号 YAML anchor 名、按每个原生块后续同 ID 部分更新计算最终 disabled/config 并合并直写字段；`parseEngineBlock` 只认直接 `config:` 层并把未加引号 flow 列表归一为逗号字符串（引号字面量保留）；`user-patch` 先算保留自愈行再过滤外来请求冲突 ID 并报告拒绝；`yaml-block-scalar` 支持同列序列与属性行父键边界；UI 用 `statSync dev:ino` 检测硬链接/目录别名物理目标、支持跨行 flow `config` 并校验闭合、空字符串显式配置；`apply-pending-preset` 校验 profile 名、扫描不完整非零退出、两阶段批内目标独立性检查与冲突计数非零退出；client 暂存命令对 profile/home 做 shell 引用；`session-scan` 输出 unsupported/complete/error 并失败退出；`sync-doc-numbers` 接受「未记录」锚点。
+- **持久化/日志**：`zstd-log` 仅接受首条匹配 session 头并拒绝额外 session 头，校验 zstd Block_Size/RLE 防坏块吞帧；`kifu-model` 严格校验 `historyOrphans.seq/verify/kind/summary` 并清洗 `valueFacts`；`kifu-persist` 以 WeakSet 区分需全量重写与历史截断图、隔离重放/解码坏 delta、恢复合并收集 retired/retargeted ID 参与碰撞重映射并校验边端点、`foldCount` 按首次加载快照增量合并。
+- **文档与测试**：README 卸载/回滚补共享 `DSH_HOME` 前置条件与清理后空 patch 写 `[]` 或删文件；发布说明修正快照优先顺序与第三方插件停机升级需两次启动；`test/verify-install.mjs` 的 `clauseIsEmpty` 检验区间实际最小可行版本；收紧 backfill-idle/e2e/button、engine-harness（无头参数与落盘、缺日志不占名额）、session-log-layout、foreign-presets、r14/r3、ws-install 与 UI 断言并全部回收临时目录。
 
 ### C729 · CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保存隔离
 
