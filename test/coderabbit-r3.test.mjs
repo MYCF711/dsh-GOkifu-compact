@@ -57,7 +57,7 @@ tests["CR3-01 persist：按图隔离 delta 不可读状态，G2 成功加载不�
     t.eq(g2.nodes.n2?.seq, 2, "G2 含磁盘 delta 节点");
     t.eq(store.isDeltaUnreadable(sid, g2), false, "G2 自身可读");
     t.eq(store.isDeltaUnreadable(sid, g1), true, "G2 成功不得解除 G1 的不可读标记");
-    t.eq(store.isDeltaUnreadable(sid), true, "无 graph 兼容查询仍看到 G1 未恢复");
+    t.eq(store.isDeltaUnreadable(sid), false, "无 graph 查询不再依赖可能被丢弃图污染的会话计数");
 
     // G1 本地也新建了 n2（与磁盘 delta 冲突），标脏后恢复必须把本地新节点改配到 n3。
     const local = addAgentNode(g1, { seq: 3, text: "local" });
@@ -197,7 +197,7 @@ tests["CR3-03 persist：边 ID 冲突恢复重分配，并重写节点 via/foldM
     t.eq(g1.foldMarks.at(-1)?.edgeIds?.includes("e1"), false, "折痕不得残留指向磁盘边的旧 e1");
     t.eq(g1.nextEdge >= 3, true, "nextEdge 推进");
     t.eq(store.isDeltaUnreadable(sid, g1), false, "retry 后清除不可读");
-    t.eq(store.isDeltaUnreadable(sid), false, "session 级不可读集合清空");
+    t.eq(store.isDeltaUnreadable(sid), false, "无 graph 查询不读取已废弃的会话计数");
 
     // retryDeltaRecovery 已标记 needsFullRewrite：健康小改也必须全量替换基线，不能 append。
     addUserNode(g1, { seq: 3, text: "after-retry" });

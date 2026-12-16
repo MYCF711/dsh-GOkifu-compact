@@ -7,6 +7,7 @@ import nodeOs from "node:os";
 import nodePath from "node:path";
 import nodeZlib from "node:zlib";
 import { spawnSync } from "node:child_process";
+import nodeCrypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { addAgentNode, addEdge, addUserNode, createGraph } from "./graph-fixtures.mjs";
@@ -18,6 +19,13 @@ import { readForeignPresetsSpecInfo, saveConfig, UI_API_SCHEMA_VERSION } from ".
 import { sanitizeSummaryIds } from "../src/rooms/fold-quality.mjs";
 import { hasNativeCompaction, hasEngineCompaction, buildOverrideRow } from "../src/rooms/foreign-presets.mjs";
 import { load as loadEngine, makeCtx } from "./engine-harness.test.mjs";
+
+const testSha256 = (value) => nodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+const writePendingWithMeta = (liveFile, pendingText) => {
+  const liveText = nodeFs.readFileSync(liveFile, "utf8");
+  nodeFs.writeFileSync(`${liveFile}.pending`, pendingText);
+  nodeFs.writeFileSync(`${liveFile}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: testSha256(liveText), pendingSha256: testSha256(pendingText) }));
+};
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 const ROOT = nodePath.resolve(HERE, "..");
@@ -383,7 +391,7 @@ tests["R14-09 CLI：apply-pending-preset 子命令经 npm bin 入口转发到真
     ].join("\n"));
     const live = nodePath.join(pkgDir, "cordis.patch.yml");
     const pendingText = nodeFs.readFileSync(live, "utf8").replace("maxTokens: 8192", "maxTokens: 2048");
-    nodeFs.writeFileSync(`${live}.pending`, pendingText);
+    writePendingWithMeta(live, pendingText);
     const cli = nodePath.join(ROOT, "scripts", "cli.mjs");
     const run = spawnSync(process.execPath, [cli, "apply-pending-preset", "--write", "--home", home, "--profile", "desktop"], { encoding: "utf8" });
     t.eq(run.status, 0, `CLI 子命令应转发并成功：${run.stdout}\n${run.stderr}`);

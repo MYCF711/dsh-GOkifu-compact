@@ -67,14 +67,24 @@ export function replaceCompactionBlock(text, blockLines) {
 /** 在保留原始换行符（含 CRLF）的文本里，按 parseEngineBlock 的行范围替换 raw。 */
 export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
   if (!parsed || typeof parsed.raw !== "string" || !Number.isInteger(parsed.rawStartLine) || !Number.isInteger(parsed.rawEndLine)) return null;
-  const matches = [...String(text).matchAll(/\r?\n/g)];
-  const offsetOf = (line) => (line <= 0 ? 0 : matches[line - 1].index + matches[line - 1][0].length);
-  if (parsed.rawEndLine > matches.length + 1) return null;
+  const source = String(text);
+  const matches = [...source.matchAll(/\r?\n/g)];
+  const offsetOf = (line) => {
+    if (line <= 0) return 0;
+    if (line === matches.length + 1) return source.length; // 末项独占结束行的 EOF 哨兵
+    if (line > matches.length + 1) return null;
+    return matches[line - 1].index + matches[line - 1][0].length;
+  };
   const start = offsetOf(parsed.rawStartLine);
   const end = offsetOf(parsed.rawEndLine);
-  if (!(start <= end) || end > text.length) return null;
-  const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(text) ? "\r\n" : "\n");
-  return text.slice(0, start) + rewrittenRaw.replace(/\n/g, eol) + text.slice(end);
+  if (start === null || end === null || !(start <= end) || end > source.length) return null;
+  const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(source) ? "\r\n" : "\n");
+  const rewritten = rewrittenRaw.replace(/\n/g, eol);
+  const original = source.slice(start, end);
+  // raw 只含块本体、不含块尾换行；原文到下一项起点之间的分隔换行必须保留，避免粘连下一条 `- id:`。
+  const trailingEol = /(?:\r?\n)$/.exec(original)?.[0] ?? "";
+  const separator = trailingEol !== "" && !/(?:\r?\n)$/.test(rewritten) ? trailingEol : "";
+  return source.slice(0, start) + rewritten + separator + source.slice(end);
 }
 
 /** 我们的引擎块（不含缩进，缩进由 replaceCompactionBlock 加）。 */

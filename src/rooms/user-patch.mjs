@@ -159,35 +159,51 @@ const MANAGED_SECTION_MARKERS = new Set([MANAGED_MARKER, FOREIGN_MARKER]);
 /** 在一条 preset 块内把 compaction-basic 换成 gokifu-compact/engine（找不到返回 null）。
  *  结构化 preset 只认 config.plugins 下的真实成员；metadata.examples 等嵌套示例不改。 */
 export function swapCompactionMember(lines) {
+  return swapCompactionMemberWithReport(lines).lines;
+}
+
+/** 同 swapCompactionMember，同时报告无法安全替换的原生压缩成员（结构化 preset 任一失败即拒绝整条）。 */
+export function swapCompactionMemberWithReport(lines) {
   const next = [...lines];
   const found = findCompactionPluginMembers(next);
-  let swapped = false;
-  const trySwapPair = (i, j) => {
-    if (j !== i + 1) return;
-    const idLine = /^(\s*)-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
+  const unreplaced = [];
+  const nativeIdRe = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
+  const trySwapPair = (i, j, requireAdjacent) => {
+    if (requireAdjacent && j !== i + 1) return false;
+    const idLine = /^(\s*-\s+)(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
     const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[j]);
-    if (idLine === null || nameLine === null) return;
-    if (nameLine[1].length !== idLine[1].length + 2) return;
+    if (idLine === null || nameLine === null) return false;
+    if (nameLine[1].length !== idLine[1].length) return false;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
-    next[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
+    next[i] = `${idLine[1]}id: gokifu-compact${idComment}`;
     next[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
-    swapped = true;
+    return true;
   };
   if (found.structured) {
+    let swapped = false;
     for (const member of found.members) {
-      if (member.nameIndex === null) continue;
-      trySwapPair(member.idIndex, member.nameIndex);
+      const native = nativeIdRe.test(next[member.idIndex] ?? "");
+      if (!native) continue;
+      const ok = member.nameIndex !== null && trySwapPair(member.idIndex, member.nameIndex, false);
+      if (!ok) {
+        unreplaced.push((next[member.idIndex] ?? "").trim());
+        continue;
+      }
+      swapped = true;
     }
-    return swapped ? next : null;
+    // 不允许提交只换了一部分原生压缩成员的 preset：任一成员无法安全替换就整条拒绝。
+    if (unreplaced.length > 0) return { lines: null, unreplaced };
+    return { lines: swapped ? next : null, unreplaced: [] };
   }
   const tracker = createBlockScalarTracker();
   const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
+  let swapped = false;
   for (let i = 0; i < next.length - 1; i += 1) {
     if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
-    trySwapPair(i, i + 1);
+    if (trySwapPair(i, i + 1, true)) swapped = true;
   }
-  return swapped ? next : null;
+  return { lines: swapped ? next : null, unreplaced: [] };
 }
 
 /** 去掉 home 层里我们托管的那一段（标记行之后、到文件末尾；我们总是把它放在最后）。 */
@@ -337,7 +353,21 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     // 关了还生效，比一开始没开更糟。
     const hadSection = findTopLevelMarkerOffset(homePatchText, MANAGED_SECTION_MARKERS) >= 0;
     if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict };
-    return { needed: base !== (homePatchText ?? ""), next: base, ids: [], foreignConflict };
+    // 清掉最后一段托管覆盖后若没有任何根条目，必须留下合法的顶层空数组；空文件会让
+    // dsh-app-boot 的 parsePatchList 直接抛「must be a top-level YAML array」。
+    const LF0 = String.fromCharCode(10);
+    const baseLines = base.split(/\r?\n/);
+    const significant = baseLines.filter((line) => {
+      const trimmed = line.trim();
+      return trimmed !== "" && !trimmed.startsWith("#");
+    });
+    const hasDocMarker = significant[0]?.trim() === "---";
+    const rootSig = hasDocMarker ? significant.slice(1) : significant;
+    let cleaned = base;
+    if (rootSig.length === 0) {
+      cleaned = base.trim() === "" ? `[]${LF0}` : `${base.replace(/\s+$/, "")}${LF0}${LF0}[]${LF0}`;
+    }
+    return { needed: cleaned !== (homePatchText ?? ""), next: cleaned, ids: [], foreignConflict };
   }
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
@@ -639,6 +669,7 @@ export function healHomePatch({
         foreignConflict: owner,
         conflictingIds: rejected,
         foreignRequestConflict: true,
+        foreignRequestSkipped: true,
         detail: `第三方覆盖请求未应用，已拒绝：${rejected.join(", ")}${owner ? `（归属 profile=${owner}；当前 profile=${profile} 不会覆盖其归属段）` : ""}`,
       };
     }

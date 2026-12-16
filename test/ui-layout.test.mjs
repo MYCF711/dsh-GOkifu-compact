@@ -20,6 +20,7 @@ import nodeFs from "node:fs";
 import nodeOs from "node:os";
 import nodePath from "node:path";
 import { spawnSync } from "node:child_process";
+import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
@@ -411,7 +412,8 @@ tests["C694 保存结果显示必须区分「已暂存未生效」与「已生�
   t.includes(src, "saved.applied === false", "必须用宿主返回的 applied 判断是否真正生效");
   t.includes(src, "applyPendingCommands", "暂存态必须经统一命令构造函数告诉用户怎么应用");
   t.includes(src, "Linux / macOS（bash/zsh）", "暂存态命令必须区分 POSIX shell");
-  t.includes(src, "Windows（PowerShell / CMD）", "暂存态命令必须区分 Windows shell，避免跨平台粘贴失败");
+  t.includes(src, "Windows PowerShell", "暂存态命令必须单独给出 PowerShell 命令");
+  t.includes(src, "Windows CMD", "暂存态命令必须单独给出 CMD 命令，避免跨平台粘贴失败");
   t.eq(/重启 DSH 后生效/.test(src), false, "不许再出现无条件的「重启 DSH 后生效」——那是假话（光重启不应用）");
 };
 
@@ -431,7 +433,13 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
   t.includes(cmds.posix, "--profile desktop", "合法 profile 名不加引号");
   t.includes(cmds.posix, `--home '${winHome}'`, "POSIX 下带空格 home 作为单个参数");
   t.includes(cmds.windows, "--profile desktop", "Windows 下合法 profile 名不加单引号");
-  t.includes(cmds.windows, `--home "${winHome}"`, "Windows 双引号保持带空格 home 为单个参数");
+  t.includes(cmds.windows, `--home "${winHome}"`, "CMD 双引号保持带空格 home 为单个参数");
+  const dollarHome = `C:${sep}Users${sep}$work${sep}.dsh`;
+  const dollarCmds = T.applyPendingCommands("desktop", dollarHome);
+  t.includes(dollarCmds.powershell, `--home '${dollarHome}'`, "PowerShell 使用单引号字面量，避免 $work 被展开");
+  t.includes(dollarCmds.windows, `--home "${dollarHome}"`, "CMD 继续使用双引号参数");
+  const apostropheCmds = T.applyPendingCommands("desktop", `it's home`);
+  t.includes(apostropheCmds.powershell, `--home 'it''s home'`, "PowerShell 内单引号翻倍转义");
   const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
   const scriptSrc = nodeFs.readFileSync(script, "utf8");
   t.includes(scriptSrc, 'flagValue("profile")', "脚本必须解析 --profile");
@@ -447,8 +455,11 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
       nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-fixture-bundle"] } } }), "utf8");
       nodeFs.writeFileSync(nodePath.join(bundleDir, "package.json"), JSON.stringify({ name: "dsh-fixture-bundle", dsh: { bundle: { patch: "./cordis.patch.yml" } } }), "utf8");
       const live = nodePath.join(bundleDir, "cordis.patch.yml");
-      nodeFs.writeFileSync(live, "- id: live-placeholder\n", "utf8");
+      const liveText = "- id: live-placeholder\n";
+      nodeFs.writeFileSync(live, liveText, "utf8");
       nodeFs.writeFileSync(`${live}.pending`, pendingText, "utf8");
+      const sha = (value) => nodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+      nodeFs.writeFileSync(`${live}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: sha(liveText), pendingSha256: sha(pendingText) }), "utf8");
       return live;
     };
     const webLive = seedProfile("web");

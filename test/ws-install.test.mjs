@@ -444,7 +444,8 @@ tests["S10e-2 profile/package.json 缺失：5 条占位红（首条带路径）�
   try {
     const profilePkg = nodePath.join(fixture.profileDir, "package.json");
     nodeFs.rmSync(profilePkg);
-    const result = verify(fixture.home);
+    // 固定稳定宿主版本：外部若带 DSH_RUNTIME_VERSION=0.2.1-rc.5，C707 预发布警告会占掉一个成功项。
+    const result = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1" });
     t.ok(!nodeFs.existsSync(profilePkg), "前置：清单应不存在");
     t.eq(result.checks.length, 20, "检查项数量（包仍能加载，C707 那项在）");
     // ② 组：从「声明了本包依赖」到「UI 挂载通道二选一」共 5 条

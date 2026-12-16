@@ -7,6 +7,12 @@
  * `structured_output`（它直接注册在子 Agent 作用域，不受祖先 restrict 遮蔽）。
  *
  * 目标：日志里夹带的行动请求无法诱使摘要子代理执行文件/命令/网络工具。
+ *
+ * 兼容性实证（2026-12-16 检查本机 DSH 运行时源码）：
+ *   · @deepseek-ai/dsh-tools 0.2.2-rc.5 / 0.3.0-rc.3 的 restrict() 会把祖先层
+ *     （父 agent → 子 agent）的 restrict 与当前层合并，`allow: []` 编译后不保留任何
+ *     继承工具；子代理自己作用域注册的 structured_output 不在继承层，仍可用。
+ *   · 因此无需依赖宿主的父级 deny 名单或固定全局工具枚举顺序。
  */
 export const name = "gokifu-offline-tool-guard";
 export const inject = ["tools"];

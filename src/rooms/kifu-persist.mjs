@@ -83,6 +83,7 @@ export function sessionPaths(root, sessionId) {
     dir,
     graphFile,
     deltaFile: `${graphFile}.delta.jsonl`,
+    historyIncompleteFile: `${graphFile}.history-incomplete`,
     indexFile: nodePath.join(dir, "index.md"),
     nodesDir: nodePath.join(dir, "nodes"),
     budgetFile: nodePath.join(root, LEDGER_BUDGET_FILE),
@@ -142,6 +143,15 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const unreadableBySession = new Map();
   /** 磁盘基线上已持久化 historyPending（回滚兼容保护，A1）。 */
   const historyPendingOnDisk = new Set();
+  const markHistoryIncomplete = (p) => {
+    port.writeFileSync(p.historyIncompleteFile, JSON.stringify({ version: 1 }), "utf8");
+  };
+  const clearHistoryIncompleteMarker = (id) => {
+    try { port.rmSync(sessionPaths(root, id).historyIncompleteFile, { force: true }); } catch { /* 标记清理失败不阻断提交 */ }
+  };
+  const hasHistoryIncompleteMarker = (p) => {
+    try { return port.existsSync(p.historyIncompleteFile); } catch { return false; }
+  };
 
   const scalarSnapshot = (graph) => {
     const snapshot = new Map();
@@ -246,7 +256,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let deltaDropped = null;
     let graphUnreadable = false;
     let graphUnreadableReason = null;
-    let historyTruncated = false;
+    let historyTruncated = hasHistoryIncompleteMarker(p);
     let staleBaseSeen = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
@@ -282,6 +292,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           if (badTail) {
             truncatedFrames = 1;
             historyTruncated = true;
+            // 截断前先持久化“历史不完整”：重启读到干净前缀时仍须保留可能尚在磁盘上的节点文档。
+            markHistoryIncomplete(p);
             // 截到最后一个好帧（防止后续追加接在半帧后面）
             const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
             port.writeFileSync(p.deltaFile, good, "utf8");
@@ -306,6 +318,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           //   并让下一次 flush 从空 delta 重新累积。
           truncatedFrames = 1;
           deltaDropped = String(deltaError?.message ?? deltaError);
+          markHistoryIncomplete(p);
           const rotated = quarantineBadDelta(p);
           if (rotated.ok) {
             historyTruncated = true;
@@ -320,7 +333,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         }
       }
       if (staleBaseSeen) needsFullRewrite.add(graph); // 旧基线帧已清理；下次提交全量重写确保干净
-      const incomplete = truncatedFrames > 0;
+      const incomplete = truncatedFrames > 0 || historyTruncated;
       if (incomplete) {
         incompleteGraphs.add(graph);
         if (historyTruncated) historyTruncatedGraphs.add(graph);
@@ -384,6 +397,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         backupError = String(backupFailure?.message ?? backupFailure);
       }
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
+      try { markHistoryIncomplete(p); } catch { /* 外层已降级，保留原始损坏原因 */ }
       incompleteGraphs.add(graph);
       historyTruncatedGraphs.add(graph);
       rememberLoadedGraph(graph, key, { deltaUnreadable: false });
@@ -778,10 +792,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       return { ok: false, error: `delta 恢复失败（保留当前图与磁盘文件）：${String(error?.message ?? error)}` };
     }
   }
-  function isDeltaUnreadable(id, graph = null) {
-    const key = String(id ?? "session");
-    if (graph !== null && graph !== undefined) return graphRecovery.get(graph)?.deltaUnreadable === true;
-    return (unreadableBySession.get(key) ?? 0) > 0;
+  function isDeltaUnreadable(_id, graph = null) {
+    // 只按图对象查询：无图会话计数会被已丢弃的加载对象污染，健康重载后仍误报不可读。
+    if (graph === null || graph === undefined || typeof graph !== "object") return false;
+    return graphRecovery.get(graph)?.deltaUnreadable === true;
   }
 
   function isIncompleteGraph(graph) {
@@ -804,6 +818,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     if (recovery.incomplete === true) {
       historyTruncatedGraphs.add(graph);
       incompleteGraphs.add(graph);
+      try { markHistoryIncomplete(p); } catch { /* 标记失败仍保留当前图保护 */ }
     } else if (!historyTruncatedGraphs.has(graph)) {
       incompleteGraphs.delete(graph);
     }
@@ -836,6 +851,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (recovery.incomplete === true) {
         historyTruncatedGraphs.add(graph);
         incompleteGraphs.add(graph);
+        try { markHistoryIncomplete(p); } catch { /* 标记失败仍保留当前图保护 */ }
       } else if (!historyTruncatedGraphs.has(graph)) {
         incompleteGraphs.delete(graph);
       }
@@ -997,6 +1013,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     return (nodesPendingMd.get(key)?.size ?? 0) > 0;
   }
 
+  /** 仅在实际恢复完整历史后由引擎调用：解除历史截断保护并删除持久化标记。 */
+  function clearHistoryTruncated(id, graph) {
+    const key = String(id ?? "session");
+    if (graph !== undefined && graph !== null) {
+      historyTruncatedGraphs.delete(graph);
+      incompleteGraphs.delete(graph);
+      needsFullRewrite.add(graph);
+    }
+    clearHistoryIncompleteMarker(key);
+  }
+
   /** 忘掉一个会话的三张表（将来 `session/disposed` 的唯一清理点；本次不接）。 */
   function forget(id) {
     const key = String(id ?? "session");
@@ -1005,6 +1032,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     nodesPendingMd.delete(key);
     unreadableBySession.delete(key);
     historyPendingOnDisk.delete(key);
+    clearHistoryIncompleteMarker(key);
   }
 
   return {
@@ -1018,5 +1046,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     isDeltaUnreadable,
     isIncompleteGraph,
     retryDeltaRecovery,
+    clearHistoryTruncated,
   };
 }

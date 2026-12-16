@@ -63,6 +63,7 @@ export const STOPPED_REASONS = Object.freeze({
   "graph-changed": "补折等待模型期间常驻图身份已替换（放弃旧结果并保留欠账）",
   "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
   "delta-unreadable": "持久化 delta 暂不可读（先恢复到基线合并，不拿不完整图继续写盘）",
+  "incomplete-graph": "图仍标记历史不完整（等待完整历史补回，禁止用截断图提交折痕）",
   "live-log": "日志刚更新仍在写入（活日志跳过，等下一轮）",
   "unsupported-zstd": "当前 Node 不支持 zstd 解压（无法读取会话日志）",
   "active-generation-changed": "等待模型期间会话恢复并完成折叠（活动代次已变，拒绝旧结果）",
@@ -280,7 +281,10 @@ export function readDefaultModel(home, profile = "") {
       if (probe.skipLine(line)) continue;
       const t = line.trim();
       if (t === "" || t.startsWith("#") || t === "---" || t === "...") continue;
-      if (/^-\s/.test(t)) rootIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+      if (t === "-" || /^-\s/.test(t)) {
+        rootIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+        break;
+      }
       break;
     }
   }

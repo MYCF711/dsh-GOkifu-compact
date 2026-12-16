@@ -392,15 +392,28 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
   // I15：损坏区间按实际消费范围计数；提前停止后（截止点/第二会话头）才出现的坏帧不计入实时回放。
   const badPositions = Array.isArray(scan.badPositions) ? scan.badPositions : [];
   let badCursor = 0;
+  let carry = "";
+  let decoder = new StringDecoder("utf8");
+  let lastEnd = -1;
+  const resetDecoderAndLine = () => {
+    decoder = new StringDecoder("utf8");
+    carry = "";
+  };
   const countBadBefore = (boundary) => {
+    let sawBad = false;
     while (badCursor < badPositions.length && badPositions[badCursor] < boundary) {
       out.badFrames += 1;
       badCursor += 1;
+      sawBad = true;
+    }
+    if (sawBad) {
+      // 损坏间隔同时切断未完成行与 UTF-8 解码状态；合法可跳过帧本身不会进入这里，仍保持连续拼接。
+      resetDecoderAndLine();
+      lastEnd = -1;
     }
   };
   const standardFrames = scan.frames.filter((frame) => !frame.skippable);
   out.frames = standardFrames.length;
-  let carry = "";
   const feed = (line) => {
     if (out.stopped) return;
     const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
@@ -443,15 +456,7 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     }
     carry = out.stopped ? "" : joined.slice(idx);
   };
-  // 相邻有效帧之间复用同一个增量 UTF-8 解码器：合法日志里一个中文字符/emoji 可能跨帧拆开，
-  // 逐帧 toString 会把两半都变成 U+FFFD。合法可跳过帧只是偏移间隔，不打断解码/行状态；
-  // 只有真正的损坏缺口或解压失败才同时重置解码器与 carry（避免缺口两侧残片拼成一条假事件）。
-  let decoder = new StringDecoder("utf8");
-  let lastEnd = -1;
-  const resetDecoderAndLine = () => {
-    decoder = new StringDecoder("utf8");
-    carry = "";
-  };
+  // 相邻有效帧之间复用同一个增量 UTF-8 解码器（合法可跳过帧不打断；损坏缺口在 countBadBefore 重置）。
   for (const frame of scan.frames) {
     if (out.stopped) break;
     countBadBefore(frame.start);

@@ -246,7 +246,8 @@ export function findCompactionPluginMembers(inputLines) {
   const firstIdRaw = firstItem === null ? "" : firstItem[1].trim();
   if (!/^['"]?preset-[A-Za-z0-9._-]+/.test(firstIdRaw)) return { structured: false, members: [] };
 
-  const fieldIndent = rootIndent + 2;
+  // 序列项首键实际列：`- id` 为 +2，`-  id`（短横后多空格）则为 +3；后续同级字段按同一列对齐。
+  const fieldIndent = rootIndent + ((/^-[ \t]*/.exec(contentOf(firstLine)) ?? ["- "])[0].length);
   let configIndex = -1;
   for (let i = nextVisible(firstIndex + 1); i >= 0; i = nextVisible(i + 1)) {
     const lead = leadOf(lines[i]);
@@ -299,7 +300,8 @@ export function findCompactionPluginMembers(inputLines) {
         continue;
       }
       // 组成员的直接字段才决定 id/group/config；首键可能是 group: true，不能要求 id 必须在首行。
-      const memberFieldIndent = seqIndent + 2;
+      // 成员列同样取本项短横后的实际首键列（兼容 `-  id:` 的额外空格，而非固定 +2）。
+      const memberFieldIndent = seqIndent + ((/^-[ \t]*/.exec(raw.slice(lead)) ?? ["- "])[0].length);
       const fields = [];
       const firstRest = raw.slice(lead).replace(/^-[ \t]*/, "");
       const firstEntry = parseKey(firstRest);

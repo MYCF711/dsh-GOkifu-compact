@@ -37,16 +37,17 @@ export function validatePending(livePath, pendingText, metaPath = null) {
   try { live = nodeFs.readFileSync(livePath, "utf8"); } catch { /* 实时文件不存在也允许，但基线核验会判为已变化 */ }
   if (live === pendingText) return { ok: false, reason: "与实时文件逐字相同，无需应用" };
   const resolvedMeta = metaPath ?? `${livePath}${PENDING_SUFFIX}${PENDING_META_SUFFIX}`;
-  if (nodeFs.existsSync(resolvedMeta)) {
-    let meta;
-    try { meta = JSON.parse(nodeFs.readFileSync(resolvedMeta, "utf8")); } catch { return { ok: false, reason: "暂存基线记录损坏，无法确认实时文件是否仍与暂存时一致" }; }
-    if (meta?.version !== 1 || typeof meta.liveSha256 !== "string" || typeof meta.pendingSha256 !== "string") {
-      return { ok: false, reason: "暂存基线记录格式无效，无法确认实时文件是否仍与暂存时一致" };
-    }
-    if (pendingTextSha256(pendingText) !== meta.pendingSha256) return { ok: false, reason: "暂存文件与面板写入时的基线记录不一致（可能被改写）" };
-    if (live === null || pendingTextSha256(live) !== meta.liveSha256) {
-      return { ok: false, reason: "实时 preset 在面板暂存后已变化（安装更新/停机维护或其它修改），拒绝用旧快照覆盖；请重新保存生成新的暂存" };
-    }
+  if (!nodeFs.existsSync(resolvedMeta)) {
+    return { ok: false, reason: "暂存缺少基线记录（上次写入未完成，或是未绑定实时版本的旧版暂存），无法确认实时文件是否仍一致；请重新在面板保存生成完整暂存" };
+  }
+  let meta;
+  try { meta = JSON.parse(nodeFs.readFileSync(resolvedMeta, "utf8")); } catch { return { ok: false, reason: "暂存基线记录损坏，无法确认实时文件是否仍与暂存时一致" }; }
+  if (meta?.version !== 1 || typeof meta.liveSha256 !== "string" || typeof meta.pendingSha256 !== "string") {
+    return { ok: false, reason: "暂存基线记录格式无效，无法确认实时文件是否仍与暂存时一致" };
+  }
+  if (pendingTextSha256(pendingText) !== meta.pendingSha256) return { ok: false, reason: "暂存文件与面板写入时的基线记录不一致（可能写入中断或被改写）" };
+  if (live === null || pendingTextSha256(live) !== meta.liveSha256) {
+    return { ok: false, reason: "实时 preset 在面板暂存后已变化（安装更新/停机维护或其它修改），拒绝用旧快照覆盖；请重新保存生成新的暂存" };
   }
   return { ok: true };
 }

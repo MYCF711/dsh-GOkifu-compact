@@ -61,7 +61,7 @@ import { fileURLToPath } from "node:url";
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
 import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
-import { parseEngineBlock, renderEngineBlock, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
+import { parseEngineBlock, renderEngineBlock, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
 //   `engine.mjs` 一直正确 import，这里漏了 ⇒ dryRun 的 backfill 路径会 ReferenceError。
 //   此前没被测出来，是因为守卫写的是 `t.includes(src, "closeoutTimeoutAdvice(")`（字符串匹配），
@@ -1602,7 +1602,41 @@ export function saveConfig(patch, options = {}) {
   // 避免被拒绝的保存留下前几个 preset 的 .pending 被之后的 apply 命令应用。
   const plans = [];
   for (const preset of presets) {
-    const parsed = parseEngineBlock(preset.text);
+    const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
+    const metaPath = `${pendingPath}${PENDING_META_SUFFIX}`;
+    let editText = preset.text;
+    let liveSha256 = pendingTextSha256(preset.text);
+    if (nodeFs.existsSync(pendingPath)) {
+      // 连续保存：继续编辑 .pending，但“外部修改基线”必须沿用第一次暂存时的实时文件摘要，
+      // 绝不能把旧暂存的摘要刷成 liveSha（实时文件并未变化时会误判且无法通过重存修复）。
+      let pendingRaw;
+      try { pendingRaw = nodeFs.readFileSync(pendingPath, "utf8"); } catch (error) {
+        throw new Error(`无法读取已有暂存 ${pendingPath}：${String(error?.message ?? error)}`);
+      }
+      let liveRaw = null;
+      try { liveRaw = nodeFs.readFileSync(preset.file, "utf8"); } catch (error) {
+        if (error?.code !== "ENOENT") throw new Error(`无法读取实时 preset ${preset.file}：${String(error?.message ?? error)}`);
+      }
+      if (!nodeFs.existsSync(metaPath)) {
+        // 旧版遗留或上次在发布元数据前中断：该暂存不可安全应用，也不作为连续编辑的基线；
+        // 本次保存改为从实时文件重新起算（apply 端仍拒绝磁盘上无元数据的旧暂存）。
+        if (liveRaw === null) throw new Error(`已有暂存 ${pendingPath} 缺少基线记录且实时 preset 不存在；无法安全保存`);
+        editText = liveRaw;
+        liveSha256 = pendingTextSha256(liveRaw);
+      } else {
+        let meta;
+        try { meta = JSON.parse(nodeFs.readFileSync(metaPath, "utf8")); } catch { meta = null; }
+        if (!meta || meta.version !== 1 || typeof meta.liveSha256 !== "string" || typeof meta.pendingSha256 !== "string" || pendingTextSha256(pendingRaw) !== meta.pendingSha256) {
+          throw new Error(`已有暂存 ${pendingPath} 的基线记录无效或与暂存正文不一致；拒绝基于它继续保存`);
+        }
+        if (liveRaw === null || pendingTextSha256(liveRaw) !== meta.liveSha256) {
+          throw new Error(`实时 preset 已在首次暂存后发生变化，不能继续保存旧暂存；请重新加载面板并合并最新实时内容后再保存`);
+        }
+        editText = pendingRaw;
+        liveSha256 = meta.liveSha256;
+      }
+    }
+    const parsed = parseEngineBlock(editText);
     if (parsed === null) continue;
     if (parsed.configError) {
       throw new Error(`无法安全解析 ${preset.file} 的引擎配置块（${parsed.configError}）；拒绝暂存以免丢失其它字段`);
@@ -1610,21 +1644,22 @@ export function saveConfig(patch, options = {}) {
     const next = { ...parsed.config, ...clean };
     lastConfig = next;
     const block = renderEngineBlock(next, parsed.indent, parsed.commentLines);
-    const text = preset.text.replace(parsed.raw, block);
-    if (text === preset.text) continue;
-    const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-    const secretInSource = findSecretLike(preset.text);
+    // 按原文行范围替换（保留 CRLF/块尾分隔换行）；直接字符串替换找不到 LF 化后的 raw 会静默丢弃修改。
+    const text = replaceEngineBlockRaw(editText, parsed, block);
+    if (text === null) throw new Error(`无法按原文行范围替换 ${preset.file} 的引擎配置块；拒绝暂存`);
+    if (text === editText) continue;
+    const secretInSource = findSecretLike(editText);
     const secretInNew = findSecretLike(block).filter((key) => !secretInSource.includes(key));
     if (secretInNew.length > 0) {
       throw new Error(`拒绝写入疑似密钥（${secretInNew.join("、")}）：密钥不得进 preset，也不得进备份`);
     }
-    plans.push({ preset, text, pendingPath, secretInSource, liveSha256: pendingTextSha256(preset.text), pendingSha256: pendingTextSha256(text) });
+    plans.push({ preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256: pendingTextSha256(text) });
   }
   // 配置/语法全部校验通过后再做跨 profile 物理目标独立性检查（只读，不写盘）；
   // 这样非法配置优先报自己的解析错误，不会先被其它 profile 的扫描问题掩盖。
   if (plans.length > 0) assertProfilePresetTargetsIndependent(home, profile, presets);
   // 全部通过后再备份并写 staging。
-  for (const { preset, text, pendingPath, secretInSource, liveSha256, pendingSha256 } of plans) {
+  for (const { preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256 } of plans) {
     if (secretInSource.length > 0) {
       backupSkipped = {
         file: preset.file,
@@ -1643,9 +1678,23 @@ export function saveConfig(patch, options = {}) {
       nodeFs.copyFileSync(nodeFs.existsSync(pendingPath) ? pendingPath : preset.file, backup);
       pruned.push(...pruneBackups(preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
-    nodeFs.writeFileSync(pendingPath, text, "utf8");
-    nodeFs.writeFileSync(`${pendingPath}${PENDING_META_SUFFIX}`, JSON.stringify({ version: 1, liveSha256, pendingSha256 }), "utf8");
-    staged.push({ file: preset.file, pending: pendingPath, meta: `${pendingPath}${PENDING_META_SUFFIX}` });
+    // 先把正文与基线元数据都写进临时文件，再发布到最终路径；apply 端拒绝缺元数据/摘要不匹配的暂存，
+    // 因此任一步失败最多留下不可应用的半提交状态，不会让旧或无元数据的暂存覆盖后续实时更新。
+    const stamp = `${process.pid}-${Date.now()}-${staged.length}`;
+    const tmpPending = `${pendingPath}.tmp-${stamp}`;
+    const tmpMeta = `${metaPath}.tmp-${stamp}`;
+    try {
+      nodeFs.writeFileSync(tmpPending, text, "utf8");
+      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256, pendingSha256 }), "utf8");
+      nodeFs.renameSync(tmpPending, pendingPath);
+      nodeFs.renameSync(tmpMeta, metaPath);
+    } catch (error) {
+      for (const tmp of [tmpPending, tmpMeta]) {
+        try { nodeFs.rmSync(tmp, { force: true }); } catch { /* 清理失败保留原错误 */ }
+      }
+      throw error;
+    }
+    staged.push({ file: preset.file, pending: pendingPath, meta: metaPath });
     changed.push(preset.file);
   }
   const described = describeConfig(lastConfig ?? {});
@@ -1758,23 +1807,51 @@ function parseForeignPresetScalar(rawRest) {
 
 /** 解析 flow 集合中的一项标量（支持空数组/空值显式关闭）。 */
 function parseForeignPresetValue(rawRest) {
-  const info = parseForeignPresetScalarInfo(rawRest);
-  if (info === null) return null;
-  // 带引号的值始终是 YAML 字符串：保留引号内首尾空白与换行折叠结果，`'[all]'` 不是 flow 列表；
-  // 裸 all 与带引号的 "all" 仍按明确的全选值返回。
-  if (info.quoted) return info.value;
-  const value = info.value.trim();
-  // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
-  if (value.startsWith("|") || value.startsWith(">")) return null;
-  if (value === "[]" || value === "null" || value === "~") return "";
-  if (value.startsWith("[") && value.endsWith("]")) {
-    const inner = value.slice(1, -1).trim();
+  const flowRaw = stripFlowComments(String(rawRest ?? "")).trim();
+  // flow 列表必须在通用标量截断之前处理：多行列表里的行尾 `# 注释` 不能把后续行一并裁掉。
+  if (flowRaw.startsWith("[")) {
+    if (!flowRaw.endsWith("]")) return null;
+    const inner = flowRaw.slice(1, -1).trim();
     if (inner === "") return "";
     const parsedParts = splitFlowTopLevel(inner, ",").map((part) => parseForeignPresetScalar(part));
     if (parsedParts.some((part) => part === null)) return null; // 任一元素解析失败都报配置错误，绝不退化成空列表
     return parsedParts.filter((part) => part !== "").join(",");
   }
+  const info = parseForeignPresetScalarInfo(rawRest);
+  if (info === null) return null;
+  // 带引号的值始终是 YAML 字符串：保留引号内首尾空白与换行折叠结果，`'[all]'` 不是 flow 列表；
+  // 裸 all 与带引号的 "all" 仍按明确的全选值返回。
+  if (info.quoted) return info.value;
+  const value = stripFlowComments(info.value).trim();
+  // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
+  if (value.startsWith("|") || value.startsWith(">")) return null;
+  if (value === "[]" || value === "null" || value === "~") return "";
   return value;
+}
+
+/** 引号外 YAML 注释：只有空白后的 `#` 才开始注释（`all#draft` 保留）；保留换行供多行 flow 继续扫描。 */
+function stripFlowComments(text) {
+  const src = String(text ?? "");
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote !== null) {
+      out += ch;
+      if (quote === "'" && ch === "'" && src[i + 1] === "'") { out += src[i + 1]; i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < src.length) { out += src[i + 1]; i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; out += ch; continue; }
+    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      if (i < src.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function splitFlowTopLevel(text, sep) {
@@ -1816,7 +1893,12 @@ function flowCollectionClosed(text) {
       continue;
     }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) break;
+    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) {
+      const nl = src.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl; // 只跳过当前行注释，继续扫描多行 flow 集合
+      continue;
+    }
     if (ch === "[" || ch === "{") { depth += 1; seenOpen = true; }
     else if (ch === "]" || ch === "}") {
       depth = Math.max(0, depth - 1);
@@ -1827,7 +1909,7 @@ function flowCollectionClosed(text) {
 }
 
 function parseInlineFlowMap(rawRest) {
-  let text = String(rawRest ?? "").trim();
+  let text = stripFlowComments(String(rawRest ?? "")).trim();
   if (!text.startsWith("{")) return null;
   const end = text.lastIndexOf("}");
   if (end < 0) return null;
@@ -1951,7 +2033,7 @@ function matchForeignPresetsSpecDetailed(text) {
           const next = lines[j];
           if (next.trim() === "") { inlineText += "\n"; j += 1; continue; }
           const nextLead = next.match(/^[ \t]*/)[0].length;
-          if (nextLead <= configIndent) break;
+          if (nextLead <= configIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
           inlineText += "\n" + next;
           j += 1;
         }
@@ -1996,7 +2078,7 @@ function matchForeignPresetsSpecDetailed(text) {
             continue;
           }
           const nextLead = next.match(/^[ \t]*/)[0].length;
-          if (nextLead <= fieldIndent) break;
+          if (nextLead <= fieldIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
           fieldRest += "\n" + next;
           j += 1;
         }
@@ -2014,7 +2096,7 @@ function matchForeignPresetsSpecDetailed(text) {
             continue;
           }
           const nextLead = next.match(/^[ \t]*/)[0].length;
-          if (nextLead <= fieldIndent) break;
+          if (nextLead <= fieldIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
           fieldRest += "\n" + next;
           j += 1;
         }

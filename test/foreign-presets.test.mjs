@@ -186,13 +186,15 @@ tests["F8 扫描真的看 presets/ 子目录（dsh-ops 那种布局），并跳�
 
 tests["F9 落层：开启时写进 home 层托管段，且排在用户层之后（最后应用）"] = (t) => {
   const profileText = "";
-  const homeText = "";
+  const homeText = "- id: handwritten-entry\n  config:\n    keep: true\n";
   const foreignRows = [{ id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" }];
   const plan = planHomePatch(profileText, homeText, { foreignRows });
   t.ok(plan.needed, "需要写");
   t.includes(plan.next, FOREIGN_MARKER, "有子标记");
   t.includes(plan.next, "preset-ops-ptc", "有覆盖行");
   t.eq(plan.ids, ["preset-ops-ptc"], "ids 报出来");
+  t.ok(plan.next.indexOf("- id: handwritten-entry") >= 0, "必须原样保留手写项");
+  t.ok(plan.next.indexOf("- id: handwritten-entry") < plan.next.indexOf(FOREIGN_MARKER), "手写项必须位于 FOREIGN_MARKER 之前");
   // 再次计算应当幂等
   const again = planHomePatch(profileText, plan.next, { foreignRows });
   t.eq(again.needed, false, "同样的输入不重复写");
@@ -209,7 +211,7 @@ tests["F10 关掉开关必须清干净（关了还生效比没开更糟）"] = (
   // 原本就有「自动登记」段时应一起清掉（此时用户层已不遮蔽，那段也多余）
   const both = [MANAGED_MARKER, "- id: preset-standard", "  config:", "    id: standard"].join("\n");
   const cleared = planHomePatch("", both, { foreignRows: [] });
-  t.eq(cleared.next.trim(), "", "托管段整段清空，不留下空壳标记");
+  t.eq(cleared.next.trim(), "[]", "托管段整段清空，但留下合法的顶层空数组（避免 dsh-app-boot 解析空文件失败）");
 };
 
 tests["F11 两条路并存：自动登记与外来覆盖各有自己的标记，互不吞掉"] = (t) => {
@@ -991,6 +993,9 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
       [
         `import nodeFs from "node:fs";`,
         `const failPath = process.env.GOKIFU_TEST_EACCES_PATH ?? "";`,
+        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
+        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
+        `// 必须在注册退出钩子之后才启用 EACCES：否则启动阶段失败、钩子不重读的假实现也会通过。`,
         `if (failPath !== "") {`,
         `  const originalRead = nodeFs.readFileSync;`,
         `  nodeFs.readFileSync = function injectedExitRead(file, ...args) {`,
@@ -998,8 +1003,6 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
         `    return originalRead.call(this, file, ...args);`,
         `  };`,
         `}`,
-        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
-        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
         "",
       ].join("\n"),
       "utf8",
@@ -1009,6 +1012,8 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
       encoding: "utf8",
     });
     t.eq(failedExit.status, 0, `读取失败时退出钩子也应正常退出：${failedExit.stderr ?? ""}`);
+    t.includes(failedExit.stderr ?? "", "injected EACCES exit", "退出钩子必须真实重读并遇到注入的读取错误");
+    t.includes(failedExit.stderr ?? "", "保留", "退出钩子必须提示已有覆盖保持不变");
     t.eq(nodeFs.readFileSync(homePatchFile, "utf8"), oldHomeText, "退出时读取失败必须原样保留已有机器级覆盖");
     t.includes(nodeFs.readFileSync(homePatchFile, "utf8"), "preset-ops-ptc", "既有第三方覆盖未丢失");
 

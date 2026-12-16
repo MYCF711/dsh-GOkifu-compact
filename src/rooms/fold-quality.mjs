@@ -283,6 +283,13 @@ export function sanitizeSummaryIds(text, graph, range) {
     token = trimUnmatchedClose(token, "[", "]");
     while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
     if (token === "") continue;
+    // 标签紧贴 URL 时（如 `URL:https://example.com/n123`），整段 token 以标签开头但不是 URI 本体；
+    // 仅保护标签后的真实 URL 部分，避免把 `URL:` 当 scheme 后反而丢掉内部地址。
+    const labeled = /^(?:URL|url|Link|link):(?=(?:https?:\/\/|www\.))/.exec(token);
+    if (labeled !== null) {
+      protectedRanges.push([match.index + labeled[0].length, match.index + token.length]);
+      continue;
+    }
     // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
     if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
       protectedRanges.push([match.index, match.index + token.length]);

@@ -92,7 +92,7 @@ async function verifyExistingOfflinePreset(presets) {
  * 确保宿主已注册补折专用 preset（按 agentPresets 服务缓存，避免重复注册）。
  * 宿主没有 agentPresets.register 时返回 null —— 调用方必须拒绝派发，不能退回继承父代理工具。
  */
-async function ensureOfflineSummaryPreset(ctx) {
+export async function ensureOfflineSummaryPreset(ctx) {
   let presets = null;
   try {
     presets = ctx?.agentPresets ?? null;
@@ -106,7 +106,7 @@ async function ensureOfflineSummaryPreset(ctx) {
       presets = null;
     }
   }
-  if (!presets || typeof presets.register !== "function") return null;
+  if (!presets || typeof presets.register !== "function") return { id: null, stage: "register" };
   let pending = offlinePresetRegistry.get(presets);
   if (pending === undefined) {
     pending = Promise.resolve()
@@ -121,25 +121,24 @@ async function ensureOfflineSummaryPreset(ctx) {
         // 注册后必须立即确认该 preset 实际只加载 offline-guard；宿主缺少组合查询接口时
         // 无法确认守卫与工具限制已生效，同样拒绝派发子代理（fail-closed）。
         const verified = await verifyExistingOfflinePreset(presets);
-        if (!verified) throw new Error("离线补折 preset 注册后未通过 offline-guard 组合校验");
-        return true;
+        if (!verified) return { id: null, stage: "composition" };
+        return { id: OFFLINE_SUMMARY_PRESET_ID, stage: "ok" };
       })
       .catch(async (error) => {
         if (/Duplicate agent preset/i.test(String(error?.message ?? error))) {
-          if (await verifyExistingOfflinePreset(presets)) return true;
+          if (await verifyExistingOfflinePreset(presets)) return { id: OFFLINE_SUMMARY_PRESET_ID, stage: "ok" };
           offlinePresetRegistry.delete(presets);
-          throw new Error(`同名离线补折 preset 已存在但无法确认其仅挂载 offline-guard：${String(error?.message ?? error)}`);
+          return { id: null, stage: "composition" };
         }
         offlinePresetRegistry.delete(presets);
-        throw error;
+        return { id: null, stage: "register" };
       });
     offlinePresetRegistry.set(presets, pending);
   }
   try {
-    await pending;
-    return OFFLINE_SUMMARY_PRESET_ID;
+    return await pending;
   } catch {
-    return null;
+    return { id: null, stage: "register" };
   }
 }
 
@@ -1129,6 +1128,32 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             if (replayState.pendingEdges?.get(callId) === edgeId) replayState.pendingEdges.delete(callId);
           }
         }
+        // 故障期间实时流已经到达的真实 step/end 是权威边界：即使当时实时 keeper 因缺少历史工具调用
+        // 没建出 agent 节点，也先用同一事件关闭历史步骤（与首次成功回放的结构一致），不能仅靠找既有节点。
+        const liveStepEnd = st.lastStepEndEvent;
+        const liveStepEndSeq = Number(liveStepEnd?.seq);
+        if (liveStepEnd && Number.isFinite(liveStepEndSeq) && liveStepEndSeq >= cutoff) {
+          const existingBoundary = Object.values(g.nodes ?? {}).find(
+            (node) => node?.kind === "agent" && Number(node.seq) === liveStepEndSeq,
+          );
+          if (!existingBoundary && ((replayState.stepEdges?.length ?? 0) > 0 || (replayState.pendingEdges?.size ?? 0) > 0)) {
+            try {
+              replayEventSeq = liveStepEndSeq;
+              if (observeEvent(g, liveStepEnd, replayState).changed) changed += 1;
+            } catch {
+              /* 单条边界失败交给下方节点兜底 */
+            } finally {
+              replayEventSeq = 0;
+            }
+            const boundaryNode = Object.values(g.nodes ?? {}).find(
+              (node) => node?.kind === "agent" && Number(node.seq) === liveStepEndSeq,
+            );
+            if (boundaryNode && (!st.lastNodeId || Number(g.nodes?.[st.lastNodeId]?.seq ?? -Infinity) < liveStepEndSeq)) {
+              st.lastNodeId = boundaryNode.id;
+              st.lastNodeFromGraph = false;
+            }
+          }
+        }
         // 故障期间实时流可能已经到达了新的 step/end 步骤边界（当时历史缺失，边界节点没挂上历史工具边）。
         // 先把历史中未结束步骤的边补到第一个实时边界并移出 pending/stepEdges，再只交接真正仍未结束的边；
         // 否则这些历史工具边会被带进下一步，把 to 错指到后续步骤节点。
@@ -1420,11 +1445,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           try {
             const buf = nodeFs.readFileSync(candidate);
             let hit = null;
-            streamSessionEventsFromBuffer(buf, (event) => {
-              if (match(event)) { hit = event; return false; }
-              return undefined;
+            const headers = [];
+            const stats = streamSessionEventsFromBuffer(buf, (event) => {
+              if (!event || typeof event !== "object") return;
+              if (event.type === "session") { headers.push(event); return; }
+              if (hit === null && match(event)) hit = event;
             });
-            if (hit) return hit;
+            // 与主回放相同的会话头身份校验：错放副本即使 seq/callId 恰好相同也不能结算本会话。
+            if (hit && stats.foreignSessionHeader !== true && sessionLogMatchesId(headers, session.id)) return hit;
           } catch { /* 下一个候选 */ }
         }
         return null;
@@ -1679,6 +1707,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         st.rehydrated = true;
         st.rehydratePending = false;
         resetLogRetryBudget();
+        if (replayed > 0) this.persist.clearHistoryTruncated?.(session.id, g);
         if (g.historyPending !== undefined) delete g.historyPending;
         if (g.historyOrphans !== undefined) delete g.historyOrphans;
         if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
@@ -1748,10 +1777,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const g = this.#graph(session);
     // 从磁盘恢复触碰集合与最后节点
     const lastAgent = [...g.order].reverse().map((id) => g.nodes[id]).find((n) => n?.kind === "agent");
-    if (lastAgent) {
-      st.lastNodeId = lastAgent.id;
-      st.lastNodeFromGraph = true; // 只从当时（可能不完整）的基线图推导；delta 恢复后需重新推导
-    }
+    if (lastAgent) st.lastNodeId = lastAgent.id;
+    // 即便不完整基线暂时没有 agent（lastNodeId 为空），delta 合并出节点后也要重新推导游标；
+    // 实时 user/step 一旦推进游标会把它改为 false，届时只做 ID 映射不倒退。
+    st.lastNodeFromGraph = true;
     for (const edge of Object.values(g.edges)) {
       for (const p of edgeTouchedPaths(edge)) st.touched.push(p);
     }
@@ -3449,10 +3478,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const signal = options.signal ?? new AbortController().signal;
       // 安全：必须把子代理固定到独立、无工具（仅 structured_output）的 preset。
       // 宿主 startActivation 默认继承父代理 preset；不能只靠 prompt 文字约束日志里的行动请求。
-      const offlinePreset = await ensureOfflineSummaryPreset(this.ctx);
-      if (offlinePreset === null) {
-        return { ok: false, error: "宿主不支持独立 agent preset（agentPresets.register 不可用），无法限制补折子代理的工具权限，已拒绝派发" };
+      const offlinePresetState = await ensureOfflineSummaryPreset(this.ctx);
+      if (offlinePresetState.id === null) {
+        return {
+          ok: false,
+          error:
+            offlinePresetState.stage === "composition"
+              ? "独立补折子代理 preset 组合校验失败（inspectCompositions 不可用或 offline-guard 守卫未确认），无法限制工具权限，已拒绝派发"
+              : "宿主不支持或未能注册独立 agent preset（agentPresets.register 不可用或注册失败），无法限制补折子代理的工具权限，已拒绝派发",
+        };
       }
+      const offlinePreset = offlinePresetState.id;
       const progress = (payload) => {
         try {
           options.onProgress?.(payload);
@@ -4135,6 +4171,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (graph === undefined || graph === null) return null;
       if (this.persist.isDeltaUnreadable?.(id, graph) === true) {
         return { tier: "offline", folded: 0, chunks: 0, stopped: "delta-unreadable", partial: true };
+      }
+      if (this.persist.isIncompleteGraph?.(graph) === true) {
+        return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-graph", partial: true };
       }
       // 会话日志在 <home>/sessions/**，而 graphDir = <home>/chess-context/sessions
       // graphDir 的形态有两种（真机 = `<home>/chess-context`，测试里有人传 `<…>/chess-context/sessions`）——

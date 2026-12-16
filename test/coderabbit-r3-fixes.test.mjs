@@ -6,6 +6,7 @@ import nodeFs from "node:fs";
 import nodeOs from "node:os";
 import nodePath from "node:path";
 import { spawnSync } from "node:child_process";
+import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { createFsPort, createPersistStore } from "../src/rooms/kifu-persist.mjs";
@@ -18,6 +19,13 @@ import { createBlockScalarTracker } from "../src/rooms/yaml-block-scalar.mjs";
 import { sanitizeSummaryIds } from "../src/rooms/fold-quality.mjs";
 import { readForeignPresetsSpecInfo, saveConfig, assertProfilePresetTargetsIndependent } from "../src/ui.mjs";
 import { load as loadEngine, makeCtx } from "./engine-harness.test.mjs";
+
+const testSha256 = (value) => nodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+const writePendingWithMeta = (liveFile, pendingText) => {
+  const liveText = nodeFs.readFileSync(liveFile, "utf8");
+  nodeFs.writeFileSync(`${liveFile}.pending`, pendingText);
+  nodeFs.writeFileSync(`${liveFile}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: testSha256(liveText), pendingSha256: testSha256(pendingText) }));
+};
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 const ROOT = nodePath.resolve(HERE, "..");
@@ -430,7 +438,7 @@ tests["CR3F-10 UI/profile 与 apply-pending：目录别名共享物理 preset �
     t.eq(nodeFs.existsSync(`${desktop.file}.pending`), false, "冲突时不得写 pending");
 
     const pendingText = desktop.text.replace("maxTokens: 8192", "maxTokens: 4096");
-    nodeFs.writeFileSync(`${desktop.file}.pending`, pendingText);
+    writePendingWithMeta(desktop.file, pendingText);
     let checkErr = null;
     try { assertProfilePresetTargetsIndependent(home, "desktop", [{ file: desktop.file }]); } catch (e) { checkErr = e; }
     t.ok(checkErr !== null, "apply-pending 复用的隔离检查必须发现别名");

@@ -3361,10 +3361,13 @@ tests["C570 日志没了的欠账不该每轮白占名额"] = async (t) => {
   // 行为验证：abc 缺日志，max=1 时也不能白占名额，abc-extra 必须被选中并真的完成补账。
   const run = await runAutoBackfillTickFixture({
     prefix: "c570-missing-log-",
-    sessions: [{ id: "abc", events: 3, missingLog: true }, { id: "abc-extra", events: 3 }],
+    // abc 欠账更大：若调度没在过滤阶段排除它，max=1 会先消耗一次尝试名额，abc-extra 就轮不到。
+    sessions: [{ id: "abc", events: 12, missingLog: true }, { id: "abc-extra", events: 3 }],
     rounds: 2,
     max: 1,
   });
+  t.eq(run.report.attempts, 1, "缺日志的 abc 不得消耗补账尝试次数");
+  t.eq((run.report.results ?? []).some((item) => item.sessionId === "abc" || item.id === "abc"), false, "调度结果中不得出现缺日志的 abc");
   t.eq(run.calls, ["abc-extra"], "缺日志的 abc 必须被跳过，名额让给有日志的 abc-extra");
   t.eq((run.graphs.abc?.foldMarks ?? []).length, 0, "缺日志的图不得被假补账");
   t.eq((run.graphs["abc-extra"]?.foldMarks ?? []).length, 1, "abc-extra 必须真的完成补账并落盘");

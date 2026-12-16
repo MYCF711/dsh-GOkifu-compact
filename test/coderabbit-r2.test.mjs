@@ -238,7 +238,7 @@ tests["CR2-07 persist：未成功读到的 delta 禁止覆盖基线；恢复后�
     failDelta = true;
     const loaded = store.load({ id: sid }, { withIndex: false });
     t.eq(loaded.deltaUnreadable, true, "delta 读失败必须暴露 deltaUnreadable");
-    t.eq(store.isDeltaUnreadable(sid), true, "store 标记 delta 不可读");
+    t.eq(store.isDeltaUnreadable(sid, loaded.graph), true, "store 按图对象标记 delta 不可读");
     const baselineMid = nodeFs.readFileSync(paths.graphFile, "utf8");
     loaded.graph.historyPending = 3;
     const blocked = store.flush({ id: sid }, loaded.graph, {});
@@ -249,7 +249,7 @@ tests["CR2-07 persist：未成功读到的 delta 禁止覆盖基线；恢复后�
     loaded.graph.historyPending = 3;
     const recovered = store.flush({ id: sid }, loaded.graph, {});
     t.eq(recovered.ok, true, `delta 恢复可读后应合并提交：${JSON.stringify(recovered)}`);
-    t.eq(store.isDeltaUnreadable(sid), false, "恢复成功后清除不可读标记");
+    t.eq(store.isDeltaUnreadable(sid, loaded.graph), false, "恢复成功后清除图对象的不可读标记");
     const finalGraph = JSON.parse(nodeFs.readFileSync(paths.graphFile, "utf8"));
     t.eq(finalGraph.nodes.n2?.seq, 2, "恢复时必须合并磁盘 delta 中的节点");
   } finally {

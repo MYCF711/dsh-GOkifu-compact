@@ -234,38 +234,46 @@ export function hasEngineCompaction(blockText) {
 }
 
 /**
- * 在块里把 `compaction-basic` 换成棋谱引擎（找不到返回 null）。
- * 只动紧邻的两行：`- id:` 与 `name:`，且只改 config.plugins 下真实成员；metadata.examples 等示例原样保留。
+ * 在块里把 `compaction-basic` 换成棋谱引擎；结构化 preset 按成员内字段位置替换（不要求两行相邻），
+ * 任一原生成员无法安全替换时整条拒绝并报告该成员。非结构化片段仍只替换相邻两行。
  */
-export function swapCompaction(blockText) {
+export function swapCompactionWithReport(blockText) {
   const lines = splitLines(blockText);
   const scan = pluginMemberIndexes(lines);
+  const unreplaced = [];
   let swapped = false;
-  const trySwapPair = (i, j) => {
-    if (j !== i + 1) return;
-    const idLine = /^(\s*)-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i]);
+  const trySwapPair = (i, j, requireAdjacent) => {
+    if (requireAdjacent && j !== i + 1) return false;
+    const idLine = /^(\s*-\s+)(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i]);
     const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[j]);
-    if (idLine === null || nameLine === null) return;
-    if (nameLine[1].length !== idLine[1].length + 2) return;
+    if (idLine === null || nameLine === null) return false;
+    if (nameLine[1].length !== idLine[1].length) return false;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
-    lines[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
+    lines[i] = `${idLine[1]}id: gokifu-compact${idComment}`;
     lines[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
-    swapped = true;
+    return true;
   };
   if (scan.structured) {
     for (const member of scan.members) {
-      if (member.nameIndex === null) continue;
-      trySwapPair(member.idIndex, member.nameIndex);
+      if (!NATIVE_COMPACTION_ID_RE.test(lines[member.idIndex] ?? "")) continue;
+      const ok = member.nameIndex !== null && trySwapPair(member.idIndex, member.nameIndex, false);
+      if (!ok) { unreplaced.push((lines[member.idIndex] ?? "").trim()); continue; }
+      swapped = true;
     }
-    return swapped ? lines.join(LF) : null;
+    if (unreplaced.length > 0) return { text: null, unreplaced };
+    return { text: swapped ? lines.join(LF) : null, unreplaced: [] };
   }
   const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length - 1; i += 1) {
     if (scalars.skipLine(lines[i]) || scalars.skipLine(lines[i + 1])) continue;
-    trySwapPair(i, i + 1);
+    if (trySwapPair(i, i + 1, true)) swapped = true;
   }
-  return swapped ? lines.join(LF) : null;
+  return { text: swapped ? lines.join(LF) : null, unreplaced: [] };
+}
+
+export function swapCompaction(blockText) {
+  return swapCompactionWithReport(blockText).text;
 }
 
 /**
@@ -670,23 +678,33 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
     const seen = blocksSeen[i];
     if (!(seen.native && seen.source !== null)) continue;
     let finalDisabled = seen.disabledValue === true;
+    let finalState = "candidate"; // candidate=尚无后续整块配置；native=后续又定义原生；removed=最终非原生配置
     let configReplaced = false;
     const partialUpdates = [];
     for (let j = i + 1; j < blocksSeen.length; j += 1) {
       const later = blocksSeen[j];
       if (later.id !== seen.id) continue;
-      if (later.native === true) break; // 另一个原生定义走独立的歧义候选，不混入合并
+      if (later.native === true) {
+        // 另一个原生定义本身就是独立的歧义候选；继续向后看是否被 C 之类的非原生配置整体替换。
+        finalState = "native";
+        finalDisabled = later.disabledValue === true;
+        partialUpdates.length = 0;
+        continue;
+      }
       if (later.inserted || later.hasConfig) {
+        finalState = "removed";
         configReplaced = true;
         break;
       }
       if (later.disabledValue !== null) finalDisabled = later.disabledValue;
-      partialUpdates.push(later);
+      if (finalState === "candidate") partialUpdates.push(later);
     }
-    if (configReplaced || finalDisabled) {
+    if (configReplaced || (finalState === "candidate" && finalDisabled)) {
       seen.source.shadowedByLater = true;
-    } else if (partialUpdates.length > 0) {
+    } else if (finalState === "candidate" && partialUpdates.length > 0) {
       seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates);
+    } else if (finalState === "native" && finalDisabled) {
+      seen.source.shadowedByLater = true;
     }
   }
   return { sources: out, complete: errors.length === 0, errors, scanned: scannedFiles };
@@ -764,7 +782,12 @@ export function buildOverrideRows(sources) {
     }
     const row = buildOverrideRow(source);
     if (row === null) {
-      skipped.push({ id: source.id, reason: "没有 compaction-basic 可换（或已是引擎）" });
+      let reason = "没有 compaction-basic 可换（或已是引擎）";
+      if (hasNativeCompaction(source.text) && !hasEngineCompaction(source.text)) {
+        const report = swapCompactionWithReport(dedentLines(source.text, source.indent ?? 0));
+        if (report.unreplaced.length > 0) reason = `原生压缩成员无法全部安全替换，已拒绝整条覆盖：${report.unreplaced.join(" / ")}`;
+      }
+      skipped.push({ id: source.id, reason });
       continue;
     }
     seen.add(source.id);

@@ -1052,7 +1052,7 @@ mark('节点文档一致');
         continue;
       }
       // 只有同一 profile 同时启用了 GOkifu 与竞争包才存在“叠加接管”；仅装 nano/billion 的 profile 不报。
-      const hasGokifu = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name) || String(name).includes("gokifu"));
+      const hasGokifu = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name));
       if (!hasGokifu) continue;
       for (const name of state.bundles) {
         for (const known of COMPETING) {

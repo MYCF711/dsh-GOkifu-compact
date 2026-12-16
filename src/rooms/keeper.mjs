@@ -565,6 +565,12 @@ export function observeEvent(g, event, state) {
 
     case "turn/end":
     case "step/end": {
+      // 记录真实发生的步骤结束事件：即便本步只有历史工具调用、实时 keeper 没建出节点，
+      // 恢复时也必须用它作为边界，不能用“有没有 agent 节点”来猜步骤是否结束。
+      if (event.type === "step/end" && Number.isFinite(Number(event.seq))) {
+        state.lastStepEndEvent = event;
+        state.lastStepEndSeq = Number(event.seq);
+      }
       // 关闭步骤时，仍未结算的边标成 unverified（不是 success）
       let changed = false;
       for (const [callId, edgeId] of state.pendingEdges) {
