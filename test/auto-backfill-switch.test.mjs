@@ -46,7 +46,7 @@ function stopAutoBackfill(engine) {
 function writeArchiveDebt(home, id) {
   const logDir = nodePath.join(home, "sessions", "--ws--", `session-${id}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: `session-${id}` }];
   for (let seq = 1; seq <= 80; seq += 1) {
     events.push({
       seq,

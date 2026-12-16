@@ -93,7 +93,12 @@ export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
 import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome, FOREIGN_MARKER } from "./rooms/user-patch.mjs";
-import { scanForeignPresetSources, selectForeignPresets, buildOverrideRows, isBlockScalarHeader } from "./rooms/foreign-presets.mjs";
+import {
+  scanForeignPresetSourcesDetailed,
+  selectForeignPresets,
+  buildOverrideRows,
+  blockScalarHeaderIndent,
+} from "./rooms/foreign-presets.mjs";
 
 /** 与 engine.mjs 的 Config 保持一致的默认值（页面用来显示「默认」）。 */
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
@@ -1553,8 +1558,9 @@ function matchForeignPresetsSpec(text) {
     }
     const content0 = line.slice(lead);
     if (content0.startsWith("#")) continue;
-    if (isBlockScalarHeader(content0)) {
-      skipScalarIndent = lead;
+    const scalarIndent0 = blockScalarHeaderIndent(content0);
+    if (scalarIndent0 !== null) {
+      skipScalarIndent = lead + scalarIndent0;
       continue;
     }
     const idMatch = /^([ \t]*)-[ \t]+id:[ \t]*gokifu-compact[ \t]*(?:#.*)?$/.exec(line);
@@ -1600,7 +1606,7 @@ function matchForeignPresetsSpec(text) {
   return null;
 }
 
-export function readForeignPresetsSpecInfo(home, profile = "desktop", options = {}) {
+function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
   // ① 用户层 patch 优先：手写配置最常落在这里（doctor 的「用户层 patch 遮蔽」说的就是它）。
   //    ★ 命中就不再看 preset —— 之前先把 findPresetFiles 全读进数组，等于每次启动都白扫一遍
   //    bundle 里的 preset 文本（小文件但几十个），而用户层有配置时根本用不上。
@@ -1611,48 +1617,72 @@ export function readForeignPresetsSpecInfo(home, profile = "desktop", options = 
   try {
     if (nodeFs.existsSync(userPatch)) {
       const hit = matchForeignPresetsSpec(nodeFs.readFileSync(userPatch, "utf8"));
-      if (hit !== null) return { value: hit, source: "user", file: userPatch };
+      if (hit !== null) return { value: hit, source: "user", file: userPatch, error: null };
     }
-  } catch {
-    /* 读不到就当没有：开关保持关闭比炸掉启动好 */
+  } catch (error) {
+    // 用户层是否存在但暂时读不到：不能当“用户没配置”，否则会把已有第三方覆盖当成关闭而清掉。
+    return {
+      value: "",
+      source: "default",
+      file: null,
+      error: `无法读取用户层 patch ${userPatch}：${String(error?.message ?? error)}`,
+    };
   }
   try {
     const presetFiles = Array.isArray(options?.presetFiles) ? options.presetFiles : findPresetFiles(home, profile);
     for (const file of presetFiles) {
       const hit = matchForeignPresetsSpec(file?.text);
-      if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null };
+      if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null, error: null };
     }
-  } catch {
-    /* 同上 */
+  } catch (error) {
+    return { value: "", source: "default", file: null, error: `无法读取 bundle preset：${String(error?.message ?? error)}` };
   }
-  return { value: "", source: "default", file: null };
+  return { value: "", source: "default", file: null, error: null };
+}
+
+export function readForeignPresetsSpecInfo(home, profile = "desktop", options = {}) {
+  const state = readForeignPresetsSpecState(home, profile, options);
+  return { value: state.value, source: state.source, file: state.file };
 }
 
 export function readForeignPresetsSpec(home, profile = "desktop") {
-  return readForeignPresetsSpecInfo(home, profile).value;
+  return readForeignPresetsSpecState(home, profile).value;
 }
 
 /**
  * 按配置算出「第三方 preset 覆盖行」（已换好引擎、已提升为顶层行）。
  * 扫描只在开关非空时发生 —— 默认路径零 IO 增量。
+ * 任何来源读取失败/清单损坏/扫描不完整都返回 planningError，让调用方保留磁盘已有覆盖而不是当成关闭。
  */
 export function planForeignRows(home, profile = "desktop") {
-  const spec = readForeignPresetsSpec(home, profile);
-  if (spec === "") return { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
+  const info = readForeignPresetsSpecState(home, profile);
+  const spec = info.value;
+  const closed = { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
+  if (info.error !== null) {
+    return { ...closed, planningError: `${info.error}；保留已有覆盖不变` };
+  }
+  if (info.source === "user" && spec === "") {
+    // 用户明确写 foreignPresets: "" / 关闭：即使 bundle 清单暂时坏了也应清掉旧覆盖。
+    return closed;
+  }
   const profileDir = nodePath.join(home, "profiles", profile);
   const manifest = readProfileBundlesState(profileDir);
   if (!manifest.ok) {
     return {
-      spec,
-      rows: [],
-      unknown: [],
-      ambiguous: [],
-      skipped: [],
+      ...closed,
       planningError: `无法读取当前 profile 的活动 bundle 清单（${manifest.reason}）；保留已有覆盖不变`,
     };
   }
-  const sources = scanForeignPresetSources(profileDir, { activeBundles: manifest.bundles });
-  const { selected, unknown, ambiguous } = selectForeignPresets(spec, sources);
+  if (spec === "") return closed;
+  const scan = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: manifest.bundles });
+  if (!scan.complete) {
+    const why = scan.errors[0] ?? "未知读取错误";
+    return {
+      ...closed,
+      planningError: `无法完整读取活动 bundle 的 preset 覆盖来源（${why}）；保留已有覆盖不变`,
+    };
+  }
+  const { selected, unknown, ambiguous } = selectForeignPresets(spec, scan.sources);
   const { rows, skipped } = buildOverrideRows(selected);
   return { spec, rows, unknown, ambiguous, skipped };
 }
@@ -1686,7 +1716,8 @@ export function scheduleHomePatchHeal(ctx) {
       ctx?.logger?.warn?.(`[gokifu-compact] ${foreign.planningError}`);
     }
     if (plan.foreignConflict) {
-      ctx?.logger?.warn?.(`[gokifu-compact] 机器级第三方覆盖归属 profile=${plan.foreignConflict}，当前 profile=${profile} 不会覆盖/清除；共享 DSH_HOME 下请只在归属 profile 管理该开关`);
+      const conflictIds = Array.isArray(plan.conflictingIds) && plan.conflictingIds.length > 0 ? `（同 ID：${plan.conflictingIds.join(", ")}）` : "";
+      ctx?.logger?.warn?.(`[gokifu-compact] 机器级第三方覆盖归属 profile=${plan.foreignConflict}${conflictIds}，当前 profile=${profile} 不会覆盖/清除；共享 DSH_HOME 下请只在归属 profile 管理该开关`);
     }
     if (pending) {
       ctx?.logger?.info?.(`[gokifu-compact] 待写入机器级 patch（${plan.ids.join(", ")}）；退出后写入，下次启动生效`);
@@ -1852,13 +1883,18 @@ function applyInner(ctx) {
           const allPresets = findPresetFiles(home, profileName);
           const presets = allPresets.filter((p) => p.text.includes(ENTRY_ID));
           const parsed = presets.length > 0 ? parseEngineBlock(presets[0].text) : null;
-          const presetConfig = parsed?.config ?? {};
-          const described = describeConfig(presetConfig);
+          const presetConfigRaw = parsed?.config ?? {};
           const foreignInfo = readForeignPresetsSpecInfo(home, profileName, { presetFiles: allPresets });
-          const effectiveConfig =
-            foreignInfo.source === "user"
-              ? { ...described.effective, foreignPresets: foreignInfo.value }
-              : described.effective;
+          // foreignPresets 的生效值/来源一律以 foreignInfo（与退出自愈同一解析器）为准，
+          // 不再让 parseEngineBlock 的“键是否写在同一行”另算一套默认值/未配置状态。
+          const effectivePresetConfig = { ...presetConfigRaw };
+          delete effectivePresetConfig.foreignPresets;
+          if (foreignInfo.source !== "default") effectivePresetConfig.foreignPresets = foreignInfo.value;
+          const described = describeConfig(effectivePresetConfig);
+          const presetConfig = { ...presetConfigRaw };
+          if (foreignInfo.source === "preset") presetConfig.foreignPresets = foreignInfo.value;
+          else if (foreignInfo.source === "default") delete presetConfig.foreignPresets;
+          const effectiveConfig = described.effective;
           const fields = describeFields().map((field) =>
             field.key === "foreignPresets" && foreignInfo.source === "user"
               ? {

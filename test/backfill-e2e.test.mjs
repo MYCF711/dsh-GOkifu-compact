@@ -25,7 +25,7 @@ tests["C598 自动补账端到端：合成 target 也能真的折出 foldMark"] 
   // ① 会话日志（离线补折唯一的数据源）
   const logDir = nodePath.join(home, "sessions", "--ws--", `session-${sid}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: `session-${sid}` }];
   for (let i = 1; i <= 200; i += 1) {
     events.push({ seq: i, type: i % 2 ? "user/message" : "assistant/message", data: { message: { content: [{ type: "text", text: `第 ${i} 步：把构建跑通` }] } } });
   }

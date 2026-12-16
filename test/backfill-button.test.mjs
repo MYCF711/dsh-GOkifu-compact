@@ -113,7 +113,7 @@ function runtimeFixture(calls, result = summaryResult()) {
 function writeDebt(home, id, events = 60) {
   const logDir = nodePath.join(home, "sessions", "--ws--", `session-${id}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const rows = [];
+  const rows = [{ type: "session", version: 4, id: `session-${id}` }];
   for (let seq = 1; seq <= events; seq += 1) {
     rows.push({
       seq,
@@ -383,7 +383,7 @@ tests["⑤ host 真路由把两个模型键交给同一个引擎桥；缺引擎�
   }
 };
 
-tests["⑥ flush 返回失败或抛错时，即使内存 segments=1 也必须读回判红"] = async (t) => {
+tests["⑥ 落盘提交点：提交前失败保持欠账，提交后清 delta 失败按磁盘真值判成功"] = async (t) => {
   for (const mode of ["return", "throw"]) {
     await withFixture(`gokifu-backfill-flush-${mode}-`, async ({ home, engine }) => {
       engine.persist.flush = () => {
@@ -392,15 +392,17 @@ tests["⑥ flush 返回失败或抛错时，即使内存 segments=1 也必须读
       };
       const calls = [];
       const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
-      t.eq(report.segments, 1, `${mode}：夹具必须先走到内存 fold，否则没测到假绿分支`);
+      t.eq(report.segments, 0, `${mode}：未提交不得计入产出/完成`);
       t.eq(report.persisted, false, `${mode}：磁盘读回不得承认新折痕`);
-      t.eq(report.ok, false, `${mode}：落盘失败必须真红`);
+      t.eq(report.ok, false, `${mode}：提交前失败必须真红`);
       t.includes(report.error, mode === "throw" ? "离线补折落盘异常" : "离线补折落盘失败");
       t.eq(calls.length, 1);
       t.eq(diskMarks(home, "debt").length, 0, `${mode}：磁盘原图必须仍是零折痕`);
+      t.eq((engine.graphs.get("debt")?.foldMarks ?? []).length, 0, `${mode}：常驻图不得提前推进，欠账仍待重试`);
+      t.eq(calls.length, 1, `${mode}：夹具确实调用过模型`);
     });
   }
-  // graph rename 已提交、后段 delta 清理才失败：磁盘有 mark 也必须按 flush 失败判红。
+  // graph rename 已提交、后段 delta 清理才失败：磁盘可读 mark 就是已提交，按钮按真实状态报成功。
   for (const mode of ["return", "throw"]) {
     await withFixture(`gokifu-backfill-post-commit-${mode}-`, async ({ home, engine }) => {
       const realFlush = engine.persist.flush.bind(engine.persist);
@@ -412,8 +414,8 @@ tests["⑥ flush 返回失败或抛错时，即使内存 segments=1 也必须读
       const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture([]) });
       t.eq(report.segments, 1, `${mode}：post-commit 夹具必须先生成折痕`);
       t.eq(report.persisted, true, `${mode}：post-commit 后磁盘确实能回读 mark`);
-      t.eq(report.ok, false, `${mode}：回读有 mark 也不能洗掉 flush 失败`);
-      t.includes(report.error, "post-commit delta");
+      t.eq(report.ok, true, `${mode}：折痕已可读不得误报失败`);
+      t.eq((engine.graphs.get("debt")?.foldMarks ?? []).length, 1, `${mode}：常驻图与磁盘提交状态一致`);
       t.eq(diskMarks(home, "debt").length, 1, `${mode}：夹具必须证明失败发生在提交之后`);
     });
   }

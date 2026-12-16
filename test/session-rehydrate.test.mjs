@@ -457,6 +457,8 @@ tests["R15 重试回放保留当前事件流游标与未结算工具步骤"] = a
     t.eq(st.lastNodeId, nodeList(g).find((n) => n.kind === "user" && n.seq === 10)?.id, "失败后当前用户消息是当前游标");
     const pendingEdgeId = st.pendingEdges.get("c3");
     t.ok(pendingEdgeId !== undefined, "当前未结算工具调用已挂在待结算表");
+    const pendingEdge = g.edges[pendingEdgeId];
+    t.eq(pendingEdge?.to, null, "当前未结算边在 step/end 前不得指向任何历史节点");
     const beforeCursor = st.lastNodeId;
     const beforeTouched = [...st.touched];
     const beforeStepEdges = [...(st.stepEdges ?? [])];
@@ -481,6 +483,7 @@ tests["R15 重试回放保留当前事件流游标与未结算工具步骤"] = a
     t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "重试补回旧历史且不重复当前用户消息");
     t.eq(st.pendingEdges.has("c3"), false, "重试回放不能清掉当前未结算步骤，结果事件应正常结算");
     t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前工具调用的边由结果事件结算");
+    t.eq(pendingEdge?.to, null, "历史 step/end 不得把当前工具调用边的目标改写为历史节点");
     t.eq(st.lastNodeId, beforeCursor, "重试回放不得把当前事件流游标退回历史节点");
     t.eq(st.lastAssistantText, "处理当前文件", "当前步骤的意图文本保留");
     t.eq(st.lastStepSeq, 11, "当前步骤边界 seq 保留");
@@ -508,6 +511,7 @@ tests["R16 historyPending 随增量 delta 落盘并在进程重载后继续指�
     await ctx.emitRaw("session/event", session, userMessageEvent(10, "新事件一"));
     let g = engine.graphs.get(sid);
     t.eq(g.historyPending, 10, "首次恢复失败标记待补 cutoff");
+    t.eq(engine.runtime.get(sid).rehydrateRetryCount, 1, "无 magic 的垃圾日志也计入重试预算");
     const flushed = engine.persist.flush({ id: sid, cwd: home }, g, {});
     t.eq(flushed.ok, true, `增量落盘应成功：${JSON.stringify(flushed)}`);
     const paths = sessionPaths(root, sid);
@@ -677,6 +681,8 @@ tests["R19 快照回放重试同样保留当前事件流游标与未结算步骤
     const beforeCursor = st.lastNodeId;
     const beforeTouched = [...st.touched];
     t.ok(pendingEdgeId !== undefined, "当前步骤待结算边存在");
+    const pendingEdge = g.edges[pendingEdgeId];
+    t.eq(pendingEdge?.to, null, "快照重试前当前未结算边没有历史目标");
     snapshotReady = true;
     await ctx.emitRaw("session/event", session, {
       type: "tool/result",
@@ -694,8 +700,157 @@ tests["R19 快照回放重试同样保留当前事件流游标与未结算步骤
     });
     t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "快照重试补回旧历史且不重复当前事件");
     t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前待结算边由结果事件正常结算");
+    t.eq(pendingEdge?.to, null, "快照重试的历史 step/end 不得污染当前工具调用边目标");
     t.eq(st.lastNodeId, beforeCursor, "快照回放重试同样不得覆盖当前游标");
     t.eq(st.touched.join("|"), beforeTouched.join("|"), "快照回放重试不污染当前触碰集合");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R20 部分损坏重试后补回缺失 tool/result：复用已有边结算，不重复建节点/边"] = async (t) => {
+  await withHome("r20", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "missing-tool-result-reuse";
+    const dir = nodePath.join(home, "sessions", "--proj--", `session-${sid}`);
+    nodeFs.mkdirSync(dir, { recursive: true });
+    const logFile = nodePath.join(dir, "session.v4.jsonl.zstd");
+    const header = { type: "session", version: 4, id: `session-${sid}`, cwd: "/tmp/fixture" };
+    const partial = [header, ...oldEvents().filter((e) => e.seq !== 4)];
+    const partialFrames = partial.map((e) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`, "utf8")));
+    // 夹一帧损坏字节，让首次回放只完成前半份历史并保留待补闸门。
+    partialFrames.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4]));
+    nodeFs.writeFileSync(logFile, Buffer.concat(partialFrames));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 20);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    let g = engine.graphs.get(sid);
+    let st = engine.runtime.get(sid);
+    t.ok(Number(g.historyPending) > 0, "损坏日志保留待补标记");
+    const edgeIdsBefore = Object.keys(g.edges).filter((id) => Number(g.edges[id]?.evidence?.start) === 3);
+    t.eq(edgeIdsBefore.length, 1, "c1 已有唯一工具调用边");
+    const edgeId = edgeIdsBefore[0];
+    const agentSeq5 = nodeList(g).find((n) => n.kind === "agent" && n.seq === 5);
+    t.ok(agentSeq5 !== undefined, "已有历史 step/end 节点");
+    t.eq(g.edges[edgeId].to, agentSeq5.id, "首次部分回放时 c1 已指向已有 step/end 节点");
+    t.eq(g.edges[edgeId].result, "unverified", "缺 tool/result 时先由 step/end 判 unverified");
+
+    writeLog(home, sid, oldEvents(), { dirName: `session-${sid}` });
+    await ctx.emitRaw("session/event", sessionStub(sid, 21), userMessageEvent(11, "修复后的新问题"));
+    g = engine.graphs.get(sid);
+    st = engine.runtime.get(sid);
+    t.eq(g.historyPending, undefined, "日志干净后关闭待补闸门");
+    const edgeIdsAfter = Object.keys(g.edges).filter((id) => Number(g.edges[id]?.evidence?.start) === 3);
+    t.eq(edgeIdsAfter.join(","), edgeId, "补回结果复用原边，不重复建边");
+    t.eq(g.edges[edgeId].evidence?.end, 4, "缺失的 tool/result 事件 seq=4 已结算到原边");
+    t.eq(g.edges[edgeId].result, "success", "补回结果后边结果由 unverified 更新为 success");
+    t.eq(g.edges[edgeId].to, agentSeq5.id, "历史 step/end 仍把边指向原 step 节点");
+    const agentsSeq5 = nodeList(g).filter((n) => n.kind === "agent" && n.seq === 5);
+    t.eq(agentsSeq5.length, 1, "历史 step/end 节点不重复创建");
+    t.eq(st.pendingEdges.size, 0, "重试结束后历史 pending 不残留");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R21 historyPending 全量落盘失败：后续普通 flush 自动升级 full 直到提交成功"] = async (t) => {
+  await withHome("r21", async (home) => {
+    const { Engine } = await loadEngine();
+    const root = nodePath.join(home, "chess-context");
+    const sid = "full-flush-retry";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: `session-${sid}` });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    const session = sessionStub(sid, 20);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "先失败"));
+    t.ok(Number(engine.graphs.get(sid).historyPending) > 0, "首次失败留下待补标记");
+
+    writeLog(home, sid, oldEvents(), { dirName: `session-${sid}` });
+    const realFlush = engine.persist.flush.bind(engine.persist);
+    const calls = [];
+    let failNextFull = true;
+    engine.persist.flush = (target, graph, opts = {}) => {
+      calls.push({ full: opts.full === true, historyPending: graph.historyPending });
+      if (opts.full === true && failNextFull) {
+        failNextFull = false;
+        return { ok: false, error: "injected full flush failure" };
+      }
+      return realFlush(target, graph, opts);
+    };
+    await ctx.emitRaw("session/event", sessionStub(sid, 21), userMessageEvent(11, "恢复后"));
+    t.eq(calls[0]?.full, true, "补回历史后首次尝试必须是 full（清除 historyPending / 重排 order）");
+    t.eq(engine.fullFlushPending.has(sid), true, "full 失败后登记待提交 full");
+    const g = engine.graphs.get(sid);
+    t.eq(g.historyPending, undefined, "内存图已清理待补标记");
+
+    await new Promise((resolve) => setTimeout(resolve, 1350));
+    const fullCalls = calls.filter((c) => c.full === true);
+    t.eq(fullCalls.length, 2, "普通 debounce flush 必须自动升级为 full 并重试");
+    t.eq(engine.fullFlushPending.has(sid), false, "full 成功后清空待提交标记");
+    const disk = JSON.parse(nodeFs.readFileSync(sessionPaths(root, sid).graphFile, "utf8"));
+    t.eq(disk.historyPending, undefined, "磁盘基线也不带待补标记");
+    t.ok(disk.order.some((id) => disk.nodes?.[id]?.seq === 11), "新事件节点随全量基线落盘");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R22 日志索引缓存未命中时强制重扫：缓存建立后新落盘的会话日志仍能被接管"] = async (t) => {
+  await withHome("r22", async (home) => {
+    const { Engine } = await loadEngine();
+    const root = nodePath.join(home, "chess-context");
+    writeLog(home, "cache-a", [userMessageEvent(1, "A 历史")], { dirName: "session-cache-a" });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    const a = sessionStub("cache-a", 2);
+    await ctx.emitRaw("session/event", a, userMessageEvent(2, "A 当前"));
+    t.eq(nodeList(engine.graphs.get("cache-a")).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "1,2", "A 建立索引缓存");
+    // 索引缓存建立后才写 B 的日志（旧宿主没有 snapshotEvents）。
+    writeLog(home, "cache-b", [userMessageEvent(1, "B 历史")], { dirName: "session-cache-b" });
+    const b = sessionStub("cache-b", 5);
+    await ctx.emitRaw("session/event", b, userMessageEvent(5, "B 当前"));
+    const gb = engine.graphs.get("cache-b");
+    t.eq(nodeList(gb).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "1,5", "缓存未命中后强制重扫并补回 B 的历史");
+    t.eq(gb.historyPending, undefined, "B 不属于待补状态");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R23 读取失败计入重试预算；替换为干净空日志后确认空历史并清零预算"] = async (t) => {
+  await withHome("r23", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "read-error-budget";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: `session-${sid}` });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 20);
+    const originalRead = nodeFs.readFileSync;
+    nodeFs.readFileSync = function injectedRead(file, ...args) {
+      if (String(file) === logFile) {
+        const error = new Error("injected EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      return originalRead.call(this, file, ...args);
+    };
+    try {
+      await ctx.emitRaw("session/event", session, userMessageEvent(10, "读失败时"));
+    } finally {
+      nodeFs.readFileSync = originalRead;
+    }
+    let g = engine.graphs.get(sid);
+    let st = engine.runtime.get(sid);
+    t.ok(Number(g.historyPending) > 0, "日志读取失败不能确认空历史");
+    t.eq(st.rehydrateRetryCount, 1, "读取失败计入一次重试预算");
+    t.eq(st.rehydratePending, true, "运行时保持待补");
+
+    nodeFs.writeFileSync(logFile, Buffer.alloc(0));
+    await ctx.emitRaw("session/event", sessionStub(sid, 21), userMessageEvent(11, "空日志后"));
+    g = engine.graphs.get(sid);
+    st = engine.runtime.get(sid);
+    t.eq(g.historyPending, undefined, "干净的空日志确认历史为空并关闭待补闸门");
+    t.eq(st.rehydrated, true, "确认空历史后标记已恢复");
+    t.eq(st.rehydrateRetryCount, undefined, "成功确认后清零重试预算");
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "10,11", "空历史期间当前事件正常保留");
     clearFlushTimers(engine);
   });
 };

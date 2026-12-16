@@ -275,3 +275,78 @@ tests["H-15 归属 profile 被移除后，其它 profile 正常退出可回收�
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };
+
+tests["H-16 新 claim 锁：存活 claim 阻塞，死亡 claim 回收，崩溃空/空内容旧锁也能恢复"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const oldTs = Date.now() - 3600 * 1000;
+    const liveClaim = nodePath.join(home, `${prefix}${process.pid}-${oldTs}-cafe1`);
+    nodeFs.writeFileSync(liveClaim, `${process.pid}:${oldTs}:cafe1`, "utf8");
+    const old = new Date(oldTs);
+    nodeFs.utimesSync(liveClaim, old, old);
+    const blocked = healHomePatch({ home, profile: "desktop", now: 801 });
+    t.eq(blocked.wrote, false, "存活 claim 即使很旧也阻塞");
+    t.eq(blocked.reason, "lock-timeout", `超时应如实报告：${JSON.stringify(blocked)}`);
+    t.eq(nodeFs.existsSync(liveClaim), true, "存活 claim 保留");
+    t.eq(nodeFs.existsSync(homePatch), false, "拿不到锁不写盘");
+
+    nodeFs.rmSync(liveClaim, { force: true });
+    const deadPid = 2147483646;
+    const deadClaim = nodePath.join(home, `${prefix}${deadPid}-${oldTs}-cafe2`);
+    nodeFs.writeFileSync(deadClaim, `${deadPid}:${oldTs}:cafe2`, "utf8");
+    const healed = healHomePatch({ home, profile: "desktop", now: 802 });
+    t.eq(healed.wrote, true, `死亡 claim 应可回收：${JSON.stringify(healed)}`);
+    t.eq(nodeFs.existsSync(deadClaim), false, "死亡 claim 已清理");
+    t.eq(nodeFs.existsSync(homePatch), true, "home patch 已写");
+    const leftover = nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix));
+    t.eq(leftover.length, 0, "自己的 claim 在 finally 释放，不留下任何 claim");
+
+    // 旧版单文件锁崩溃留下的空文件（无法读出持有者 pid）必须能回收。
+    nodeFs.rmSync(homePatch, { force: true });
+    const legacy = `${homePatch}.lock-gokifu`;
+    nodeFs.writeFileSync(legacy, "", "utf8");
+    const recovered = healHomePatch({ home, profile: "desktop", now: 803 });
+    t.eq(recovered.wrote, true, `旧锁空文件应可回收：${JSON.stringify(recovered)}`);
+    t.eq(nodeFs.existsSync(legacy), false, "旧锁空文件已清理");
+    t.includes(nodeFs.readFileSync(homePatch, "utf8"), "dsh-gokifu-compact/engine", "恢复后正常写入");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-17 保留第三方覆盖时同 ID 冲突：返回 foreign-conflict + conflictingIds + 中文 detail"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-conflict-"));
+  try {
+    const home = nodePath.join(root, "home");
+    for (const name of ["desktop", "web"]) {
+      const dir = nodePath.join(home, "profiles", name);
+      nodeFs.mkdirSync(dir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, "cordis.patch.yml"), profilePatch(), "utf8");
+    }
+    const foreignRow = { id: "preset-standard", text: "- id: preset-standard\n  config:\n    id: standard\n    plugins:\n      - id: gokifu-compact\n        name: dsh-gokifu-compact/engine" };
+    const initial = planHomePatch("", "", { foreignRows: [foreignRow], profile: "desktop" }).next;
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatch, initial, "utf8");
+    const result = healHomePatch({
+      home,
+      profile: "web",
+      now: 901,
+      resolveForeignRows: () => ({ rows: [foreignRow], preserveForeign: true }),
+    });
+    t.eq(result.wrote, false, "冲突时不得写入");
+    t.eq(result.reason, "foreign-conflict", `原因应明确为 foreign-conflict：${JSON.stringify(result)}`);
+    t.eq(result.foreignConflict, "desktop", "指出覆盖归属 profile");
+    t.eq((result.conflictingIds ?? []).join(","), "preset-standard", "指出冲突的同 ID");
+    t.includes(result.detail ?? "", "第三方覆盖归属 profile=desktop", "detail 带归属");
+    t.includes(result.detail ?? "", "与当前用户层 preset 同 ID：preset-standard", "detail 带同 ID 列表");
+    t.eq(nodeFs.readFileSync(homePatch, "utf8"), initial, "磁盘原有覆盖原样保留");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

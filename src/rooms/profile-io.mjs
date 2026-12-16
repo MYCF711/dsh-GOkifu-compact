@@ -26,6 +26,11 @@ export function readProfileBundlesState(profileDir) {
     } catch (error) {
       return { ok: false, bundles: [], reason: `package.json 不是合法 JSON：${String(error?.message ?? error)}` };
     }
+    // 根必须是有效非空对象（JSON null / [] / 标量 / {} 都不是合法 profile 清单）：
+    // 否则 `pkg?.dsh` 会静默变 undefined，把“清单坏了”误当成“没有任何活动 bundle”。
+    if (pkg === null || typeof pkg !== "object" || Array.isArray(pkg) || Object.keys(pkg).length === 0) {
+      return { ok: false, bundles: [], reason: "package.json 根必须是非空对象" };
+    }
     const raw = pkg?.dsh?.profile?.bundles;
     if (raw === undefined) return { ok: true, bundles: [] };
     if (!Array.isArray(raw)) return { ok: false, bundles: [], reason: "dsh.profile.bundles 不是数组" };

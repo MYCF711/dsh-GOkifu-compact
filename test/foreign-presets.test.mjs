@@ -22,8 +22,10 @@ import {
   buildOverrideRows,
   selectForeignPresets,
   scanForeignPresetSources,
+  scanForeignPresetSourcesDetailed,
   dedentLines,
   swapCompaction,
+  blockScalarHeaderIndent,
 } from "../src/rooms/foreign-presets.mjs";
 import { planHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
 
@@ -550,6 +552,35 @@ tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接�
   t.eq(hasEngineCompaction(extractPresetBlocks(already)[0].text), true, "真实引擎成员仍识别为已接管");
 };
 
+tests["F18b 序列项映射键的块标量边界：示例不触发短路，真实 plugins 成员照常替换"] = (t) => {
+  t.eq(blockScalarHeaderIndent("- suffix: |"), 2, "`- suffix: |` 的正文缩进基准是相对映射键的 2 列");
+  t.eq(blockScalarHeaderIndent("- |"), 0, "裸序列标量正文基准是 0");
+  t.eq(blockScalarHeaderIndent("suffix: |2-  # note"), 0, "普通映射键块标量返回 0");
+  t.eq(blockScalarHeaderIndent("- suffix: |-2"), 2, "支持 `|-2` 指示符顺序");
+  const source = [
+    "- id: preset-seq-scalar",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    id: seq-scalar",
+    "    plugins:",
+    "      - suffix: |-2",
+    "          - id: gokifu-compact",
+    "            name: 'dsh-gokifu-compact/engine'",
+    "        name: notes",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  const block = extractPresetBlocks(source)[0];
+  t.eq(hasEngineCompaction(block.text), false, "`- suffix: |` 正文里的伪引擎示例不能算已接管");
+  t.eq(hasNativeCompaction(block.text), true, "真正的 compaction-basic 成员仍要被识别");
+  const row = buildOverrideRow(block);
+  t.ok(row !== null, "块标量示例不得让整块被误判跳过");
+  t.includes(row.text, "      - suffix: |-2\n          - id: gokifu-compact\n            name: 'dsh-gokifu-compact/engine'", "块标量示例原文原样保留");
+  t.includes(row.text, "      - id: gokifu-compact\n        name: 'dsh-gokifu-compact/engine'", "真实 plugins 成员已替换为引擎");
+  t.ok(!row.text.includes("      - id: compaction-basic\n        name: '@deepseek-ai/dsh-compaction-basic'"), "真实原生压缩成员不再保留");
+};
+
 tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧（不输出重复行）"] = (t) => {
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-bundles-"));
   try {
@@ -666,4 +697,130 @@ tests["F20 共享 DSH_HOME 外来覆盖按 profile 归属：其它 profile 不�
   t.ok(ownerPreserved.next.includes("preset-ops-ptc"), "不清掉已有第三方覆盖");
   const ownerOff = planHomePatch("", owned.next, { foreignRows: [], profile: "desktop" });
   t.ok(!ownerOff.next.includes(FOREIGN_MARKER), "归属 profile 自己关闭时正常清干净");
+};
+
+
+const PRESET_WITH_FOREIGN_ALL = [
+  "- id: preset-standard",
+  "  name: '@deepseek-ai/dsh-agent-preset'",
+  "  config:",
+  "    id: standard",
+  "    plugins:",
+  "      - id: gokifu-compact",
+  "        name: 'dsh-gokifu-compact/engine'",
+  "        config:",
+  "          foreignPresets: all",
+  "",
+].join("\n");
+
+tests["F20 bundle preset 开启 all 时清单损坏/扫描不完整：报 planningError 保留已有覆盖；用户显式清空仍放行"] = async (t) => {
+  const ui = await import("../src/ui.mjs");
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-incomplete-"));
+  try {
+    const profileDir = nodePath.join(root, "profiles", "desktop");
+    nodeFs.mkdirSync(nodePath.join(profileDir, "node_modules", "dsh-good", "presets"), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "node_modules", "dsh-good", "presets", "ops.patch.yml"), OPS_PATCH, "utf8");
+    // ① 合法清单 + 一个缺失的活动 bundle ⇒ 扫描 incomplete，必须保留已有覆盖。
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "package.json"),
+      JSON.stringify({ dsh: { profile: { bundles: ["dsh-good", "dsh-missing"] } } }),
+      "utf8",
+    );
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "cordis.patch.yml"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: all", ""].join("\n"),
+      "utf8",
+    );
+    const detailed = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: ["dsh-good", "dsh-missing"] });
+    t.eq(detailed.complete, false, "缺失活动 bundle 让扫描不完整");
+    t.ok(detailed.errors.some((e) => e.includes("dsh-missing")), "错误里点名缺失 bundle");
+    t.eq(detailed.sources.length, 1, "仍带出已读到的候选但必须标不完整");
+    const partial = ui.planForeignRows(root, "desktop");
+    t.eq(partial.rows.length, 0, "扫描不完整时不产出可能缺少成员的覆盖行");
+    t.includes(partial.planningError ?? "", "无法完整读取活动 bundle 的 preset 覆盖来源", "planningError 明确说明扫描不完整");
+    t.includes(partial.planningError ?? "", "保留已有覆盖不变", "提示调用方保留磁盘已有覆盖");
+
+    // ② 用户层明确写 ""：即使清单损坏也必须放行清理（关闭不能被坏清单卡死）。
+    nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), "{ 坏 json", "utf8");
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "cordis.patch.yml"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: \"\"", ""].join("\n"),
+      "utf8",
+    );
+    const clear = ui.planForeignRows(root, "desktop");
+    t.eq(clear.rows.length, 0, "显式关闭时清空覆盖");
+    t.eq(clear.planningError, undefined, "显式关闭不被损坏清单拦成 planningError");
+    t.eq(clear.spec, "", "spec 为空串");
+
+    // ③ bundle preset 配 all 且 profile 清单损坏（找不到活动 bundle）：不能当默认关闭，必须报错保留。
+    nodeFs.rmSync(nodePath.join(profileDir, "cordis.patch.yml"), { force: true });
+    const legacy = nodePath.join(root, "preset-bundles", "dsh-template", "cordis.patch.yml");
+    nodeFs.mkdirSync(nodePath.dirname(legacy), { recursive: true });
+    nodeFs.writeFileSync(legacy, PRESET_WITH_FOREIGN_ALL, "utf8");
+    const info = ui.readForeignPresetsSpecInfo(root, "desktop");
+    t.eq(info.source, "preset", "从 bundle preset 读到配置来源");
+    t.eq(info.value, "all", "读到 all");
+    const broken = ui.planForeignRows(root, "desktop");
+    t.eq(broken.spec, "all", "仍带出诊断值");
+    t.eq(broken.rows.length, 0, "清单坏时不产生新覆盖");
+    t.includes(broken.planningError ?? "", "无法读取当前 profile 的活动 bundle 清单", "错误来自清单读取");
+    t.includes(broken.planningError ?? "", "保留已有覆盖不变", "保留已有覆盖");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F21 退出钩子遇到保留覆盖同 ID 冲突：stderr 报告 foreign-conflict 原因、归属与同 ID"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-conflict-exit-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const desktopDir = nodePath.join(home, "profiles", "desktop");
+    const webDir = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(desktopDir, { recursive: true });
+    nodeFs.mkdirSync(webDir, { recursive: true });
+    for (const dir of [desktopDir, webDir]) {
+      nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [] } } }), "utf8");
+    }
+    const userPatch = [
+      "- id: preset-standard",
+      "  name: '@deepseek-ai/dsh-agent-preset'",
+      "  config:",
+      "    id: standard",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join("\n");
+    nodeFs.writeFileSync(nodePath.join(webDir, "cordis.patch.yml"), userPatch, "utf8");
+    const foreignRow = {
+      id: "preset-standard",
+      text: "- id: preset-standard\n  config:\n    id: standard\n    plugins:\n      - id: gokifu-compact\n        name: dsh-gokifu-compact/engine",
+    };
+    const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatchFile, planHomePatch("", "", { foreignRows: [foreignRow], profile: "desktop" }).next, "utf8");
+    const uiPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "ui.mjs");
+    const runner = nodePath.join(root, "run-conflict.mjs");
+    nodeFs.writeFileSync(
+      runner,
+      [
+        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
+        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const child = spawnSync(process.execPath, [runner], {
+      env: { ...process.env, DSH_HOME: home, DSH_PROFILE: "web", DSH_GOKIFU_NO_HEAL: "" },
+      encoding: "utf8",
+    });
+    t.eq(child.status, 0, `冲突时退出钩子也必须正常退出：${child.stderr ?? ""}`);
+    t.includes(child.stderr, "机器级第三方覆盖未更新", "报告机器级覆盖未更新");
+    t.includes(child.stderr, "原因：foreign-conflict", "报告具体原因 foreign-conflict");
+    t.includes(child.stderr, "第三方覆盖归属 profile=desktop", "报告覆盖归属");
+    t.includes(child.stderr, "同 ID：preset-standard", "报告同 ID 列表");
+    t.includes(child.stderr, "可关闭 DSH 后重试", "给出可操作的重试提示");
+    t.includes(nodeFs.readFileSync(homePatchFile, "utf8"), "dsh-gokifu-compact/engine", "冲突时不得改写其它 profile 的覆盖");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
 };

@@ -110,8 +110,9 @@ export function hasNativeCompaction(blockText) {
     }
     const content = line.slice(lead);
     if (content.startsWith("#")) continue;
-    if (isBlockScalarHeader(content)) {
-      skipScalarIndent = lead;
+    const scalarIndent = blockScalarHeaderIndent(content);
+    if (scalarIndent !== null) {
+      skipScalarIndent = lead + scalarIndent;
       continue;
     }
     if (/^(?:-\s+)?id:\s*compaction-basic\s*(?:#.*)?$/.test(content)) return true;
@@ -119,10 +120,37 @@ export function hasNativeCompaction(blockText) {
   return false;
 }
 
-/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 支持 `|2-` / `|-2` 两种指示符顺序。 */
+/**
+ * 行内容若是 YAML 块标量头，返回**映射键相对行首缩进**的列偏移（用于判断标量正文边界）。
+ * 支持：
+ *   · 普通映射键 `suffix: |2-`（返回 0）
+ *   · 序列项里的紧凑映射 `- suffix: |`（返回 2；正文必须比映射键缩进更深）
+ *   · 序列项裸标量 `- |`（返回 0）
+ * 支持 `|2-` / `|-2` 两种指示符顺序与行尾注释。不是块标量头返回 null。
+ */
+export function blockScalarHeaderIndent(content) {
+  const text = String(content ?? "");
+  if (text === "") return null;
+  let pos = 0;
+  let seqCount = 0;
+  for (;;) {
+    const m = /^-\s+/.exec(text.slice(pos));
+    if (m === null) break;
+    pos += m[0].length;
+    seqCount += 1;
+  }
+  const rest = text.slice(pos);
+  const indicator = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
+  if (indicator.test(rest)) return seqCount > 0 ? 0 : null;
+  const keyWithScalar = new RegExp(
+    `^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\\s*:\\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$`,
+  );
+  return keyWithScalar.test(rest) ? pos : null;
+}
+
+/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 支持映射键、序列项映射键与 `|2-` / `|-2`。 */
 export function isBlockScalarHeader(content) {
-  if (/^-\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/.test(content)) return true;
-  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/.test(content);
+  return blockScalarHeaderIndent(content) !== null;
 }
 
 /** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */
@@ -139,8 +167,9 @@ export function hasEngineCompaction(blockText) {
     }
     const content = line.slice(lead);
     if (content.startsWith("#")) continue;
-    if (isBlockScalarHeader(content)) {
-      skipScalarIndent = lead;
+    const scalarIndent = blockScalarHeaderIndent(content);
+    if (scalarIndent !== null) {
+      skipScalarIndent = lead + scalarIndent;
       continue;
     }
     const idMatch = /^(?:-\s+)?id:\s*gokifu-compact\s*(?:#.*)?$/.exec(content);
@@ -180,8 +209,9 @@ export function swapCompaction(blockText) {
     }
     const content = line.slice(lead);
     if (content.startsWith("#")) continue;
-    if (isBlockScalarHeader(content)) {
-      skipScalarIndent = lead;
+    const scalarIndent = blockScalarHeaderIndent(content);
+    if (scalarIndent !== null) {
+      skipScalarIndent = lead + scalarIndent;
       continue;
     }
     const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(line);
@@ -222,7 +252,7 @@ export function buildOverrideRow(block) {
  * @param {string} pkgDir
  * @returns {string[]} 排序稳定的绝对路径
  */
-export function listBundlePatchFiles(pkgDir) {
+export function listBundlePatchFiles(pkgDir, onError = null) {
   const files = [];
   const dir = String(pkgDir ?? "");
   if (dir === "") return files;
@@ -233,8 +263,11 @@ export function listBundlePatchFiles(pkgDir) {
     for (const f of nodeFs.readdirSync(presetsDir).sort()) {
       if (f.endsWith(".patch.yml") || f.endsWith(".yml")) files.push(nodePath.join(presetsDir, f));
     }
-  } catch {
-    /* 没有 presets 目录是常态 */
+  } catch (error) {
+    // 没有 presets 目录是常态；其它读取错误（权限/不是目录/IO）必须上报，不能把半份扫描当“无候选”。
+    if (error?.code !== "ENOENT" && typeof onError === "function") {
+      onError(`无法读取 ${presetsDir}：${String(error?.message ?? error)}`);
+    }
   }
   return files;
 }
@@ -250,7 +283,7 @@ export function listBundlePatchFiles(pkgDir) {
  * @param {{skipPackages?:string[]}} [options]
  * @returns {Array<{pkg:string, file:string, id:string, indent:number, text:string}>}
  */
-export function scanForeignPresetSources(profileDir, options = {}) {
+export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
   const skip = new Set([SELF_PACKAGE, ...(options.skipPackages ?? [])]);
   const official = new Set(OFFICIAL_PRESET_IDS);
   // 未提供 activeBundles 才全盘扫描；显式空数组表示没有任何活动 bundle，不能退化成全扫。
@@ -258,19 +291,27 @@ export function scanForeignPresetSources(profileDir, options = {}) {
   const nm = nodePath.join(String(profileDir ?? ""), "node_modules");
   const out = [];
   const blocksSeen = [];
+  const errors = [];
+  const noteError = (message) => {
+    errors.push(String(message));
+  };
   let pkgs = [];
   try {
     pkgs = nodeFs.readdirSync(nm, { withFileTypes: true });
-  } catch {
-    return out;
+  } catch (error) {
+    if (error?.code === "ENOENT" && activeBundles === null) {
+      return { sources: out, complete: true, errors };
+    }
+    noteError(`无法读取 ${nm}：${String(error?.message ?? error)}`);
   }
   /** 处理一个包目录（`pkgName` 是展示用的全名，scoped 包要带 `@scope/` 前缀）。 */
   const scanPackage = (name, pkgDir) => {
-    for (const file of listBundlePatchFiles(pkgDir)) {
+    for (const file of listBundlePatchFiles(pkgDir, noteError)) {
       let text;
       try {
         text = nodeFs.readFileSync(file, "utf8");
-      } catch {
+      } catch (error) {
+        noteError(`无法读取活动来源 ${file}：${String(error?.message ?? error)}`);
         continue;
       }
       for (const block of extractPresetBlocks(text)) {
@@ -303,8 +344,12 @@ export function scanForeignPresetSources(profileDir, options = {}) {
       if (skip.has(name) || (name.startsWith("@") && skip.has(name.split("/")[1]))) continue;
       const pkgDir = nodePath.join(nm, name);
       try {
-        if (!nodeFs.statSync(pkgDir).isDirectory()) continue;
-      } catch {
+        if (!nodeFs.statSync(pkgDir).isDirectory()) {
+          noteError(`活动 bundle ${name} 不是目录`);
+          continue;
+        }
+      } catch (error) {
+        noteError(`无法读取活动 bundle ${name}：${String(error?.message ?? error)}`);
         continue;
       }
       scanPackage(name, pkgDir);
@@ -322,7 +367,8 @@ export function scanForeignPresetSources(profileDir, options = {}) {
         let children = [];
         try {
           children = nodeFs.readdirSync(scopeDir, { withFileTypes: true });
-        } catch {
+        } catch (error) {
+          noteError(`无法读取 ${scopeDir}：${String(error?.message ?? error)}`);
           continue;
         }
         for (const child of children) {
@@ -347,7 +393,12 @@ export function scanForeignPresetSources(profileDir, options = {}) {
       seen.source.shadowedByLater = true;
     }
   }
-  return out;
+  return { sources: out, complete: errors.length === 0, errors };
+}
+
+/** 兼容旧调用：返回扫描到的源（调用方不关心完整性时）；规划路径必须用 Detailed 版本检查 complete。 */
+export function scanForeignPresetSources(profileDir, options = {}) {
+  return scanForeignPresetSourcesDetailed(profileDir, options).sources;
 }
 
 /**

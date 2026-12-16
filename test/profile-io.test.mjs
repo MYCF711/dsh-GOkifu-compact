@@ -7,7 +7,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
-import { readProfileBundles, readTextOrNull } from "../src/rooms/profile-io.mjs";
+import { readProfileBundles, readProfileBundlesState, readTextOrNull } from "../src/rooms/profile-io.mjs";
 
 export const tests = {};
 
@@ -42,6 +42,25 @@ tests["C306 readTextOrNull：读得到返回内容，读不到返回 null"] = (t
     t.eq(readTextOrNull(file), "hello", "读得到就返回内容");
     t.eq(readTextOrNull(nodePath.join(dir, "nope.txt")), null, "不存在 ⇒ null（不是空串）");
     t.eq(readTextOrNull(dir), null, "传目录也不许抛");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+tests["C715 readProfileBundlesState：根不是非空对象时必须报错，不能当成合法空清单"] = (t) => {
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "profile-io-root-"));
+  try {
+    for (const [label, raw] of [["null", "null"], ["数组", "[]"], ["空对象", "{}"], ["标量", "123"]]) {
+      nodeFs.writeFileSync(nodePath.join(dir, "package.json"), raw, "utf8");
+      const state = readProfileBundlesState(dir);
+      t.eq(state.ok, false, `${label} 根必须判坏`);
+      t.eq(state.bundles.length, 0, `${label} 根不能产出 bundle`);
+      t.includes(state.reason, "根必须是非空对象", `${label} 根给出明确原因`);
+    }
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ name: "profile-without-bundles" }), "utf8");
+    const ok = readProfileBundlesState(dir);
+    t.eq(ok.ok, true, "合法对象缺 dsh 字段是正常空清单");
+    t.eq(ok.bundles.length, 0, "缺 bundles 返回空数组");
   } finally {
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }

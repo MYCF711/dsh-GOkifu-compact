@@ -1,5 +1,5 @@
 {
- "total": 2255,
+ "total": 2267,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -82,7 +82,7 @@
   "fold-protocol.test.mjs": 3,
   "fold-quality.test.mjs": 23,
   "fold-timeline.test.mjs": 6,
-  "foreign-presets.test.mjs": 20,
+  "foreign-presets.test.mjs": 23,
   "gap-coordinate-unit.test.mjs": 4,
   "gap-coordinate.test.mjs": 3,
   "gate.test.mjs": 5,
@@ -168,7 +168,7 @@
   "preset-wiring.test.mjs": 0,
   "privacy-audit.test.mjs": 19,
   "probe-compaction-wiring.test.mjs": 3,
-  "profile-io.test.mjs": 2,
+  "profile-io.test.mjs": 3,
   "progress-index.test.mjs": 2,
   "prompt-bleed.test.mjs": 6,
   "query-recall-pilot.test.mjs": 36,
@@ -201,8 +201,8 @@
   "selfloop.test.mjs": 1,
   "session-activity.test.mjs": 2,
   "session-label.test.mjs": 4,
-  "session-log-layout.test.mjs": 4,
-  "session-rehydrate.test.mjs": 19,
+  "session-log-layout.test.mjs": 6,
+  "session-rehydrate.test.mjs": 23,
   "session-scan.test.mjs": 7,
   "slash-merge.test.mjs": 7,
   "small-window-oom.test.mjs": 1,
@@ -249,7 +249,7 @@
   "usability-by-age.test.mjs": 23,
   "usage-score.test.mjs": 19,
   "usage-shape.test.mjs": 11,
-  "user-patch-heal.test.mjs": 15,
+  "user-patch-heal.test.mjs": 17,
   "user-patch-shadow.test.mjs": 5,
   "user-route.test.mjs": 19,
   "verifier.test.mjs": 0,
@@ -260,6 +260,6 @@
   "worldhash.test.mjs": 0,
   "ws-install.test.mjs": 21
  },
- "passed": 2608,
- "passedAt": "2026-12-01T05:53:17.155Z"
+ "passed": 2651,
+ "passedAt": "2026-12-16T06:40:32.548Z"
 }

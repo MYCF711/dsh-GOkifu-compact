@@ -54,6 +54,8 @@ export const STOPPED_REASONS = Object.freeze({
   "no-range": "没有可折区间",
   "no-model": "拿不到模型",
   "inactive-context": "后台定时器拿不到宿主服务（等活跃回合）",
+  "wrong-log": "按会话目录名找到的日志头身份不匹配（拒绝写错图）",
+  "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
   // 离线编排（本文件）
   "empty-response": "模型交了空回答（不许写半截账）",
   empty: "区间为空 / 一条消息都没装下（零欠账时的正常结局）",

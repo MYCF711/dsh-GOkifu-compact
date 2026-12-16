@@ -9,21 +9,124 @@ import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 
-/** zstd 帧 magic（小端 u32 = 0xFD2FB528）。 */
-const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
 
-/** 多帧 zstd 里每一帧的起始偏移（C463：`Buffer.indexOf` 找 magic，不要逐字节 for）。 */
-function zstdFrameStarts(b) {
-  const magic = Buffer.from(ZSTD_MAGIC);
-  const starts = [];
-  let from = 0;
-  for (;;) {
-    const at = b.indexOf(magic, from);
-    if (at < 0) break;
-    starts.push(at);
-    from = at + magic.length;
+/**
+ * 按 Zstandard 帧头/块头解析**真实帧边界**（不靠扫 magic）。
+ * 只损坏中间帧 magic 时，旧实现会把坏帧字节塞进前一帧解压输入；Node 的解压器未必抛错，
+ * 却会静默丢掉中间事件。这里逐帧按格式走完 header + blocks（+ checksum），无法确认边界就记坏帧并重新同步。
+ */
+function isStandardMagicAt(b, at) {
+  return at + 4 <= b.length && b[at] === 0x28 && b[at + 1] === 0xb5 && b[at + 2] === 0x2f && b[at + 3] === 0xfd;
+}
+
+function isSkippableMagicAt(b, at) {
+  return (
+    at + 4 <= b.length &&
+    b[at] >= 0x50 &&
+    b[at] <= 0x5f &&
+    b[at + 1] === 0x2a &&
+    b[at + 2] === 0x4d &&
+    b[at + 3] === 0x18
+  );
+}
+
+function isFrameMagicAt(b, at) {
+  return isStandardMagicAt(b, at) || isSkippableMagicAt(b, at);
+}
+
+/** 返回从 start 开始的完整帧结束偏移；无法确认完整合法边界返回 -1。 */
+function zstdFrameEnd(b, start) {
+  if (isSkippableMagicAt(b, start)) {
+    if (start + 8 > b.length) return -1;
+    const size = b.readUInt32LE(start + 4);
+    const end = start + 8 + size;
+    return end <= b.length ? end : -1;
   }
-  return starts;
+  if (!isStandardMagicAt(b, start)) return -1;
+  let cur = start + 4;
+  if (cur >= b.length) return -1;
+  const fhd = b[cur];
+  cur += 1;
+  const fcsFlag = (fhd >>> 6) & 3;
+  const singleSegment = (fhd >>> 5) & 1;
+  const unusedBit = (fhd >>> 4) & 1;
+  const reservedBit = (fhd >>> 3) & 1;
+  const checksumFlag = (fhd >>> 2) & 1;
+  const dictIdFlag = fhd & 3;
+  if (unusedBit !== 0 || reservedBit !== 0) return -1;
+  if (singleSegment === 0) {
+    if (cur >= b.length) return -1;
+    cur += 1; // Window_Descriptor
+  }
+  const dictSize = dictIdFlag === 0 ? 0 : dictIdFlag === 1 ? 1 : dictIdFlag === 2 ? 2 : 4;
+  if (cur + dictSize > b.length) return -1;
+  cur += dictSize;
+  const fcsSize = fcsFlag === 0 ? (singleSegment === 1 ? 1 : 0) : fcsFlag === 1 ? 2 : fcsFlag === 2 ? 4 : 8;
+  if (cur + fcsSize > b.length) return -1;
+  cur += fcsSize;
+  for (;;) {
+    if (cur + 3 > b.length) return -1;
+    const header = b[cur] | (b[cur + 1] << 8) | (b[cur + 2] << 16);
+    cur += 3;
+    const lastBlock = header & 1;
+    const blockType = (header >>> 1) & 3;
+    const blockSize = header >>> 3;
+    if (blockType === 3) return -1; // reserved
+    if (blockType === 0 || blockType === 2) cur += blockSize; // raw / compressed
+    else cur += 1; // RLE
+    if (cur > b.length) return -1;
+    if (lastBlock === 1) break;
+  }
+  if (checksumFlag === 1) {
+    cur += 4;
+    if (cur > b.length) return -1;
+  }
+  return cur;
+}
+
+const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const SKIPPABLE_TAIL_BYTES = Buffer.from([0x2a, 0x4d, 0x18]);
+
+/** 从 from 起找下一个看起来像 zstd 帧魔数的位置（仅在边界损坏后重新同步时使用，原生 indexOf）。 */
+function findNextFrameMagic(b, from) {
+  const start = Math.max(0, from);
+  const magic = ZSTD_MAGIC_BYTES;
+  let best = b.indexOf(magic, start);
+  let tail = b.indexOf(SKIPPABLE_TAIL_BYTES, start);
+  while (tail >= 0) {
+    const at = tail - 1;
+    if (at >= start && b[at] >= 0x50 && b[at] <= 0x5f) {
+      if (best < 0 || at < best) best = at;
+      break;
+    }
+    tail = b.indexOf(SKIPPABLE_TAIL_BYTES, tail + 1);
+  }
+  return best;
+}
+
+/**
+ * 按真实 Zstandard 帧边界扫描整个 buffer。
+ * @returns {{frames: Array<{start:number,end:number,skippable:boolean}>, badFrames:number}}
+ */
+export function scanZstdFrames(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
+  const frames = [];
+  let badFrames = 0;
+  let cursor = 0;
+  while (cursor < b.length) {
+    let end = -1;
+    if (isFrameMagicAt(b, cursor)) end = zstdFrameEnd(b, cursor);
+    if (end > cursor && end <= b.length) {
+      frames.push({ start: cursor, end, skippable: isSkippableMagicAt(b, cursor) });
+      cursor = end;
+      continue;
+    }
+    badFrames += 1;
+    const next = findNextFrameMagic(b, cursor + 1);
+    if (next < 0) break;
+    cursor = next;
+  }
+  return { frames, badFrames };
 }
 
 /**
@@ -33,23 +136,26 @@ function zstdFrameStarts(b) {
  * `zstdDecompressSync` 只解**第一帧而且不报错** —— 这正是当初"只看到开头几十条消息"的原因。
  *
  * @param {Buffer} buf
- * @returns {{text: string, frames: number, okFrames: number}}
+ * @returns {{text: string, frames: number, okFrames: number, badFrames: number}}
  */
 export function decodeMultiFrameZstd(buf) {
   const b = buf;
-  const starts = zstdFrameStarts(b);
+  const scan = scanZstdFrames(b);
   const parts = [];
   let okFrames = 0;
-  for (let k = 0; k < starts.length; k += 1) {
-    const end = starts[k + 1] ?? b.length;
+  let badFrames = scan.badFrames;
+  let standardFrames = 0;
+  for (const frame of scan.frames) {
+    if (frame.skippable) continue;
+    standardFrames += 1;
     try {
-      parts.push(zlib.zstdDecompressSync(b.subarray(starts[k], end)));
+      parts.push(zlib.zstdDecompressSync(b.subarray(frame.start, frame.end)));
       okFrames += 1;
     } catch {
-      /* 误切的 magic：解压失败就跳过 */
+      badFrames += 1;
     }
   }
-  return { text: Buffer.concat(parts).toString("utf8"), frames: starts.length, okFrames };
+  return { text: Buffer.concat(parts).toString("utf8"), frames: standardFrames, okFrames, badFrames };
 }
 
 /**
@@ -117,6 +223,37 @@ export function buildSessionLogIndex(home) {
   return byDir;
 }
 
+/**
+ * ★ 精确按**会话目录名**找日志（补折/自动补账用；不再用路径子串匹配）。
+ * 目录名只允许两代策略的完整 id，不把 `sessions` 路径里恰巧包含 id 的别的日志认进来。
+ * @param {string} home
+ * @param {string} sessionId
+ * @returns {string|null}
+ */
+export function findSessionLogExact(home, sessionId) {
+  const keys = sessionDirNameKeys(sessionId);
+  if (keys.length === 0) return null;
+  const idx = buildSessionLogIndex(home);
+  for (const key of keys) {
+    const hit = idx.get(key);
+    if (typeof hit === "string") return hit;
+  }
+  return null;
+}
+
+/**
+ * 校验日志头绑定的是目标会话：真实日志首条是 `{type:"session", id}`；有头就必须匹配，
+ * 无头（当前世代宿主不会出现，防御旧夹具/半截日志）视为无法确认身份。
+ */
+export function sessionLogMatchesId(events, sessionId) {
+  const norm = (value) => String(value ?? "").replace(/^session-/, "");
+  const want = norm(sessionId);
+  if (want === "" || !Array.isArray(events)) return false;
+  const header = events.find((event) => event !== null && typeof event === "object" && event.type === "session");
+  if (header === undefined || typeof header.id !== "string" || header.id === "") return false;
+  return norm(header.id) === want;
+}
+
 export function findSessionLog(home, sessionId) {
   const want = String(sessionId ?? "");
   if (want === "") return null;
@@ -160,16 +297,22 @@ export function streamSessionEvents(logFile, onEvent) {
     okFrames: 0,
     badFrames: 0,
     badLines: 0,
+    readError: false,
+    bytes: 0,
     stopped: false,
   };
   let buf;
   try {
     buf = fs.readFileSync(logFile);
   } catch {
+    out.readError = true;
     return out;
   }
-  const starts = zstdFrameStarts(buf);
-  out.frames = starts.length;
+  out.bytes = buf.length;
+  const scan = scanZstdFrames(buf);
+  out.badFrames = scan.badFrames;
+  const standardFrames = scan.frames.filter((frame) => !frame.skippable);
+  out.frames = standardFrames.length;
   let carry = "";
   const feed = (line) => {
     if (out.stopped) return;
@@ -191,16 +334,16 @@ export function streamSessionEvents(logFile, onEvent) {
     }
     if (keep === false) out.stopped = true;
   };
-  for (let k = 0; k < starts.length && !out.stopped; k += 1) {
+  for (let k = 0; k < standardFrames.length && !out.stopped; k += 1) {
     out.processedFrames += 1;
-    const end = starts[k + 1] ?? buf.length;
+    const frame = standardFrames[k];
     let text;
     try {
-      text = zlib.zstdDecompressSync(buf.subarray(starts[k], end)).toString("utf8");
+      text = zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end)).toString("utf8");
       out.okFrames += 1;
     } catch {
       out.badFrames += 1;
-      continue; /* 误切的 magic 或损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
+      continue; /* 损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
     }
     const joined = carry + text;
     let idx = 0;

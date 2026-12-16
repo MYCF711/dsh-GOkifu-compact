@@ -85,11 +85,12 @@ async function makeRig(kind) {
   const id = `session-transport-${kind}`;
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", id);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = Array.from({ length: 80 }, (_, i) => ({
+  const events = [{ type: "session", version: 4, id }];
+  for (let i = 0; i < 80; i += 1) events.push({
     seq: i + 1,
     type: i % 2 === 0 ? "user/message" : "assistant/message",
     data: { message: { content: [{ type: "text", text: `第 ${i + 1} 步：把构建跑通` }] } },
-  }));
+  });
   const logFile = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
   nodeFs.writeFileSync(
     logFile,

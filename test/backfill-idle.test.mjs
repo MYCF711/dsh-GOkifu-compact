@@ -82,9 +82,9 @@ tests["C647① STOPPED_* 常量必须都登记（`??` 右侧那个字面量以�
   t.eq(isKnownStopped("no-such-reason"), false, "表外的值必须判否（否则这张表没有意义）");
 };
 
-tests["C647① 协议表本身：12 项、值非空、是冻结对象"] = (t) => {
+tests["C647① 协议表本身：14 项、值非空、是冻结对象"] = (t) => {
   const reasons = Object.keys(STOPPED_REASONS);
-  t.eq(reasons.length, 12, `登记项数（实际 ${reasons.join(", ")}）`);
+  t.eq(reasons.length, 14, `登记项数（实际 ${reasons.join(", ")}）`);
   t.eq(Object.isFrozen(STOPPED_REASONS), true, "协议表要冻结（运行时改它 = 下游静默改语义）");
   for (const [reason, why] of Object.entries(STOPPED_REASONS)) {
     t.eq(typeof why === "string" && why.trim() !== "", true, `${reason} 的语义必须写清`);
@@ -259,7 +259,7 @@ tests["C647④ 漏捡：清零后新归档的会话，同一台定时器下一�
     });
     const logDir = nodePath.join(f.logs, `session-${id}`);
     nodeFs.mkdirSync(logDir, { recursive: true });
-    const lines = [];
+    const lines = [JSON.stringify({ type: "session", version: 4, id: `session-${id}` })];
     for (let i = 1; i <= 200; i += 1) {
       lines.push(
         JSON.stringify({ seq: i, type: i % 2 === 1 ? "user/message" : "assistant/message", data: { message: { content: [{ type: "text", text: `第 ${i} 步` }] } } }),

@@ -33,6 +33,8 @@ const KNOWN_STOPPED = {
   // ★ C600：后台定时器里宿主服务容器是 inactive 的（真机：cannot get required service "llm"）
   //   ⇒ 这一轮**不折**，等活跃回合拿句柄再折。它不是"失败"，是"时机不对"。
   "inactive-context": "后台定时器拿不到宿主服务 ⇒ 等活跃回合再折",
+  "wrong-log": "精确找到的日志头身份不匹配 ⇒ 拒绝写错图",
+  "persist-error": "补折结果未提交到磁盘 ⇒ 保留欠账",
 };
 
 /** 从源码里抓出所有 `stopped: "xxx"` 字面量。 */

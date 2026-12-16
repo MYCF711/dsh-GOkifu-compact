@@ -522,7 +522,7 @@ export function observeEvent(g, event, state) {
   }
 }
 
-function parseArgs(raw) {
+export function parseArgs(raw) {
   if (raw === null || raw === undefined) return {};
   if (typeof raw === "object") return raw;
   try {

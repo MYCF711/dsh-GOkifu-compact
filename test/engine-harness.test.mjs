@@ -2988,7 +2988,7 @@ tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t
 
   t.includes(offlineCall, "purpose: \"compaction\"", "仍然标明用途");
   // ② 落盘：改完内存必须 flush（自动补账那条路没有别的地方会写）
-  t.includes(offlineCall, "this.persist.flush({ id, cwd: graph.cwd ?? \"\" }, graph, { full: true })", "必须落盘");
+  t.includes(offlineCall, "this.persist.flush({ id, cwd: graph.cwd ?? \"\" }, candidate, { full: true })", "必须落盘");
   // ③ 自动补账不碰 resume
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 6000);
   t.eq(/resolveAgent|resume|closeoutNow/.test(tick), false, "自动补账不许 resume 会话");
@@ -3028,7 +3028,7 @@ export async function runAutoBackfillTickFixture({
       "utf8",
     );
     for (const spec of specs) {
-      const events = [];
+      const events = [{ type: "session", version: 4, id: `session-${spec.id}` }];
       for (let seq = 1; seq <= spec.events; seq += 1) {
         events.push({
           seq,
@@ -3216,7 +3216,7 @@ tests["C557 彩排：引擎不许假成功（folded:true 却没有 foldMark）"]
   const sid = "session-e2e-offline";
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", sid);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: sid }];
   for (let i = 1; i <= 80; i += 1) {
     events.push({
       seq: i,
@@ -3311,11 +3311,12 @@ tests["C570 日志没了的欠账不该每轮白占名额"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 9000);
   t.includes(tick, "withLog", "先按日志存在性过滤");
-  t.includes(tick, "findSessionLog(home", "判据是磁盘上还有没有日志");
+  t.includes(tick, "exactLogFor(item.sessionId ?? want)", "判据是磁盘上按会话目录名精确匹配的日志");
   t.includes(tick, "补不了", "跳过要留痕（否则人会以为在偷懒）");
   // ★ C591 起排序用的是冷却后的池子，但它仍然来自 withLog（日志已不在的先被剔除）
   t.eq(/rankDebts\((withLog|pickPool)/.test(tick), true, "排序与挑选用过滤后的列表");
-  t.includes(tick, "allLogs.find((p) => p.includes(want))", "日志判定仍以一次遍历的清单为准");
+  t.includes(tick, "logByDir", "日志判定仍以一次遍历的清单为准但按目录名精确建索引");
+  t.eq(tick.includes("allLogs.find((p) => p.includes(want))"), false, "不得再用路径子串匹配会话日志");
 };
 
 tests["C583 积压越大每轮补越多（>100 ⇒ 5 个；预算 240→420s）"] = async (t) => {

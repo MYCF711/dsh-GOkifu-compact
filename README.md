@@ -249,7 +249,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 
 | 质量基线 | 值 |
 |---|---|
-| 全量测试 | `node test/run.mjs` → **2608 passed**（当次输出 2026-11-09；实测时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
+| 全量测试 | `node test/run.mjs` → **2651 passed**（当次输出 2026-11-09；实测时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
 | 越界审计 | **0 条**（扫 26 个 `src/**/*.mjs` · **6 条规则** · 豁免 1 条） |
 | 文档索引 | **148 个文件 · 未索引 0** |
 | 文档数字同步 | **9 份文档 / 20 处锚点**全一致 |
@@ -341,18 +341,24 @@ npx dsh-gokifu-compact doctor
 
 ## 卸载与回滚
 
-**卸插件**（一条命令）：
+**卸插件**（先停宿主，避免退出钩子再写托管段）：
+
+1. 停止 DSH 宿主，确认相关进程已经退出。
+2. 打开 `<DSH_HOME>/cordis.patch.yml`，若有 `# gokifu-compact:` 段头，从第一个段头删到文件末尾；保存后确认文件中已搜不到 `# gokifu-compact:`（保留前面的自有行）。
+3. 卸载插件：
 
 ```bash
 dsh plugin --profile <p> remove dsh-gokifu-compact
 ```
+
+4. 重新启动宿主。
 
 **插件留下的东西**（卸插件**不会**自动清，想彻底干净就照下面逐项删）：
 
 | 残留 | 位置 | 里面有什么 | 要不要删 |
 |---|---|---|---|
 | 棋谱与树 | `<DSH_HOME>/chess-context/` | `sessions/<sid>/graph.json`、`graph.json.delta.jsonl`、`index.md`、`nodes/*.md`、`build.json` | 想保留历史就留着；重新装回来还能接着用 |
-| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | 卸插件或回滚旧版本前，从第一个 `# gokifu-compact:` 段头删到文件末尾；保留前面的自有行 |
+| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | **先停宿主**；再从此第一个 `# gokifu-compact:` 段头删到文件末尾并确认无残留，之后才卸载插件或换回旧版本；保留前面的自有行 |
 | 迁移 / 修复备份 | `<DSH_HOME>/chess-context/migrate-backups/` | 迁移与修复脚本写的 `.bak-<ts>` + sidecar | 确认不需要回滚后删 |
 | profile 备份 | `profiles/<name>/*.bak-before-chess-context-<ts>` | 安装器改 `cordis.patch.yml` / `package.json` 前的原样副本 | 确认新版稳定后删 |
 | 隔离实例 | `test/.harness/`（仅开发） | 测试用的假 home 与假图 | 可删（下次跑测试会重建） |
@@ -360,16 +366,18 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 **回滚到旧版本**：
 
 ```bash
-# ① 换回旧版本
-dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
+# ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
 
 # ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
 #    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
 #    - `# gokifu-compact: 自动登记…`
 #    - `# gokifu-compact: 第三方 preset 覆盖…`
-#    保留文件前面的自有行；保存后确认文件中已搜不到 `# gokifu-compact:`
+#    保留文件前面的自有行；保存后确认文件中已搜不到 `# gokifu-compact:`（无残留后再换版本）
 
-# ③ 重启宿主，确认旧版本加载的是用户层原配置
+# ③ 换回旧版本
+dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
+
+# ④ 启动宿主，确认旧版本加载的是用户层原配置
 ```
 
 回滚**不会**回滚 `graph.json` —— 新版本写过的字段旧版本会当未知字段忽略（一般不致命）。

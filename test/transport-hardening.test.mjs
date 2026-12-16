@@ -104,11 +104,12 @@ async function makeRig(kind) {
   const id = `session-transport-hardening-${kind}`;
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", id);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = Array.from({ length: 80 }, (_, i) => ({
+  const events = [{ type: "session", version: 4, id }];
+  for (let i = 0; i < 80; i += 1) events.push({
     seq: i + 1,
     type: i % 2 === 0 ? "user/message" : "assistant/message",
     data: { message: { content: [{ type: "text", text: `第 ${i + 1} 步：把构建跑通` }] } },
-  }));
+  });
   const logFile = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
   nodeFs.writeFileSync(
     logFile,
@@ -218,11 +219,12 @@ tests["② deadline 返回必须已通过 AbortSignal 真中断原流"] = async 
   const id = "session-transport-hardening-deadline";
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", id);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = Array.from({ length: 80 }, (_, i) => ({
+  const events = [{ type: "session", version: 4, id }];
+  for (let i = 0; i < 80; i += 1) events.push({
     seq: i + 1,
     type: "user/message",
     data: { message: { content: [{ type: "text", text: `第 ${i + 1} 步：把构建跑通` }] } },
-  }));
+  });
   const logFile = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
   nodeFs.writeFileSync(logFile, nodeZlib.zstdCompressSync(Buffer.from(`${events.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8")));
   const old = new Date(Date.now() - 600_000);

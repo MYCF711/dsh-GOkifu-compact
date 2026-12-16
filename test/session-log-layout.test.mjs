@@ -30,7 +30,10 @@ import nodeZlib from "node:zlib";
 import {
   decodeMultiFrameZstd,
   findSessionLog,
+  findSessionLogExact,
   listSessionLogs,
+  scanZstdFrames,
+  sessionLogMatchesId,
   readSessionEvents,
 } from "../src/rooms/zstd-log.mjs";
 
@@ -109,4 +112,45 @@ tests["S4 已知缺口：SQLite 后端（.segments/*.jsonl.zst，随机 UUID 名
   // 归档首行是 header（含 id），可据此建 id→path 映射；主库形态还得读 sqlite 索引。
   t.eq(listSessionLogs(home).length, 0, "SQLite 冷归档是 .jsonl.zst + UUID 名：后缀与 id 两处都不匹配，当前读不到");
   t.eq(findSessionLog(home, "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13"), null, "按 id 找也找不到（文件名里没有 id）");
+};
+
+tests["S5 真帧边界：中间帧 magic 损坏/截断不丢后帧，badFrames 如实计数"] = (t) => {
+  const f1 = nodeZlib.zstdCompressSync(Buffer.from(`${JSON.stringify(EVENTS[0])}\n`, "utf8"));
+  const f2 = nodeZlib.zstdCompressSync(Buffer.from(`${JSON.stringify(EVENTS[1])}\n`, "utf8"));
+  const f3 = nodeZlib.zstdCompressSync(Buffer.from(`${JSON.stringify(EVENTS[2])}\n`, "utf8"));
+  const badMagic = Buffer.from(f2);
+  badMagic[0] = 0x00; // 破坏第二帧 magic，后一帧仍然是合法标准帧
+  const scanned = scanZstdFrames(Buffer.concat([f1, badMagic, f3]));
+  t.eq(scanned.frames.length, 2, "坏 magic 帧跳过并按真实边界重新同步到第三帧");
+  t.ok(scanned.badFrames >= 1, "损坏字节计入 badFrames");
+  const decoded = decodeMultiFrameZstd(Buffer.concat([f1, badMagic, f3]));
+  t.eq(decoded.frames, 2, "标准帧计数只数合法边界帧");
+  t.eq(decoded.okFrames, 2, "两帧都解得开");
+  t.ok(decoded.badFrames >= 1, "坏帧进入 badFrames 供完整性判断");
+  t.includes(decoded.text, "session/start", "第一帧内容保留");
+  t.includes(decoded.text, "assistant/message", "损坏帧之后的第三帧仍被解出");
+  t.eq(decoded.text.includes("棋谱压缩在吗"), false, "中间损坏帧不冒充成功解出");
+
+  const truncated = Buffer.concat([f1, f3.subarray(0, f3.length - 4)]);
+  const trunc = decodeMultiFrameZstd(truncated);
+  t.ok(trunc.badFrames >= 1, "截断帧计入 badFrames");
+  t.eq(trunc.frames, 1, "截断尾帧不算完整标准帧");
+  t.eq(trunc.text.includes("assistant/message"), false, "截断帧不会被交给解压器误读");
+  t.includes(trunc.text, "session/start", "截断帧之前的完整帧仍然解出");
+};
+
+tests["S6 日志身份头与目录名精确匹配：拒绝前缀碰撞与无头/错头日志"] = (t) => {
+  const home = mkHome();
+  const exactFile = nodePath.join(home, "sessions", `--proj-abc--`, "session-abc", "session.v4.jsonl.zstd");
+  writeFrameLog(exactFile, EVENTS);
+  const prefixCollision = nodePath.join(home, "sessions", "--p--", "session-abc-extra", "session.v4.jsonl.zstd");
+  writeFrameLog(prefixCollision, EVENTS);
+  t.eq(findSessionLogExact(home, "abc"), exactFile, "只按完整会话目录名命中");
+  t.eq(findSessionLogExact(home, "session-abc"), exactFile, "session- 前缀形 id 也按目录名精确命中");
+  t.eq(findSessionLogExact(home, "ab"), null, "更短前缀不得撞到 session-abc");
+  const noHeader = [{ seq: 1, type: "user/message", data: {} }];
+  t.eq(sessionLogMatchesId(noHeader, "abc"), false, "没有身份头的日志不能确认归属");
+  t.eq(sessionLogMatchesId([{ type: "session", id: "session-abc" }, noHeader[0]], "abc"), true, "有头且去掉 session- 后相等即匹配");
+  t.eq(sessionLogMatchesId([{ type: "session", id: "session-other" }, noHeader[0]], "abc"), false, "身份头不匹配必须拒绝");
+  t.eq(sessionLogMatchesId([{ type: "session", id: "" }, noHeader[0]], "abc"), false, "空身份头必须拒绝");
 };

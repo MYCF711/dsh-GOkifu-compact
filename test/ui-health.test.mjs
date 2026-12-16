@@ -243,7 +243,7 @@ export const tests = {
           "- id: gokifu-compact",
           "  name: 'dsh-gokifu-compact/engine'",
           "  config:",
-          "    foreignPresets: all",
+          "    foreignPresets: all # 行尾注释：面板必须与自愈解析出同一个值",
           "",
         ].join("\n"),
       );
@@ -255,7 +255,9 @@ export const tests = {
         t.eq(web.status, 200, "state 必须 200");
         t.eq(web.json?.config?.foreignPresets, "all", "面板 config 显示用户层实际生效的 foreignPresets，而非 bundle 的空默认");
         t.eq(web.json?.foreignPresetsSource?.source, "user", "state 带出 foreignPresets 生效来源");
-        t.eq(web.json?.foreignPresetsSource?.value, "all", "来源值一致");
+        t.eq(web.json?.foreignPresetsSource?.value, "all", "来源值一致（行尾注释不入值）");
+        t.eq(web.json?.configOrigins?.foreignPresets, "user", "configOrigins 同步标为用户层");
+        t.eq(web.json?.unconfiguredKeys?.includes("foreignPresets"), false, "用户层已配置的值不再列未配置键");
         const foreignField = web.json?.fields?.find((field) => field.key === "foreignPresets");
         t.eq(foreignField?.readOnly, true, "用户层已声明时字段只读，避免编辑后保存无效");
         t.ok(String(foreignField?.hint ?? "").includes("cordis.patch.yml"), "提示改为直接修改用户层 patch 文件");

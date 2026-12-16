@@ -101,22 +101,22 @@ dsh plugin --profile <p> add dsh-gokifu-compact@latest
 ## 回滚
 
 ```bash
-# ① 装回旧版本（最快、最常用）
-dsh plugin --profile <p> add dsh-gokifu-compact@<旧版本>
+# ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
 
 # ② 清理机器级 patch 托管段（不随降级/卸载自动撤销）
 #    编辑 <DSH_HOME>/cordis.patch.yml：从第一个 `# gokifu-compact:` 段头删到文件末尾，
 #    包括 `# gokifu-compact: 自动登记…` 与 `# gokifu-compact: 第三方 preset 覆盖…` 两段；
 #    保留文件前面的自有行。保存后确认 `grep -n "# gokifu-compact:" <DSH_HOME>/cordis.patch.yml` 无托管段残留。
-#    注意：面板里保存空值、切换 profile 或只降级插件都不等同于撤销，必须核对机器级文件。
+#    注意：面板里保存空值、切换 profile 或只降级插件都不等同于撤销，必须核对机器级文件且无残留后再换版本。
 
-# ③ 仓库侧：一刀一 commit，所以 git revert 是安全的
+# ③ 换回旧版本
+dsh plugin --profile <p> add dsh-gokifu-compact@<旧版本>
+
+# ④ 仓库侧：一刀一 commit，所以 git revert 是安全的；数据侧只认 .bak-<ts> + sidecar，不手改
 git revert <sha>
-
-# ④ 数据侧：只认 .bak-<ts> + sidecar，不手改
 ls <DSH_HOME>/chess-context/migrate-backups/    # 迁移/修复脚本的备份都在这里
 
-# ⑤ 重启宿主，确认旧版本加载的是用户层原配置
+# ⑤ 启动宿主，确认旧版本加载的是用户层原配置
 ```
 
 > **回滚不会回滚 `graph.json`**：新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
