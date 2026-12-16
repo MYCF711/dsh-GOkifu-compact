@@ -158,13 +158,21 @@ export function makeSession({ id = "sess-1", tokensPerNode = 7000 } = {}) {
 }
 export function makeCtx({ window = 200_000, measureTotal = () => 10_000, failModels = new Set(), usage = null, services = {}, summaryText = "## 目标\n- mock" } = {}) {
   const listeners = new Map();
-  const overlay = { ...services };
+  const registeredPresets = [];
+  const defaultAgentPresets = {
+    async register(definition) {
+      registeredPresets.push(definition);
+      return async () => {};
+    },
+  };
+  const overlay = { agentPresets: defaultAgentPresets, ...services };
   const ctx = {
     logger: { info: () => {}, warn: (m) => ctx.warns.push(String(m)), debug: () => {}, error: (m) => ctx.errors.push(String(m)) },
     /** 记录 warn 文案（用于断言「摘要模型不可用时退回了路由」） */
     warns: [],
     /** ★ P7：记录 error 文案（impossible 必须是 error 级） */
     errors: [],
+    registeredPresets,
     /** 摘要（llm.stream）收到的 options，供断言 prompt 内容 */
     streamCalls: [],
     on(name, fn) {
@@ -2982,7 +2990,7 @@ tests["C524 自动补账：默认开、限量、跳过活会话、失败只 warn
 tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   // ① 无头：离线补折调用模型时**不许**带真实 sessionId（宿主会为它建/激活 surface ⇒ 会话被弹出来）
-  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 14000);
+  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 26000);
   // ★ C597：真因是 `routedTarget` 拿到合成会话就抛，不是宿主缺壳 ⇒ 保持 C525 的无头契约
   t.eq(offlineCall.includes("sessionId: id"), false, "不许把真实 sessionId 传给 llm.stream（会把会话弹出来）");
 
@@ -3226,7 +3234,10 @@ tests["C557 彩排：引擎不许假成功（folded:true 却没有 foldMark）"]
   }
   const zlib = await import("node:zlib");
   const jsonl = events.map((e) => JSON.stringify(e)).join(String.fromCharCode(10)) + String.fromCharCode(10);
-  nodeFs.writeFileSync(nodePath.join(sessionsDir, "session.v4.jsonl.zstd"), zlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const rehearsalLog = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
+  nodeFs.writeFileSync(rehearsalLog, zlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const rehearsalOld = (Date.now() - 600_000) / 1000;
+  nodeFs.utimesSync(rehearsalLog, rehearsalOld, rehearsalOld);
   const profileDir = nodePath.join(home, "profiles", "desktop");
   nodeFs.mkdirSync(profileDir, { recursive: true });
   nodeFs.writeFileSync(
@@ -3456,8 +3467,8 @@ function ax06Sections(text) {
 /** AX-06：guard=false 的**行为指纹**（同一夹具冻结）。
  *  ★ C721（2026-12-16）：交叉优化向摘要 prompt 追加 4 条写入侧规则（数据/指令边界、工件逐字、历史口吻、媒体句柄）
  *    ⇒ 指纹随提示词更新；guard=false 的「隐式默认 = 显式 false」逐字一致与其余契约不变。 */
-const AX06_LEGACY_INSTRUCTION_SHA256 = "8cae2d554ec4c76f5b3caefc823fe9bb47c913abbe99ab097a80a12a763be6e4";
-const AX06_LEGACY_INSTRUCTION_CHARS = 5177;
+const AX06_LEGACY_INSTRUCTION_SHA256 = "76acbd182505ee8136c51f25c01c32f0e9eb5a0181ef70f02c36c69dec02b814";
+const AX06_LEGACY_INSTRUCTION_CHARS = 5206;
 const AX06_LEGACY_OUTPUT_BLOCKS = [
   "## 目标\n- mock summary",
   "\n\n## 约束（机械保留，逐字；不由模型改写）\n- 不许动 prod 配置",

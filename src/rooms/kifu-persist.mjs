@@ -116,6 +116,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const nodesPendingMd = new Map();
   /** 基线已替换但 delta 清理失败的会话：下一次 flush 必须全量重写基线并清掉残留旧帧。 */
   const needsFullRewrite = new Set();
+  /** delta 尚未成功读取的会话：恢复前禁止 flush 追加 delta / 全量替换基线（I8）。 */
+  const deltaUnreadable = new Map();
+  /** 磁盘基线上已持久化 historyPending（回滚兼容保护，A1）。 */
+  const historyPendingOnDisk = new Set();
 
   const warn = (line) => {
     try {
@@ -147,19 +151,25 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
+      if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+      else historyPendingOnDisk.delete(key);
       const base = base16(text);
       baseHash.set(key, base);
       let dtext = null;
+      let deltaReadFailed = false;
       try {
         dtext = port.readFileSync(p.deltaFile, "utf8");
       } catch (readDeltaError) {
         if (readDeltaError?.code !== "ENOENT" && !/ENOENT/.test(String(readDeltaError?.message ?? readDeltaError))) {
           // delta 读取失败（EIO/EACCES 等）不代表 delta 或基线损坏：保留有效基线，也不改名/截断 delta。
+          deltaReadFailed = true;
           truncatedFrames = 1;
           deltaDropped = `读取 delta 失败：${String(readDeltaError?.message ?? readDeltaError)}`;
+          deltaUnreadable.set(key, deltaDropped);
           warn(`chess-context: delta 读取失败（${deltaDropped}），本次只加载基线并保留 delta 文件`);
         }
       }
+      if (!deltaReadFailed && dtext === null) deltaUnreadable.delete(key);
       if (dtext !== null) {
         // ★ C695（AB 复核 MAJOR）：**delta 的问题不许毁掉基线**。
         //   旧代码把 `applyDelta` 放在同一个 try 里 ⇒ 只要 delta 里有一帧版本不符 / 结构怪，
@@ -184,6 +194,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             port.writeFileSync(p.deltaFile, keep, "utf8");
             warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
           }
+          deltaUnreadable.delete(key);
         } catch (deltaError) {
           // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
           // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
@@ -197,21 +208,25 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             const badPath = `${p.deltaFile}.bad-${Date.now()}`;
             if (typeof port.renameSync === "function") port.renameSync(p.deltaFile, badPath);
             else port.writeFileSync(p.deltaFile, "", "utf8");
+            deltaUnreadable.delete(key);
             warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(badPath)}，之后从空 delta 重新累积`);
           } catch (rotateFailure) {
+            deltaUnreadable.set(key, `delta 不可用且无法隔离：${deltaDropped}`);
             warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${String(rotateFailure?.message ?? rotateFailure)}`);
           }
         }
       }
       const incomplete = truncatedFrames > 0;
       if (incomplete) incompleteGraphs.add(graph);
-      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped };
+      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped, deltaUnreadable: deltaUnreadable.has(key) };
     } catch (error) {
       // ★ C703（AB 甲组实测）：**文件不存在 ≠ 图损坏**。
       //   旧行为把新会话也标成 `repaired` ⇒ 引擎给它打一行「棋谱读不出或版本不符」，并把会话永久放进
       //   `repairedGraphs` ⇒ 该进程里 C111/C142/C145 的陈旧 md 自愈一次都不跑。
       //   新建会话走"正常空图"语义：`repaired:false`、但**不写备份**（没有文件可备份）。
       if (error?.code === "ENOENT" || /ENOENT/.test(String(error?.message ?? ""))) {
+        deltaUnreadable.delete(key);
+        historyPendingOnDisk.delete(key);
         return {
           graph: createGraph({ sessionId: key, cwd: cwd ?? process.cwd() }),
           baseHash: undefined,
@@ -220,6 +235,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           truncatedFrames,
           incomplete: truncatedFrames > 0,
           deltaDropped,
+          deltaUnreadable: deltaUnreadable.has(key),
           fresh: true,
         };
       }
@@ -266,6 +282,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         repairedBackup: backupPath,
         repairedBackupError: backupError,
         truncatedFrames,
+        deltaUnreadable: deltaUnreadable.has(key),
       };
     }
   }
@@ -313,6 +330,91 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   }
 
   /**
+   * I8：delta 读取恢复后，把磁盘上错过的 delta 合并进当前图（本地累计变更优先），
+   * 再用全量基线提交。任何一步仍不可读都返回 ok:false，且不写盘。
+   */
+  function recoverUnreadableDelta(key, graph, p) {
+    let baseText;
+    try {
+      baseText = port.readFileSync(p.graphFile, "utf8");
+    } catch (error) {
+      return { ok: false, error: `delta 尚未成功读取，且基线暂时不可读：${String(error?.message ?? error)}` };
+    }
+    let diskBase;
+    try {
+      diskBase = fromJSON(baseText);
+    } catch (error) {
+      return { ok: false, error: `delta 尚未成功读取，且基线无法解析：${String(error?.message ?? error)}` };
+    }
+    let deltaText = "";
+    try {
+      deltaText = port.readFileSync(p.deltaFile, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && !/ENOENT/.test(String(error?.message ?? error))) {
+        return { ok: false, error: `delta 尚未成功读取：${String(error?.message ?? error)}` };
+      }
+    }
+    let frames = [];
+    try {
+      const decoded = decodeDeltaFrames(deltaText, base16(baseText));
+      frames = decoded.frames ?? [];
+    } catch (error) {
+      return { ok: false, error: `delta 尚未成功读取：${String(error?.message ?? error)}` };
+    }
+    const disk = fromJSON(baseText);
+    for (const frame of frames) applyDelta(disk, frame);
+    const dirty = peekDirty(graph);
+    const localNodes = new Set([...(dirty.nodes ?? []), ...(dirty.delNodes ?? [])]);
+    const localEdges = new Set([...(dirty.edges ?? []), ...(dirty.delEdges ?? [])]);
+    const merged = fromJSON(toJSON(graph));
+    // 本地没碰过的节点/边以磁盘完整图（基线+漏读 delta）为准；本地碰过的保留本地值。
+    for (const [nid, node] of Object.entries(disk.nodes ?? {})) {
+      if (localNodes.has(nid)) continue;
+      merged.nodes[nid] = node;
+    }
+    for (const [eid, edge] of Object.entries(disk.edges ?? {})) {
+      if (localEdges.has(eid)) continue;
+      merged.edges[eid] = edge;
+    }
+    for (const nid of Object.keys(merged.nodes ?? {})) {
+      if (localNodes.has(nid)) continue;
+      if (disk.nodes?.[nid] === undefined) delete merged.nodes[nid];
+    }
+    for (const eid of Object.keys(merged.edges ?? {})) {
+      if (localEdges.has(eid)) continue;
+      if (disk.edges?.[eid] === undefined) delete merged.edges[eid];
+    }
+    let order = Array.isArray(disk.order) ? [...disk.order] : [];
+    for (const id of dirty.orderDrop ?? []) order = order.filter((x) => x !== id);
+    for (const id of dirty.orderAppend ?? []) {
+      if (merged.nodes[id] !== undefined && !order.includes(id)) order.push(id);
+    }
+    for (const id of Object.keys(merged.nodes ?? {})) {
+      if (!order.includes(id) && (graph.nodes?.[id] !== undefined || disk.nodes?.[id] !== undefined)) order.push(id);
+    }
+    merged.order = order.filter((id) => merged.nodes[id] !== undefined);
+    // 标量/未知顶层字段：本地相对加载基线有变化则保留本地，否则采用磁盘恢复值。
+    const skip = new Set(["nodes", "edges", "order", "stateIndex"]);
+    for (const k of new Set([...Object.keys(diskBase), ...Object.keys(disk)])) {
+      if (skip.has(k)) continue;
+      const localChanged = JSON.stringify(graph[k]) !== JSON.stringify(diskBase[k]);
+      if (localChanged) continue;
+      if (disk[k] === undefined) delete merged[k];
+      else merged[k] = disk[k];
+    }
+    const normalized = fromJSON(toJSON(merged));
+    for (const k of Object.keys(graph)) delete graph[k];
+    Object.assign(graph, normalized);
+    if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+    else historyPendingOnDisk.delete(key);
+    return { ok: true };
+  }
+
+  function isDeltaUnreadable(id) {
+    return deltaUnreadable.has(String(id ?? "session"));
+  }
+
+  /**
    * 落盘（三层树 + 增量帧）。写序见 `_ORDER`。
    * @returns {{ok:true, baseHash, wroteBaseline:boolean, wroteDelta:boolean} | {ok:false, error:string, dirtyKept:true}}
    */
@@ -323,7 +425,15 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let wroteDelta = false;
     let baselineReplaced = false;
     let deltaCleared = false;
-    const mustFull = full === true || needsFullRewrite.has(key);
+    if (deltaUnreadable.has(key)) {
+      const recovery = recoverUnreadableDelta(key, graph, p);
+      if (!recovery.ok) {
+        return { ok: false, error: recovery.error, dirtyKept: true, deltaUnreadable: true };
+      }
+    }
+    const graphHasPending = Number(graph.historyPending) > 0;
+    // A1：待补历史标记必须写进基线未知字段（不能只留在 delta），旧版回滚重写基线时才会保留它。
+    const mustFull = full === true || needsFullRewrite.has(key) || graphHasPending || historyPendingOnDisk.has(key);
     // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
     // repaired 护栏，确保两个 pruneStaleNodeDocs 调用点都跳过按图清理节点文档。
     repaired = repaired === true || incomplete === true || incompleteGraphs.has(graph);
@@ -336,6 +446,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       port.renameSync(tmp, p.graphFile); // 提交点
       baselineReplaced = true;
       baseHash.set(key, base16(text));
+      if (Number(graph.historyPending) > 0) historyPendingOnDisk.add(key);
+      else historyPendingOnDisk.delete(key);
+      deltaUnreadable.delete(key);
       step("rename");
       port.writeFileSync(p.deltaFile, "", "utf8");
       deltaCleared = true;
@@ -478,7 +591,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     baseHash.delete(key);
     treeWritten.delete(key);
     nodesPendingMd.delete(key);
+    deltaUnreadable.delete(key);
+    historyPendingOnDisk.delete(key);
   }
 
-  return { root, load, readBaseline, flush, persistBudget, forget, hasPendingNodeDocs };
+  return { root, load, readBaseline, flush, persistBudget, forget, hasPendingNodeDocs, isDeltaUnreadable };
 }

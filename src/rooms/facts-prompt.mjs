@@ -394,7 +394,7 @@ export function buildChessInstruction({
     // ★ 边界（2026-11-01，见 docs/压缩的职责边界.md）：这里要**事实**，不要「下一步该做什么」。
     //   旧模板写的是 `- 下一步：<the single next action, ...>` —— 那会让摘要产出行动建议，
     //   而行动决策属于 AGENTS / persona / 模型自身；压缩产物只该回答「发生过什么、用户最后说了什么」。
-    lines.push("- 最近一条用户消息（逐字摘录首行）：<verbatim first line of the latest user message>");
+    lines.push("- 最近一条用户消息（有 seq/消息引用时逐字摘录首行并附引用；无引用则改述）：<quoted first line with seq/message ref, or paraphrase>");
     lines.push("");
     lines.push("## 原始坐标");
     // ★ C64（专员审计 P0）：「需要时按 seq 回读」是**教模型何时恢复记忆**（职责边界 §2 明列禁止）。

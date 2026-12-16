@@ -71,26 +71,66 @@ function trimStartLength(line) {
  *
  * @returns {Array<{id:string, indent:number, text:string, lines:string[]}>}
  */
+/** 解析一行上的 YAML 字符串标量（允许单/双引号、行尾注释），返回 null 表示引号未闭合等非法形状。 */
+function parseYamlScalarRest(rawRest) {
+  const raw = String(rawRest ?? "").replace(/^[ \t]+/, "");
+  if (raw === "" || raw.startsWith("#")) return "";
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    let value = "";
+    let i = 1;
+    for (; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
+        value += raw[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) break;
+      value += ch;
+    }
+    if (i >= raw.length) return null;
+    if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+    return value;
+  }
+  const hash = raw.search(/[ \t]#/);
+  return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+}
+
+/** 若该行是 `- id: preset-*` 条目行，按 YAML 标量语义返回 id（忽略引号与行尾注释）。 */
+function parsePresetEntryLine(line) {
+  const m = /^(\s{0,4})-\s+id\s*:(.*)$/.exec(String(line ?? ""));
+  if (m === null) return null;
+  const rawId = parseYamlScalarRest(m[2]);
+  if (rawId === null || !/^preset-[A-Za-z0-9._-]+$/.test(rawId)) return null;
+  return { indent: m[1].length, id: rawId };
+}
+
 export function extractPresetBlocks(text) {
   const lines = splitLines(text);
   const out = [];
+  // 先在**完整文件**上跑块标量跟踪器：`config: |` 里的四空格 preset 示例绝不能当真实条目。
+  // comment/blank/scalar 正文都标记为 skip；它们既不触发新条目，也不结束当前块。
+  const tracker = createBlockScalarTracker();
+  const skip = lines.map((line) => tracker.skipLine(line));
   for (let i = 0; i < lines.length; i += 1) {
-    const m = /^(\s{0,4})- id:\s*(preset-[A-Za-z0-9._-]+)\s*$/.exec(lines[i]);
-    if (m === null) continue;
-    const indent = m[1].length;
+    if (skip[i]) continue;
+    const parsed = parsePresetEntryLine(lines[i]);
+    if (parsed === null) continue;
+    const indent = parsed.indent;
     let j = i + 1;
     for (; j < lines.length; j += 1) {
-      const line = lines[j];
-      if (line.trim() === "") continue;
-      const lead = trimStartLength(line);
-      if (lead <= indent && line.trimStart().startsWith("- ")) break;
-      if (lead <= indent && /^[A-Za-z_#]/.test(line.trimStart())) {
-        // 回到更浅的普通键（例如 insert 之后的另一个顶层键）—— 块到此为止
-        if (lead < indent) break;
-      }
+      if (skip[j]) continue;
+      const lead = trimStartLength(lines[j]);
+      if (lead <= indent) break;
     }
     const blockLines = lines.slice(i, j);
-    out.push({ id: m[2], indent, lines: blockLines, text: blockLines.join(LF) });
+    out.push({ id: parsed.id, indent, lines: blockLines, text: blockLines.join(LF) });
     i = j - 1;
   }
   return out;
@@ -105,7 +145,7 @@ export function hasNativeCompaction(blockText) {
     if (scalars.skipLine(line)) continue;
     const lead = trimStartLength(line);
     const content = line.slice(lead);
-    if (/^(?:-\s+)?id:\s*compaction-basic\s*(?:#.*)?$/.test(content)) return true;
+    if (/^(?:-\s+)?id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/.test(content)) return true;
   }
   return false;
 }
@@ -192,6 +232,15 @@ function blockScalarPropertyParentIndent(content) {
   return isNodePropertiesOnly(rest.slice(keyMatch[0].length).replace(/^\s*/, "")) ? pos : null;
 }
 
+/** 映射键行（`suffix:` / `- suffix:`，值在后续行）的键列相对行首偏移；不是空值键返回 null。 */
+function emptyMappingKeyColumn(content) {
+  const { pos, rest } = splitSeqPrefix(String(content ?? ""));
+  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
+  if (keyMatch === null) return null;
+  const afterKey = rest.slice(keyMatch[0].length);
+  return /^[ \t]*(?:#.*)?$/.test(afterKey) ? pos : null;
+}
+
 /**
  * 逐行块标量跳过器：识别普通同行头、节点属性换行后再写 `|`/`>`，以及其正文范围。
  * 返回 `skipLine(line) === true` 表示该行属于块标量头/正文，不得当成 YAML 成员扫描。
@@ -199,6 +248,7 @@ function blockScalarPropertyParentIndent(content) {
 export function createBlockScalarTracker() {
   let skipIndent = -1;
   let pendingBoundary = null;
+  let pendingKeyIndent = null;
   return {
     skipLine(line) {
       if (line.trim() === "") return true;
@@ -209,6 +259,23 @@ export function createBlockScalarTracker() {
         skipIndent = -1;
       }
       if (content.startsWith("#")) return true;
+      // `suffix:` 后紧跟同列的 `&a` / `|` / 正文：边界应沿用**父键**的列，而不是属性 token 所在列。
+      if (pendingKeyIndent !== null) {
+        if (lead > pendingKeyIndent) {
+          if (isBlockScalarValueAfterProps(content)) {
+            skipIndent = pendingKeyIndent;
+            pendingKeyIndent = null;
+            pendingBoundary = null;
+            return true;
+          }
+          if (blockScalarPropertyParentIndent(content) !== null) {
+            pendingBoundary = pendingKeyIndent;
+            pendingKeyIndent = null;
+            return true;
+          }
+        }
+        pendingKeyIndent = null;
+      }
       if (pendingBoundary !== null) {
         if (isBlockScalarValueAfterProps(content)) {
           skipIndent = pendingBoundary;
@@ -226,6 +293,10 @@ export function createBlockScalarTracker() {
       if (propertyParent !== null) {
         pendingBoundary = lead + propertyParent;
         return true;
+      }
+      const keyColumn = emptyMappingKeyColumn(content);
+      if (keyColumn !== null) {
+        pendingKeyIndent = lead + keyColumn;
       }
       return false;
     },
@@ -246,7 +317,7 @@ export function hasEngineCompaction(blockText) {
     if (scalars.skipLine(line)) continue;
     const lead = trimStartLength(line);
     const content = line.slice(lead);
-    const idMatch = /^(?:-\s+)?id:\s*gokifu-compact\s*(?:#.*)?$/.exec(content);
+    const idMatch = /^(?:-\s+)?id:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/.exec(content);
     if (idMatch === null) continue;
     const isListItem = content.startsWith("-");
     const nameIndent = isListItem ? lead + 2 : lead;
@@ -276,11 +347,14 @@ export function swapCompaction(blockText) {
   for (let i = 0; i < lines.length - 1; i += 1) {
     const line = lines[i];
     if (scalars.skipLine(line)) continue;
-    const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(line);
-    const nameLine = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/.exec(lines[i + 1]);
+    const idLine = /^(\s*)- id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(line);
+    const nameLine = /^(\s*)name:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i + 1]);
     if (idLine === null || nameLine === null) continue;
-    lines[i] = `${idLine[1]}- id: gokifu-compact`;
-    lines[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'`;
+    if (nameLine[1].length !== idLine[1].length + 2) continue;
+    const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
+    const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
+    lines[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
+    lines[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     swapped = true;
   }
   return swapped ? lines.join(LF) : null;
@@ -298,9 +372,76 @@ export function dedentLines(blockText, n) {
  * 把一个源块变成可以直接写进 home 层的**顶层** preset 行。
  * @returns {{id:string, text:string} | null} 没有原生压缩后端（无需接管）时返回 null
  */
+/** 去掉一行里的 YAML 行尾注释（引号内的 # 与转义字符不算注释）。 */
+function stripYamlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && line[i + 1] === "'") i += 1;
+      else if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * 块内是否引用了块外定义的 YAML 别名（`*anchor`）。独立复制单块到机器级 patch 时，
+ * 外部 `&anchor` 不会一起迁移；Psych 会以 AnchorNotDefined 拒绝整份文件。
+ */
+export function hasExternalAnchorReference(blockText) {
+  const lines = splitLines(blockText);
+  const tracker = createBlockScalarTracker();
+  const anchors = new Set();
+  const aliases = [];
+  for (const line of lines) {
+    if (tracker.skipLine(line)) continue;
+    const clean = stripYamlComment(line);
+    let quote = null;
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (quote === '"') {
+        if (ch === "\\") i += 1;
+        else if (ch === '"') quote = null;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'" && clean[i + 1] === "'") i += 1;
+        else if (ch === "'") quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch !== "&" && ch !== "*") continue;
+      const before = i === 0 ? "" : clean[i - 1];
+      if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
+      const m = /^[A-Za-z0-9_-]+/.exec(clean.slice(i + 1));
+      if (m === null) continue;
+      if (ch === "&") anchors.add(m[0]);
+      else aliases.push(m[0]);
+      i += m[0].length;
+    }
+  }
+  return aliases.some((name) => !anchors.has(name));
+}
+
 export function buildOverrideRow(block) {
   if (block === undefined || block === null) return null;
   if (!hasNativeCompaction(block.text) || hasEngineCompaction(block.text)) return null;
+  if (hasExternalAnchorReference(block.text)) return null;
   const dedented = dedentLines(block.text, block.indent);
   const swapped = swapCompaction(dedented);
   if (swapped === null) return null;
@@ -308,39 +449,51 @@ export function buildOverrideRow(block) {
 }
 
 /**
- * 一个 bundle 包里的全部 patch 文件：包根 `cordis.patch.yml` + `presets/*.patch.yml|*.yml`
- * （`dsh-ops` 的布局把 preset 单独塞在 `presets/` 下）。doctor 的 C94 也读这一份清单，
- * 避免两边各写一遍、其中一边漏掉 presets/。
+ * 一个 bundle 包声明的全部 patch 文件：严格按 `package.json` 的 `dsh.bundle.patch`
+ * （string 或 string[]，与宿主 `bundlePatchPaths` 同规则）解析顺序，不再自行猜测
+ * `cordis.patch.yml` 或 `presets/*.yml`。已核对 DSH 0.2.2-rc.5 与 0.3.0-rc.3 实现一致。
  * @param {string} pkgDir
- * @returns {string[]} 排序稳定的绝对路径
+ * @returns {string[]} 声明顺序的绝对路径（失败项跳过并由 onError 上报）
  */
 export function listBundlePatchFiles(pkgDir, onError = null) {
   const files = [];
   const dir = String(pkgDir ?? "");
   if (dir === "") return files;
-  const rootPatch = nodePath.join(dir, "cordis.patch.yml");
+  const note = (message) => {
+    if (typeof onError === "function") onError(message);
+  };
+  const manifestPath = nodePath.join(dir, "package.json");
+  let manifest;
   try {
-    if (nodeFs.statSync(rootPatch).isFile()) files.push(rootPatch);
+    manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
   } catch (error) {
-    // 仅 ENOENT 视为可选根 patch 不存在；ELOOP/EACCES 等读取错误必须交给规划器。
-    if (error?.code !== "ENOENT" && typeof onError === "function") {
-      onError(`无法访问 ${rootPatch}：${String(error?.message ?? error)}`);
-    }
+    note(`无法读取 ${manifestPath}：${String(error?.message ?? error)}`);
+    return files;
   }
-  const presetsDir = nodePath.join(dir, "presets");
-  try {
-    for (const f of nodeFs.readdirSync(presetsDir).sort()) {
-      if (f.endsWith(".patch.yml") || f.endsWith(".yml")) files.push(nodePath.join(presetsDir, f));
-    }
-  } catch (error) {
-    // 没有 presets 目录是常态；其它读取错误（权限/不是目录/IO）必须上报，不能把半份扫描当“无候选”。
-    if (error?.code !== "ENOENT" && typeof onError === "function") {
-      onError(`无法读取 ${presetsDir}：${String(error?.message ?? error)}`);
+  const bundle = manifest?.dsh?.bundle;
+  if (bundle === null || typeof bundle !== "object" || bundle.patch === undefined) {
+    note(`${manifestPath} 未声明 dsh.bundle.patch`);
+    return files;
+  }
+  const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
+  if (!Array.isArray(declared) || !declared.every((file) => typeof file === "string")) {
+    note(`${manifestPath} 的 dsh.bundle.patch 必须是文件路径或路径数组`);
+    return files;
+  }
+  for (const rel of declared) {
+    const patch = nodePath.join(dir, rel);
+    try {
+      if (!nodeFs.statSync(patch).isFile()) {
+        note(`${patch} 不是文件`);
+        continue;
+      }
+      files.push(patch);
+    } catch (error) {
+      note(`无法访问 ${patch}：${String(error?.message ?? error)}`);
     }
   }
   return files;
 }
-
 /**
  * 扫描一个 profile 里所有第三方 preset 源。
  *
@@ -534,6 +687,10 @@ export function buildOverrideRows(sources) {
   for (const source of Array.isArray(sources) ? sources : []) {
     if (seen.has(source.id)) {
       skipped.push({ id: source.id, reason: "同 ID 多来源，无法消歧已跳过" });
+      continue;
+    }
+    if (hasExternalAnchorReference(source.text)) {
+      skipped.push({ id: source.id, reason: "引用了块外定义的锚点，独立迁移会丢失锚点（已跳过）" });
       continue;
     }
     const row = buildOverrideRow(source);

@@ -251,7 +251,19 @@ export function sanitizeSummaryIds(text, graph, range) {
   for (const edge of Object.values(graph?.edges ?? {})) extend(Number(evidenceSpan(edge)?.end));
   const removed = [];
   let checked = 0;
+  // 先圈出 URL / URI / re-access handle 整段 token：里面的 n123/e456 是地址内容，不是棋谱 id。
+  const protectedRanges = [];
+  const uriRe = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|[A-Za-z][A-Za-z0-9+.-]*:)[^\s<>"'`)\]]+|www\.[^\s<>"'`)\]]+/gi;
+  for (const match of src.matchAll(uriRe)) {
+    const token = match[0];
+    // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || token.startsWith("www.")) {
+      protectedRanges.push([match.index, match.index + token.length]);
+    }
+  }
+  const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {
+    if (isProtected(offset, id.length)) return id;
     const before = offset > 0 ? src[offset - 1] : "";
     const after = src[offset + id.length] ?? "";
     if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) return id; // 不是独立 id（比如文件名里的一段）

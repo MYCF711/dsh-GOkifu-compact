@@ -32,7 +32,7 @@ tests["C560 两条路径都必须关思考（C559 的教训固化）"] = (t) => 
   const engine = read("src/engine.mjs");
   t.includes(script, 'thinking: { type: "disabled" }', "脚本关思考");
   const at = engine.indexOf("async #offlineCloseoutFold");
-  t.includes(engine.slice(at, at + 9000), 'thinking: { type: "disabled" }', "引擎关思考");
+  t.includes(engine.slice(at, at + 20000), 'thinking: { type: "disabled" }', "引擎关思考");
 };
 
 tests["C560 两条路径都从 agent-default-model 取模型（不自选）"] = (t) => {
@@ -40,7 +40,7 @@ tests["C560 两条路径都从 agent-default-model 取模型（不自选）"] = 
   const engine = read("src/engine.mjs");
   t.includes(script, "readDefaultModel(", "脚本读默认模型");
   const at = engine.indexOf("async #offlineCloseoutFold");
-  t.includes(engine.slice(at, at + 9000), "readDefaultModel(", "引擎读默认模型");
+  t.includes(engine.slice(at, at + 20000), "readDefaultModel(", "引擎读默认模型");
 };
 
 tests["C574 补账用独立 user_id（官方：user_id 做 KVCache 隔离）"] = (t) => {
@@ -62,7 +62,7 @@ tests["C578 两条路都要传 reasoning_effort: none（none 才是关闭开关�
   const engine = read("src/engine.mjs");
   t.includes(script, 'reasoning_effort: "none"', "脚本要关思考");
   const at = engine.indexOf("async #offlineCloseoutFold");
-  t.includes(engine.slice(at, at + 9000), 'reasoning_effort: "none"', "引擎也要关思考");
+  t.includes(engine.slice(at, at + 20000), 'reasoning_effort: "none"', "引擎也要关思考");
   // ★ low/high/max 都是"开启"，别再被当成强度旋钮
   t.eq(script.includes('reasoning_effort: "low"'), false, "low 是开启思考，不是降低强度");
   t.includes(script, "none 关闭思考模式", "注释要写明官方原话（免得又被改回 low）");

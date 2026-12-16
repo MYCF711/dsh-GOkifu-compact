@@ -60,6 +60,11 @@ export const STOPPED_REASONS = Object.freeze({
   "session-active": "补折等待模型期间会话恢复活跃（放弃旧结果并保留欠账）",
   "graph-changed": "补折等待模型期间常驻图身份已替换（放弃旧结果并保留欠账）",
   "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
+  "delta-unreadable": "持久化 delta 暂不可读（先恢复到基线合并，不拿不完整图继续写盘）",
+  "live-log": "日志刚更新仍在写入（活日志跳过，等下一轮）",
+  "unsupported-zstd": "当前 Node 不支持 zstd 解压（无法读取会话日志）",
+  "active-generation-changed": "等待模型期间会话恢复并完成折叠（活动代次已变，拒绝旧结果）",
+  "range-covered": "等待模型期间目标区间已被在线折叠覆盖（拒绝重复折痕）",
   // 离线编排（本文件）
   "empty-response": "模型交了空回答（不许写半截账）",
   empty: "区间为空 / 一条消息都没装下（零欠账时的正常结局）",
@@ -256,18 +261,51 @@ export function readDefaultModel(home, profile = "") {
   let inBlock = false;
   let provider = null;
   let model = null;
+  const parseScalar = (raw) => {
+    const text = String(raw ?? "").replace(/^[ \t]+/, "");
+    if (text === "" || text.startsWith("#")) return null;
+    const quote = text[0];
+    if (quote === "'" || quote === '"') {
+      let value = "";
+      let i = 1;
+      let closed = false;
+      for (; i < text.length; i += 1) {
+        const ch = text[i];
+        if (quote === "'" && ch === "'" && text[i + 1] === "'") { value += "'"; i += 1; continue; }
+        if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+          const esc = text[i + 1];
+          const map = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", "/": "/" };
+          value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
+          i += 1;
+          continue;
+        }
+        if (ch === quote) { closed = true; break; }
+        value += ch;
+      }
+      if (!closed || !/^[ \t]*(?:#.*)?$/.test(text.slice(i + 1))) return null;
+      return value.trim();
+    }
+    const hash = text.search(/[ \t]#/);
+    return (hash >= 0 ? text.slice(0, hash) : text).trim();
+  };
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^-\s*id:\s*agent-default-model/.test(trimmed)) {
+    if (/^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed)) {
       inBlock = true;
       continue;
     }
-    if (inBlock && /^-\s*id:/.test(trimmed)) break;
+    if (inBlock && /^-\s*id:/.test(line)) break;
     if (!inBlock) continue;
-    const pm = /^\s*provider:\s*(.+)$/.exec(line);
-    if (pm !== null) provider = pm[1].trim().replace(/^["']|["']$/g, "");
-    const mm = /^\s*model:\s*(.+)$/.exec(line);
-    if (mm !== null) model = mm[1].trim().replace(/^["']|["']$/g, "");
+    const pm = /^\s*provider\s*:(.*)$/.exec(line);
+    if (pm !== null) {
+      const parsed = parseScalar(pm[1]);
+      if (parsed !== null && parsed !== "") provider = parsed;
+    }
+    const mm = /^\s*model\s*:(.*)$/.exec(line);
+    if (mm !== null) {
+      const parsed = parseScalar(mm[1]);
+      if (parsed !== null && parsed !== "") model = parsed;
+    }
   }
   if (model === null) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   return { provider, model, source: `profiles/${profileName}/cordis.patch.yml` };

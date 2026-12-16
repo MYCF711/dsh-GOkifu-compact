@@ -234,7 +234,6 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
-  if (!nodeFs.existsSync(root)) return finish();
   try {
     for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -1442,6 +1441,66 @@ export function sanitizePatch(patch) {
  * 这样「提交了不支持的键」在现有页面（`client.js` 只渲染 `error` 文本）里也一定看得见。
  * 只有显式传 `{strictKeys:false}` 才退回旧行为（保留给离线批处理，仓库内无调用方）。
  */
+function resolvePhysicalTarget(target) {
+  const full = nodePath.resolve(String(target ?? ""));
+  try {
+    return nodeFs.realpathSync(full);
+  } catch {
+    try {
+      return nodePath.join(nodeFs.realpathSync(nodePath.dirname(full)), nodePath.basename(full));
+    } catch {
+      return full;
+    }
+  }
+}
+
+function findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget) {
+  const profilesRoot = nodePath.join(home, "profiles");
+  let entries = [];
+  try {
+    entries = nodeFs.readdirSync(profilesRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === profile) continue;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
+    let otherPresets = [];
+    try {
+      otherPresets = findPresetFilesDetailed(home, entry.name, { includePending: true }).files;
+    } catch {
+      continue;
+    }
+    for (const other of otherPresets) {
+      const otherLive = resolvePhysicalTarget(other.file);
+      const otherPending = resolvePhysicalTarget(`${other.file}${PENDING_SUFFIX}`);
+      if (otherLive === liveTarget || otherPending === pendingTarget) return entry.name;
+    }
+  }
+  return null;
+}
+
+function assertProfilePresetTargetsIndependent(home, profile, presets) {
+  const seen = [];
+  const describe = (file) => {
+    const liveTarget = resolvePhysicalTarget(file);
+    const pendingTarget = resolvePhysicalTarget(`${file}${PENDING_SUFFIX}`);
+    const owner = findSharedProfilePresetOwner(home, profile, liveTarget, pendingTarget);
+    if (owner !== null) {
+      throw new Error(
+        `当前 profile (${profile}) 的 preset 与 profile (${owner}) 共享同一物理文件或暂存目标（可能是符号链接指向同一 checkout）：为避免一次保存改动另一个 profile 的暂存配置，已拒绝保存`,
+      );
+    }
+    for (const prev of seen) {
+      if (prev.liveTarget === liveTarget || prev.pendingTarget === pendingTarget) {
+        throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
+      }
+    }
+    seen.push({ file, liveTarget, pendingTarget });
+  };
+  for (const preset of presets) describe(preset.file);
+}
+
 export function saveConfig(patch, options = {}) {
   const home = options.home ?? resolveHome();
   const profile = typeof options.profile === "string" && options.profile.trim() !== "" ? options.profile.trim() : "desktop";
@@ -1469,6 +1528,7 @@ export function saveConfig(patch, options = {}) {
   }
   const presets = findPresetFiles(home, profile).filter((p) => p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
+  assertProfilePresetTargetsIndependent(home, profile, presets);
   const changed = [];
   const staged = [];
   const pruned = [];
@@ -1478,6 +1538,9 @@ export function saveConfig(patch, options = {}) {
   for (const preset of presets) {
     const parsed = parseEngineBlock(preset.text);
     if (parsed === null) continue;
+    if (parsed.configError) {
+      throw new Error(`无法安全解析 ${preset.file} 的引擎配置块（${parsed.configError}）；拒绝暂存以免丢失其它字段`);
+    }
     const next = { ...parsed.config, ...clean };
     lastConfig = next;
     const block = renderEngineBlock(next, parsed.indent, parsed.commentLines);
@@ -1585,38 +1648,132 @@ function parseForeignPresetScalar(rawRest) {
   return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
 }
 
-/** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets` 标量（抓不到返回 null）。 */
-function matchForeignPresetsSpec(text) {
+/** 解析 flow 集合中的一项标量（支持空数组/空值显式关闭）。 */
+function parseForeignPresetValue(rawRest) {
+  const parsed = parseForeignPresetScalar(rawRest);
+  if (parsed === null) return null;
+  let value = parsed.trim();
+  // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
+  if (value.startsWith("|") || value.startsWith(">")) return null;
+  if (value === "[]" || value === "null" || value === "~") return "";
+  if (value.startsWith("[") && value.endsWith("]")) {
+    const inner = value.slice(1, -1).trim();
+    if (inner === "") return "";
+    return splitFlowTopLevel(inner, ",")
+      .map((part) => parseForeignPresetScalar(part))
+      .filter((part) => typeof part === "string" && part !== "")
+      .join(",");
+  }
+  return value;
+}
+
+function splitFlowTopLevel(text, sep) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === sep && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter((part) => part !== "");
+}
+
+function parseInlineFlowMap(rawRest) {
+  let text = String(rawRest ?? "").trim();
+  if (!text.startsWith("{")) return null;
+  const end = text.lastIndexOf("}");
+  if (end < 0) return null;
+  text = text.slice(1, end);
+  const map = new Map();
+  for (const entry of splitFlowTopLevel(text, ",")) {
+    let quote = null;
+    let depth = 0;
+    let colon = -1;
+    for (let i = 0; i < entry.length; i += 1) {
+      const ch = entry[i];
+      if (quote !== null) {
+        if (quote === "'" && ch === "'" && entry[i + 1] === "'") { i += 1; continue; }
+        if (quote === '"' && ch === "\\" && i + 1 < entry.length) { i += 1; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "[" || ch === "{") depth += 1;
+      else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      else if (ch === ":" && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    const keyRaw = entry.slice(0, colon).trim();
+    const keyScalar = parseForeignPresetScalar(keyRaw);
+    const key = keyScalar === null ? keyRaw.replace(/^["']|["']$/g, "") : keyScalar;
+    if (key !== "") map.set(key, entry.slice(colon + 1));
+  }
+  return map;
+}
+
+/** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets`（含引号 ID / 内联 config / 显式关闭）。 */
+function matchForeignPresetsSpecDetailed(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   const scalars = createBlockScalarTracker();
+  const skip = lines.map((line) => scalars.skipLine(line));
   for (let i = 0; i < lines.length; i += 1) {
+    if (skip[i]) continue;
     const line = lines[i];
-    if (scalars.skipLine(line)) continue;
-    const lead = line.match(/^[ \t]*/)[0].length;
-    const idMatch = /^([ \t]*)-[ \t]+id:[ \t]*gokifu-compact[ \t]*(?:#.*)?$/.exec(line);
+    const idMatch = /^([ \t]*)-[ \t]+id[ \t]*:(.*)$/.exec(line);
     if (idMatch === null) continue;
+    const idValue = parseForeignPresetScalar(idMatch[2]);
+    if (idValue !== "gokifu-compact") continue;
     const blockIndent = idMatch[1].length;
     let directIndent = null;
     let configIndex = -1;
-    let configIndent = -1;
+    let configInlineRest = null;
     for (let j = i + 1; j < lines.length; j += 1) {
+      // 不跳过块标量头行（`config: |` 本身就是不支持的写法，要报错而不是当没配置）；
+      // 块标量正文缩进比其键更深，下面的 directIndent 等值判断会忽略正文。
       const inner = lines[j];
       if (inner.trim() === "") continue;
       const innerLead = inner.match(/^[ \t]*/)[0].length;
       const innerContent = inner.slice(innerLead);
-      // YAML 注释不参与缩进结构：注释行不能结束块扫描
       if (innerContent.startsWith("#")) continue;
       if (innerLead <= blockIndent) break;
       if (directIndent === null) directIndent = innerLead;
-      if (innerLead === directIndent && /^config:[ \t]*(?:#.*)?$/.test(innerContent)) {
-        configIndex = j;
-        configIndent = innerLead;
-        break;
+      if (innerLead === directIndent) {
+        const cfg = /^config[ \t]*:(.*)$/.exec(innerContent);
+        if (cfg !== null) {
+          configIndex = j;
+          configInlineRest = cfg[1].trim();
+          break;
+        }
       }
     }
     if (configIndex < 0) continue;
+    const configIndent = new Set([/^[ \t]*/.exec(lines[configIndex])[0].length]).values().next().value;
+    if (configInlineRest !== null && configInlineRest.startsWith("{") && !configInlineRest.startsWith("#")) {
+      const map = parseInlineFlowMap(configInlineRest);
+      if (map === null || !map.has("foreignPresets")) continue;
+      const value = parseForeignPresetValue(map.get("foreignPresets"));
+      if (value === null) return { found: true, value: null, error: "无法解析内联 config.foreignPresets 标量" };
+      return { found: true, value, error: null };
+    }
+    if (configInlineRest !== null && configInlineRest !== "" && !configInlineRest.startsWith("#")) {
+      // config 不是块映射也不是可识别的 flow map：不静默当作未配置。
+      return { found: true, value: null, error: "config 写法无法识别（既不是块映射也不是内联映射）" };
+    }
     let fieldIndent = null;
-    let value = null;
     for (let k = configIndex + 1; k < lines.length; k += 1) {
       const inner = lines[k];
       if (inner.trim() === "") continue;
@@ -1625,15 +1782,20 @@ function matchForeignPresetsSpec(text) {
       if (innerContent.startsWith("#")) continue;
       if (innerLead <= configIndent) break;
       if (fieldIndent === null) fieldIndent = innerLead;
-      if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量里的同名字样不算直接配置
+      if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量正文里的同名字样不算直接配置
       const m = /^foreignPresets[ \t]*:(.*)$/.exec(innerContent);
       if (m === null) continue;
-      const parsed = parseForeignPresetScalar(m[1]);
-      if (parsed !== null) value = parsed;
+      const value = parseForeignPresetValue(m[1]);
+      if (value === null) return { found: true, value: null, error: "无法解析 config.foreignPresets 标量" };
+      return { found: true, value, error: null };
     }
-    if (value !== null) return value;
   }
-  return null;
+  return { found: false, value: null, error: null };
+}
+
+function matchForeignPresetsSpec(text) {
+  const detail = matchForeignPresetsSpecDetailed(text);
+  return detail.found && detail.error === null ? detail.value : null;
 }
 
 function readUserForeignPresetsState(home, profile = "desktop") {
@@ -1642,8 +1804,13 @@ function readUserForeignPresetsState(home, profile = "desktop") {
   const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
   try {
     const text = nodeFs.readFileSync(userPatch, "utf8");
-    const hit = matchForeignPresetsSpec(text);
-    if (hit !== null) return { value: hit, source: "user", file: userPatch, error: null };
+    const hit = matchForeignPresetsSpecDetailed(text);
+    if (hit.found) {
+      if (hit.error !== null) {
+        return { value: "", source: "user", file: userPatch, error: `用户层 patch 的 foreignPresets 写法无法识别：${hit.error}` };
+      }
+      return { value: hit.value, source: "user", file: userPatch, error: null };
+    }
     return null;
   } catch (error) {
     if (error?.code === "ENOENT") return null;

@@ -513,10 +513,13 @@ tests["R16 historyPending 随增量 delta 落盘并在进程重载后继续指�
     t.eq(g.historyPending, 10, "首次恢复失败标记待补 cutoff");
     t.eq(engine.runtime.get(sid).rehydrateRetryCount, 1, "无 magic 的垃圾日志也计入重试预算");
     const flushed = engine.persist.flush({ id: sid, cwd: home }, g, {});
-    t.eq(flushed.ok, true, `增量落盘应成功：${JSON.stringify(flushed)}`);
+    t.eq(flushed.ok, true, `落盘应成功：${JSON.stringify(flushed)}`);
     const paths = sessionPaths(root, sid);
-    t.eq(nodeFs.existsSync(paths.deltaFile), true, "确认写了 delta 文件");
-    t.includes(nodeFs.readFileSync(paths.deltaFile, "utf8"), "\"historyPending\":10", "delta 标量必须带待补标记");
+    // ★ A1：待补截止点必须写入全量基线（不能只落 delta；旧版回滚不应用 delta 里的 historyPending）。
+    t.includes(nodeFs.readFileSync(paths.graphFile, "utf8"), "\"historyPending\": 10", "全量基线必须带待补标记");
+    if (nodeFs.existsSync(paths.deltaFile)) {
+      t.eq(nodeFs.readFileSync(paths.deltaFile, "utf8").includes("historyPending"), false, "待补标记不得只存在于 delta");
+    }
     clearFlushTimers(engine);
 
     // 模拟进程退出后重新加载：仍是同一条损坏日志，标记还在 ⇒ 失败时继续保留。
@@ -524,7 +527,7 @@ tests["R16 historyPending 随增量 delta 落盘并在进程重载后继续指�
     const engine2 = new Engine(ctx2, { graphDir: root, auto: false });
     await ctx2.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(11, "新事件二"));
     let g2 = engine2.graphs.get(sid);
-    t.eq(g2.historyPending, 10, "重载后从 delta 恢复待补标记");
+    t.eq(g2.historyPending, 10, "重载后从全量基线恢复待补标记");
     t.eq(nodeList(g2).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "10,11", "失败期间新增节点都保留");
 
     writeLog(home, sid, oldEvents(), { dirName: sid });

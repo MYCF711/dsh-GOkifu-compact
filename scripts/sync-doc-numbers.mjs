@@ -187,7 +187,7 @@ export function readChangelog(root = REPO) {
  * 圈窄一点有两个好处：报告能精确到「哪个文件第几行、哪句锚点」，写回时也不会碰到别的字。
  */
 const FULL_SUMMARY_RE = "\\d+ passed \\/ \\d+ skipped \\/ \\d+ failed";
-const fullSummary = (v) => `${v.passed} passed / ${v.skipped} skipped / ${v.failed} failed（${v.passedDate} UTC 实测）`;
+const fullSummary = (v) => `${v.passed} passed / ${v.skipped} skipped / ${v.failed} failed（${v.passedDate} UTC 实测；以当次输出为准）`;
 
 export const TARGETS = Object.freeze([
   {
@@ -250,20 +250,20 @@ export const TARGETS = Object.freeze([
   {
     file: "evidence/持续优化-总览-2026-11-02.md",
     what: "规模表 · 全量测试",
-    re: /(\| 全量测试 \| \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(\\| 全量测试 \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "evidence/持续优化-总览-2026-11-02.md",
     what: "复核命令 · run.mjs 的预期通过数",
-    re: /(node test\/run\.mjs\s+# )(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(node test\\/run\\.mjs\\s+# )(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}`,
   },
   {
     file: "docs/research/00-蒸馏-对本插件的可执行结论.md",
     what: "§11.1 快照 · 全量测试",
-    re: /(最近实测 \*\*)(\d+ passed \/ \d+ skipped \/ \d+ failed)(\*\*)/g,
-    want: (m, v) => `${m[1]}${v.passed} passed / ${v.skipped} skipped / ${v.failed} failed${m[3]}`,
+    re: new RegExp(`(最近实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   // ⚠ **故意不同步「实测时间戳」**：`test/counts-baseline.json` 的 `passedAt` 由 `gate.mjs` 每次跑完
   //   都刷新（通过数没变也刷）。把它抄进文档 ⇒ 每跑一次门禁文档就变一次，`--check` 永远红、
@@ -271,36 +271,40 @@ export const TARGETS = Object.freeze([
   //   文档里改写成「实测时刻见 `test/counts-baseline.json` 的 `passedAt`」：机器写的那个才是戳。
   {
     file: "docs/knowledge/进度.md",
+    what: "现状摘要 · 门禁实测日期",
+    re: /(\*\*当前实测数字\*\*（本轮门禁为 )(\d{4}-\d{2}-\d{2})( 当次输出)/g,
+    want: (m, v) => `${m[1]}${v.passedDate}${m[3]}`,
+  },
+  {
+    file: "docs/knowledge/进度.md",
     what: "现状摘要 · 全量测试",
-    re: /(^- 全量测试 \*\*)(\d+)( passed)/gm,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(^- 全量测试 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "gm"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   // ── 以下 4 份是「面向用户的手写契约」（C603 之后扩进来的）─────────────────────
   {
     file: "README.md",
     what: "质量基线 · 全量测试通过数",
-    re: /(`node test\/run\.mjs` → \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(\`node test\\/run\\.mjs\` → \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "docs/压缩的重注入契约.md",
     what: "§7 端到端复核 · 全量测试（最后一次实测）",
-    // 「最后一次实测」与下面那条「最近实测」是同一段里的两处（§7 复核表 + 第 1 次巡检表），
-    // 圈窄到各自的修饰语，免得一条正则同时吃掉两处、报告里只剩一行。
-    re: /(最后一次实测 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(最后一次实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "docs/压缩的重注入契约.md",
     what: "巡检记录 · 全量测试（最近实测）",
-    re: /(最近实测 )(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(最近实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "docs/发布就绪-2026-11-02.md",
     what: "契约表 · 全量测试通过数",
-    re: /(\| 手写契约 \| `node test\/run\.mjs` \| \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(\\| 手写契约 \\| \`node test\\/run\\.mjs\` \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "evidence/README.md",

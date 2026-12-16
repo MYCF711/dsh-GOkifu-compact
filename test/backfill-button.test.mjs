@@ -18,7 +18,7 @@ const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 const CLIENT = nodePath.join(HERE, "..", "lib", "client.js");
 const ENGINE_KEY = Symbol.for("dsh-gokifu.engine");
 const ENV_KEYS = [
-  "DSH_HOME", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_MAX",
+  "DSH_HOME", "DSH_PROFILE", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_MAX",
   "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC",
 ];
 
@@ -149,11 +149,13 @@ function writeDebt(home, id, events = 60) {
   return sessionDir;
 }
 
-async function withFixture(prefix, fn, { debts = ["debt"], config = {} } = {}) {
+async function withFixture(prefix, fn, { debts = ["debt"], config = {}, ctxServices = {} } = {}) {
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const previousEnv = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
   const previousBridge = globalThis[ENGINE_KEY];
   process.env.DSH_HOME = home;
+  // 每个夹具实例都从默认 desktop 起步；需要切换 profile 的用例自己保存/还原，finally 兜底恢复。
+  process.env.DSH_PROFILE = "desktop";
   process.env.DSH_GOKIFU_NO_HEAL = "1";
   // 故意给自动路径更大的值；按钮仍必须严格限 1 会话 1 段。
   process.env.DSH_GOKIFU_AUTO_BACKFILL_MAX = "5";
@@ -165,7 +167,7 @@ async function withFixture(prefix, fn, { debts = ["debt"], config = {} } = {}) {
     nodeFs.writeFileSync(nodePath.join(profile, "cordis.patch.yml"), "- id: agent-default-model\n  provider: fixture-provider\n  model: fixture-model\n");
     for (const id of debts) writeDebt(home, id);
     const { Engine } = await load();
-    const ctx = makeCtx();
+    const ctx = makeCtx({ services: ctxServices });
     const graphDir = nodePath.join(home, "chess-context");
     const engine = new Engine(ctx, { graphDir, auto: false, closeoutMinEvents: 1, offlineMaxChars: 600, offlineFoldTimeoutMs: 5000, ...config });
     engine.chess.offlineMaxChars = 600;
@@ -755,4 +757,51 @@ tests["⑲ 补折默认模型只读当前实例 DSH_PROFILE，不读其他 profi
       else process.env.DSH_PROFILE = previous;
     }
   }, { debts: ["debt", "web-debt"] });
+};
+
+tests["⑳ 安全：补折子代理固定到独立无工具 preset；宿主不支持独立 preset 时拒绝派发"] = async (t) => {
+  await withFixture("gokifu-backfill-preset-", async ({ engine, ctx }) => {
+    const calls = [];
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(report.ok, true, report.error);
+    t.eq(calls.length, 1, "应派发一次");
+    t.eq(calls[0].agentPreset, "gokifu-offline-summary", "必须把子代理固定到独立 preset，不能继承父代理工具集");
+    t.eq(ctx.registeredPresets.length, 1, "应动态注册一次独立 preset");
+    const def = ctx.registeredPresets[0];
+    t.eq(def.id, "gokifu-offline-summary");
+    t.eq(def.plugins.length, 1, "preset 不允许挂任何工具插件，只留工具守卫");
+    t.eq(def.plugins[0].name, "dsh-gokifu-compact/offline-guard", "preset 唯一成员必须是 offline-guard");
+  });
+  await withFixture("gokifu-backfill-preset-missing-", async ({ engine }) => {
+    const calls = [];
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(report.ok, false, "缺少 agentPresets 服务时必须拒绝派发");
+    t.includes(report.error, "无法限制补折子代理的工具权限", "错误需说明无法限制工具权限");
+    t.eq(calls.length, 0, "安全拒绝时不得调用 startActivation");
+  }, { ctxServices: { agentPresets: null } });
+};
+
+tests["㉑ 安全：offline-guard 只保留 structured_output；宿主无 restrict 时 fail-closed"] = async (t) => {
+  const guard = await import("../src/rooms/offline-tool-guard.mjs");
+  const restricted = [];
+  const tools = {
+    definitions: () => [
+      { name: "bash" },
+      { name: "read_file" },
+      { name: "structured_output" },
+      { name: "bash" },
+    ],
+    restrict(filter) { restricted.push(filter); },
+  };
+  guard.apply({ tools });
+  t.eq(restricted.length, 1, "应调用一次 tools.restrict");
+  t.eq(restricted[0].deny, ["bash", "read_file"], "deny 必须覆盖所有不安全工具且排除 structured_output（并去重）");
+  t.eq(restricted[0].allow, undefined, "不使用 allow（0.3 对未注册 allow 会抛错）");
+  let threw = false;
+  try {
+    guard.apply({ tools: { definitions: () => [] } });
+  } catch (error) {
+    threw = /restrict is unavailable/.test(String(error?.message ?? error));
+  }
+  t.eq(threw, true, "宿主无 tools.restrict 时守卫必须 fail-closed 抛错");
 };

@@ -236,7 +236,33 @@ export const tests = {
   async "⑤ state 动作的 health 也按同一 profile 口径（可选字段；不传时与旧版一致）"(t) {
     const home = mkHome("state");
     try {
-      writeProfile(home, "web");
+      const webProfileDir = writeProfile(home, "web");
+      write(
+        nodePath.join(home, "profiles", "web", "package.json"),
+        JSON.stringify({
+          name: "dsh-profile-web",
+          private: true,
+          dependencies: { [PKG]: "link:D:/fixture/dsh-gokifu-compact" },
+          dsh: { profile: { bundles: [PKG, "web-writable-preset"] } },
+        }, null, 2) + "\n",
+      );
+      const webPresetFile = nodePath.join(webProfileDir, "node_modules", "web-writable-preset", "cordis.patch.yml");
+      write(
+        webPresetFile,
+        [
+          "- insert:",
+          "    - id: preset-web-writable",
+          "      name: '@deepseek-ai/dsh-agent-preset'",
+          "      config:",
+          "        id: web-writable",
+          "        plugins:",
+          "          - id: gokifu-compact",
+          "            name: 'dsh-gokifu-compact/engine'",
+          "            config:",
+          "              maxTokens: 8192",
+          "",
+        ].join("\n"),
+      );
       write(
         nodePath.join(home, "profiles", "web", "cordis.patch.yml"),
         [
@@ -277,8 +303,13 @@ export const tests = {
           t.eq(crossState.json?.code, "profile-bound", "拒绝码为 profile-bound");
           const crossSave = await call(handler, { action: "save", profile: "desktop", patch: {} });
           t.eq(crossSave.status, 403, "保存请求不能改其它 profile 的暂存配置");
-          const ownSave = await call(handler, { action: "save", profile: "web", patch: {} });
-          t.ok(ownSave.status !== 403 && ownSave.json?.code !== "profile-bound", "当前实例自己的保存不被绑定校验拒绝");
+          const ownSave = await call(handler, { action: "save", profile: "web", patch: { maxTokens: "4096" } });
+          t.eq(ownSave.status, 200, `当前实例自己的保存应 200：${JSON.stringify(ownSave.json)}`);
+          t.eq(ownSave.json?.code === "profile-bound", false, "当前实例自己的保存不被绑定校验拒绝");
+          t.eq(ownSave.json?.profile, "web", "保存响应 profile 必须是 web");
+          const webPending = `${webPresetFile}.pending`;
+          t.eq(nodeFs.existsSync(webPending), true, "web 保存必须写入自己的 .pending 暂存文件");
+          t.includes(nodeFs.readFileSync(webPending, "utf8"), "maxTokens: 4096", "暂存文件应包含新值 4096");
         } finally {
           if (savedProfile === undefined) delete process.env.DSH_PROFILE;
           else process.env.DSH_PROFILE = savedProfile;

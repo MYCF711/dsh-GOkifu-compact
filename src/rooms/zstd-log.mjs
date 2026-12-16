@@ -10,6 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+const ZSTD_UNSUPPORTED_MESSAGE =
+  "当前 Node 运行时不提供 zlib.zstdDecompressSync（需要 Node.js 22.15+ / 23.8+ 或兼容解压实现），无法读取 zstd 会话日志";
+
 
 /**
  * 按 Zstandard 帧头/块头解析**真实帧边界**（不靠扫 magic）。
@@ -145,6 +148,10 @@ export function scanZstdFrames(buf) {
  * @returns {{text: string, frames: number, okFrames: number, badFrames: number}}
  */
 export function decodeMultiFrameZstd(buf) {
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    // 缺能力不是日志帧损坏：不计坏帧，明确返回“不支持”。
+    return { text: "", frames: 0, okFrames: 0, badFrames: 0, hasZstd: false, unsupported: true, error: ZSTD_UNSUPPORTED_MESSAGE };
+  }
   const b = buf;
   const scan = scanZstdFrames(b);
   const parts = [];
@@ -161,7 +168,7 @@ export function decodeMultiFrameZstd(buf) {
       badFrames += 1;
     }
   }
-  return { text: Buffer.concat(parts).toString("utf8"), frames: standardFrames, okFrames, badFrames };
+  return { text: Buffer.concat(parts).toString("utf8"), frames: standardFrames, okFrames, badFrames, hasZstd: true, unsupported: false, error: null };
 }
 
 /**
@@ -232,21 +239,28 @@ export function sessionDirNameKeys(sessionId) {
  */
 export function buildSessionLogIndexDetailed(home) {
   const listed = listSessionLogsDetailed(home);
-  const byDir = new Map();
+  const candidates = new Map();
   for (const file of listed.files) {
     // <home>/sessions/<projectKey>/<sessionDir>/session.v4.jsonl.zstd
     const dirName = path.basename(path.dirname(file));
     if (dirName === "") continue;
-    const existing = byDir.get(dirName);
-    if (existing === undefined) {
-      byDir.set(dirName, file);
-      continue;
-    }
-    // 同一目录可能有多个 .zstd 文件：优先标准日志名，其它文件只在其不存在时兜底。
-    const isStandard = path.basename(file) === "session.v4.jsonl.zstd";
-    if (isStandard && path.basename(existing) !== "session.v4.jsonl.zstd") byDir.set(dirName, file);
+    const list = candidates.get(dirName) ?? [];
+    if (!list.includes(file)) list.push(file);
+    candidates.set(dirName, list);
   }
-  return { index: byDir, complete: listed.complete, errors: listed.errors };
+  const byDir = new Map();
+  for (const [dirName, list] of candidates) {
+    // 同一目录可能有多个 .zstd 文件：全部保留，标准日志名优先级最高，其余按路径字典序兜底。
+    list.sort((a, b) => {
+      const aStd = path.basename(a) === "session.v4.jsonl.zstd" ? 0 : 1;
+      const bStd = path.basename(b) === "session.v4.jsonl.zstd" ? 0 : 1;
+      if (aStd !== bStd) return aStd - bStd;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    candidates.set(dirName, list);
+    byDir.set(dirName, list[0]);
+  }
+  return { index: byDir, candidates, complete: listed.complete, errors: listed.errors };
 }
 
 export function buildSessionLogIndex(home) {
@@ -260,15 +274,21 @@ export function buildSessionLogIndex(home) {
  * @param {string} sessionId
  * @returns {string|null}
  */
-export function findSessionLogExact(home, sessionId) {
+export function findSessionLogExactCandidates(home, sessionId) {
   const keys = sessionDirNameKeys(sessionId);
-  if (keys.length === 0) return null;
-  const idx = buildSessionLogIndex(home);
+  if (keys.length === 0) return [];
+  const { candidates } = buildSessionLogIndexDetailed(home);
+  const out = [];
   for (const key of keys) {
-    const hit = idx.get(key);
-    if (typeof hit === "string") return hit;
+    for (const file of candidates.get(key) ?? []) {
+      if (!out.includes(file)) out.push(file);
+    }
   }
-  return null;
+  return out;
+}
+
+export function findSessionLogExact(home, sessionId) {
+  return findSessionLogExactCandidates(home, sessionId)[0] ?? null;
 }
 
 /**
@@ -279,9 +299,10 @@ export function sessionLogMatchesId(events, sessionId) {
   const norm = (value) => String(value ?? "").replace(/^session-/, "");
   const want = norm(sessionId);
   if (want === "" || !Array.isArray(events)) return false;
-  const header = events.find((event) => event !== null && typeof event === "object" && event.type === "session");
-  if (header === undefined || typeof header.id !== "string" || header.id === "") return false;
-  return norm(header.id) === want;
+  const headers = events.filter((event) => event !== null && typeof event === "object" && event.type === "session");
+  if (headers.length === 0) return false;
+  // I13：任一 session 头不属于目标就拒绝整份日志，不能用首个头认证后续拼接的别的会话。
+  return headers.every((header) => typeof header.id === "string" && header.id !== "" && norm(header.id) === want);
 }
 
 export function findSessionLog(home, sessionId) {
@@ -330,7 +351,19 @@ export function streamSessionEvents(logFile, onEvent) {
     readError: false,
     bytes: 0,
     stopped: false,
+    hasZstd: true,
+    unsupported: false,
+    error: null,
+    sessionHeaders: 0,
+    foreignSessionHeader: false,
   };
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    // I14：缺解压 API 不能把每一帧都算成坏帧/空日志。
+    out.hasZstd = false;
+    out.unsupported = true;
+    out.error = ZSTD_UNSUPPORTED_MESSAGE;
+    return out;
+  }
   let buf;
   try {
     buf = fs.readFileSync(logFile);
@@ -356,6 +389,15 @@ export function streamSessionEvents(logFile, onEvent) {
       return; /* 坏行跳过（统计留给调用方判断历史是否完整） */
     }
     out.events += 1;
+    if (event !== null && typeof event === "object" && event.type === "session") {
+      out.sessionHeaders += 1;
+      if (out.sessionHeaders > 1) {
+        // I13：第二份会话头出现即停止，不把它之后的事件归入首个会话。
+        out.foreignSessionHeader = true;
+        out.stopped = true;
+        return;
+      }
+    }
     let keep;
     try {
       keep = onEvent(event);

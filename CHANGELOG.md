@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C726 | CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离 |
 | C725 | DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证 |
 | C724 | CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接 |
 | C723 | 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘 |
@@ -653,6 +654,17 @@
 # 更新记录
 
 ## 未发布
+
+### C726 · CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离
+
+逐项处理 PR #2（commit `99228fb`）的整体审查意见（含安全 Major 与 2 条 Architecture Major），并补充回归测试：
+
+- **补折并发与一致性（I1/I2/I3/A1/A2）**：重试回放衔接截止点两侧工具调用/结果；日志筛选与读取共用同一候选并读前复核 mtime；提交补折前核对活动代次与已覆盖区间，运行中恢复结束的会话拒绝旧结果；代次/区间状态持久化进 `graph.json` 的 `historyPending`，delta 不带该标记，重载从基线恢复。
+- **补折子代理工具隔离（Security Major）**：新增 `src/rooms/offline-tool-guard.mjs` 与 `./offline-guard` export；补折前注册独立 `gokifu-offline-summary` agent preset，guard 用 `tools.restrict({deny})` 排除除 `structured_output` 外的继承工具，无 `restrict`/无法枚举时 fail-closed；宿主无 `agentPresets.register` 时直接拒绝派发，不降级继承父代理权限。
+- **日志与持久化（I8/I12/I13/I14）**：`kifu-persist` 单独保留 `deltaUnreadable`（读失败后的 `delta` 不再被 `load` 误清），恢复后合并再全量提交；zstd 候选按优先级逐个验头，失败换下一候选；多 `session` 头只认首段匹配身份，后续头后事件不归入首会话；缺 `zstdDecompressSync`（Node 20）报 `unsupported-zstd` 而非坏帧，并登记 5 个新停止原因（共 22 项）。
+- **preset/YAML 与用户层（I4–I7/I9/I10/I11/I15–I18）**：完整文件级块标量跟踪避免把示例当条目；引号 ID 统一解析并用于遮蔽/冲突/换引擎；脱缩进注释不截断块；拒迁引用外部锚点的覆盖行；兼容注释+空列表/根布局校验（`---` 后或序列后混顶层 map 拒绝写）；`saveConfig` 拒绝内联/嵌套 `config`、拒绝两个 profile 共享物理 preset，并兼容新式 bundle manifest；旧 `preset-bundles` 读取失败标记不完整；`foreignPresets` 显式 `[]`/`""`/`null`/`~` 关闭，块标量报错不静默回退。
+- **其他（O1–O24）**：doctor C722 读取错误与 C94 同 ID 原生覆盖、verify-install 空分段下界/精确版等价/`engines.dsh` 宿主闸、`sanitizeSummaryIds` URL 保护、facts prompt 与 fold-quality 规则、文档数字摘要追加「以当次输出为准」、`planHomePatch` 根布局与 home patch 共用锁、`package.json` 导出/配置总表/发布说明同步。
+- 新增 `test/coderabbit-r2.test.mjs`（11 条）与补折安全/日志停止原因/R16 等回归；全量测试 **2703 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，基线 2319 条）。
 
 ### C725 · DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证
 

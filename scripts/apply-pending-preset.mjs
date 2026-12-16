@@ -16,6 +16,7 @@ import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { findPresetFiles, resolveHome, BACKUP_MARK, PENDING_SUFFIX, findSecretLike } from "../src/ui.mjs";
 import { parseEngineBlock, ENTRY_ID } from "../src/rooms/preset-format.mjs";
+import { acquireHomePatchLock } from "../src/rooms/user-patch.mjs";
 
 const argv = new Set(process.argv.slice(2));
 const WRITE = argv.has("--write");
@@ -76,19 +77,39 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
     profile = profileValue.trim();
   }
   console.log(`apply-pending-preset · home=${home} · profile=${profile} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
+  // C726：live bundle 应用与退出钩子写机器级 patch 共用同一把 home 级锁，
+  // 防止“退出钩子按旧 live 授权规划 → 本脚本关闭接管 → 退出钩子提交旧覆盖”的过期写入。
+  let lock = null;
+  if (WRITE) {
+    lock = acquireHomePatchLock(nodePath.join(home, "cordis.patch.yml"));
+    if (!lock.ok) {
+      console.error(`apply-pending-preset · 无法获取 home patch 锁（${lock.reason}${lock.detail ? `：${lock.detail}` : ""}）；未应用任何 .pending`);
+      process.exit(1);
+    }
+  }
   let applied = 0, skipped = 0;
-  for (const preset of findPresetFiles(home, profile)) {
-    const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-    if (!nodeFs.existsSync(pendingPath)) continue;
-    const pendingText = nodeFs.readFileSync(pendingPath, "utf8");
-    const check = validatePending(preset.file, pendingText);
-    if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
-    if (!WRITE) { console.log(`  · 将应用 ${nodePath.basename(preset.file)}（${pendingText.length} 字节）→ 备份 → 原子替换`); applied += 1; continue; }
-    const backup = nodeFs.existsSync(preset.file) ? backupLive(preset.file) : { skipped: true, reason: "实时文件不存在" };
-    atomicReplace(preset.file, pendingText);
-    nodeFs.rmSync(pendingPath, { force: true });
-    console.log(`  ✓ 已应用 ${nodePath.basename(preset.file)}${backup.skipped ? `（备份跳过：${backup.reason}）` : `（备份 ${nodePath.basename(backup.file)}）`}`);
-    applied += 1;
+  try {
+    for (const preset of findPresetFiles(home, profile)) {
+      const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
+      if (!nodeFs.existsSync(pendingPath)) continue;
+      const pendingText = nodeFs.readFileSync(pendingPath, "utf8");
+      const check = validatePending(preset.file, pendingText);
+      if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
+      if (!WRITE) { console.log(`  · 将应用 ${nodePath.basename(preset.file)}（${pendingText.length} 字节）→ 备份 → 原子替换`); applied += 1; continue; }
+      const lease = lock.verify();
+      if (!lease.ok) {
+        console.error(`apply-pending-preset · home patch 锁失效（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；中止应用`);
+        process.exitCode = 1;
+        break;
+      }
+      const backup = nodeFs.existsSync(preset.file) ? backupLive(preset.file) : { skipped: true, reason: "实时文件不存在" };
+      atomicReplace(preset.file, pendingText);
+      nodeFs.rmSync(pendingPath, { force: true });
+      console.log(`  ✓ 已应用 ${nodePath.basename(preset.file)}${backup.skipped ? `（备份跳过：${backup.reason}）` : `（备份 ${nodePath.basename(backup.file)}）`}`);
+      applied += 1;
+    }
+  } finally {
+    if (lock !== null && lock.ok) lock.release();
   }
   if (applied === 0 && skipped === 0) console.log("  没有待应用的 .pending —— 面板没存过东西，或已经应用过。");
   else {

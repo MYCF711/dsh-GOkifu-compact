@@ -29,6 +29,27 @@ import {
 } from "../src/rooms/foreign-presets.mjs";
 import { planHomePatch, healHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
 
+/** 在包 package.json 的 dsh.bundle.patch 声明一个 patch 路径（DSH 0.2/0.3 真实扫描规则）。 */
+function declareBundlePatch(pkgDir, rel) {
+  const file = nodePath.join(pkgDir, "package.json");
+  let json = {};
+  try { json = JSON.parse(nodeFs.readFileSync(file, "utf8")); } catch { json = {}; }
+  if (json === null || typeof json !== "object" || Array.isArray(json)) json = {};
+  json.dsh = json.dsh && typeof json.dsh === "object" ? json.dsh : {};
+  json.dsh.bundle = json.dsh.bundle && typeof json.dsh.bundle === "object" ? json.dsh.bundle : {};
+  const prev = json.dsh.bundle.patch;
+  const list = Array.isArray(prev) ? [...prev] : typeof prev === "string" ? [prev] : [];
+  if (!list.includes(rel)) list.push(rel);
+  json.dsh.bundle.patch = list;
+  nodeFs.writeFileSync(file, JSON.stringify(json), "utf8");
+}
+function writeBundleFile(pkgDir, rel, text) {
+  const full = nodePath.join(pkgDir, rel);
+  nodeFs.mkdirSync(nodePath.dirname(full), { recursive: true });
+  nodeFs.writeFileSync(full, text, "utf8");
+  if (/\.ya?ml$/i.test(rel)) declareBundlePatch(pkgDir, rel);
+}
+
 /** 真实形状：`dsh-ops/presets/*.patch.yml` 那种 `- insert:` 内嵌 preset。 */
 const OPS_PATCH = [
   "- insert:",
@@ -142,11 +163,7 @@ tests["F8 扫描真的看 presets/ 子目录（dsh-ops 那种布局），并跳�
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-"));
   try {
     const profile = nodePath.join(root, "desktop");
-    const mk = (pkg, file, text) => {
-      const dir = nodePath.join(profile, "node_modules", pkg);
-      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, file)), { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(dir, file), text, "utf8");
-    };
+    const mk = (pkg, file, text) => writeBundleFile(nodePath.join(profile, "node_modules", pkg), file, text);
     mk("dsh-ops", "presets/ops-ptc.patch.yml", OPS_PATCH);
     mk("dsh-session-superagent", "cordis.patch.yml", ["- insert:", "    - id: preset-hub", "      config:", "        id: hub", "        plugins:", "          - id: compaction-basic", "            name: '@deepseek-ai/dsh-compaction-basic'", ""].join("\n"));
     // 官方四个之一（即使出现在别人包里也不该被当第三方）
@@ -222,9 +239,7 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
       "utf8",
     );
     // 第三方包：preset 藏在 presets/ 子目录里
-    const opsDir = nodePath.join(profileDir, "node_modules", "dsh-ops", "presets");
-    nodeFs.mkdirSync(opsDir, { recursive: true });
-    nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    writeBundleFile(nodePath.join(profileDir, "node_modules", "dsh-ops"), nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
 
     t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "从用户层 patch 读到配置（引号外的行尾注释不入值）");
     const info = ui.readForeignPresetsSpecInfo(root, "desktop");
@@ -270,11 +285,7 @@ tests["F13 scoped 包也要扫到（@scope/name）：漏这一层等于所有 @s
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-scope-"));
   try {
     const profile = nodePath.join(root, "desktop");
-    const mk = (full, file, text) => {
-      const dir = nodePath.join(profile, "node_modules", full);
-      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, file)), { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(dir, file), text, "utf8");
-    };
+    const mk = (full, file, text) => writeBundleFile(nodePath.join(profile, "node_modules", full), file, text);
     mk("@someone/dsh-design-studio", "cordis.patch.yml", OPS_PATCH);
     const found = scanForeignPresetSources(profile);
     t.eq(found.length, 1, "scoped 包里的 preset 也要被扫到");
@@ -293,10 +304,7 @@ tests["F14 node_modules 里的符号链接包目录（link: 安装）也要扫�
     const profile = nodePath.join(root, "desktop");
     const nm = nodePath.join(profile, "node_modules");
     nodeFs.mkdirSync(nm, { recursive: true });
-    const writePkg = (dir, rel, text) => {
-      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, rel)), { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(dir, rel), text, "utf8");
-    };
+    const writePkg = (dir, rel, text) => writeBundleFile(dir, rel, text);
     const linkedOps = nodePath.join(root, "linked-packages", "dsh-ops");
     writePkg(linkedOps, nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
     const linkedScoped = nodePath.join(root, "linked-packages", "@someone", "dsh-design-studio");
@@ -324,9 +332,7 @@ tests["F15 退出自愈按当前配置重算：运行期关掉 foreignPresets �
   try {
     const home = nodePath.join(root, "home");
     const profileDir = nodePath.join(home, "profiles", "desktop");
-    const opsDir = nodePath.join(profileDir, "node_modules", "dsh-ops", "presets");
-    nodeFs.mkdirSync(opsDir, { recursive: true });
-    nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    writeBundleFile(nodePath.join(profileDir, "node_modules", "dsh-ops"), nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
     nodeFs.writeFileSync(
       nodePath.join(profileDir, "package.json"),
       JSON.stringify({ dsh: { profile: { bundles: ["dsh-ops"] } } }),
@@ -537,7 +543,16 @@ tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接�
   t.eq(hasEngineCompaction(block.text), false, "块标量里的伪引擎行不算已接管");
   const row = buildOverrideRow(block);
   t.ok(row !== null, "真实 compaction-basic 仍必须生成覆盖行（不能被示例误判跳过）");
-  t.ok(row.text.includes("- id: gokifu-compact"), "覆盖行真的换了压缩成员");
+  // O7：按 plugins 下真实缩进（6 空格 - id / 8 空格 name）检查替换，避免被 |2- 块标量里 8/10 空格的示例误命中。
+  t.ok(
+    row.text.includes("      - id: gokifu-compact\n        name: 'dsh-gokifu-compact/engine'"),
+    "plugins 下真实成员必须换成 gokifu-compact 引擎",
+  );
+  t.eq(
+    row.text.includes("      - id: compaction-basic\n        name: '@deepseek-ai/dsh-compaction-basic'"),
+    false,
+    "plugins 下同一位置不得再保留原生 compaction-basic 成员",
+  );
   t.ok(
     row.text.includes("        - id: compaction-basic\n          name: '@deepseek-ai/dsh-compaction-basic'"),
     "块标量里的原生压缩示例原文必须保留（不能被替换改坏）",
@@ -585,11 +600,7 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-bundles-"));
   try {
     const profile = nodePath.join(root, "desktop");
-    const mk = (pkg) => {
-      const dir = nodePath.join(profile, "node_modules", pkg, "presets");
-      nodeFs.mkdirSync(dir, { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(dir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
-    };
+    const mk = (pkg) => writeBundleFile(nodePath.join(profile, "node_modules", pkg), nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
     mk("dsh-active");
     mk("dsh-inactive");
     const active = scanForeignPresetSources(profile, { activeBundles: ["dsh-active"] });
@@ -601,10 +612,9 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
     );
     const all = scanForeignPresetSources(profile);
     t.eq(all.length, 2, "不带清单时保持旧的全扫行为");
-    const docDir = nodePath.join(profile, "node_modules", "dsh-doc", "presets");
-    nodeFs.mkdirSync(docDir, { recursive: true });
-    nodeFs.writeFileSync(
-      nodePath.join(docDir, "doc.patch.yml"),
+    writeBundleFile(
+      nodePath.join(profile, "node_modules", "dsh-doc"),
+      nodePath.join("presets", "doc.patch.yml"),
       [
         "- id: preset-ops-ptc",
         "  name: '@deepseek-ai/dsh-agent-preset'",
@@ -616,7 +626,6 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
         "          name: '@deepseek-ai/dsh-compaction-basic'",
         "",
       ].join("\n"),
-      "utf8",
     );
     const withDoc = scanForeignPresetSources(profile, { activeBundles: ["dsh-doc", "dsh-active"] });
     t.eq(withDoc.map((s) => s.pkg).join(","), "dsh-active", "只在块标量里举例 compaction-basic 的包不算真实原生候选");
@@ -636,20 +645,16 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
     t.eq(built.skipped.length, 1, "重复来源记入 skipped");
     t.includes(built.skipped[0].reason, "无法消歧");
 
-    const scopedDir = nodePath.join(profile, "node_modules", "@scope", "dsh-active", "presets");
-    nodeFs.mkdirSync(scopedDir, { recursive: true });
-    nodeFs.writeFileSync(nodePath.join(scopedDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    writeBundleFile(nodePath.join(profile, "node_modules", "@scope", "dsh-active"), nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
     t.eq(
       scanForeignPresetSources(profile, { activeBundles: ["@scope/dsh-active"] }).map((s) => s.pkg).join(","),
       "@scope/dsh-active",
       "活动清单里的 scoped 包同样只扫命中的包",
     );
-    const shadowDir = nodePath.join(profile, "node_modules", "dsh-shadow", "presets");
-    nodeFs.mkdirSync(shadowDir, { recursive: true });
-    nodeFs.writeFileSync(
-      nodePath.join(shadowDir, "ops-ptc.patch.yml"),
+    writeBundleFile(
+      nodePath.join(profile, "node_modules", "dsh-shadow"),
+      nodePath.join("presets", "ops-ptc.patch.yml"),
       "- id: preset-ops-ptc\n  config:\n    id: ops-ptc\n    persona:\n      instruction: later-non-native\n",
-      "utf8",
     );
     const shadowed = scanForeignPresetSources(profile, { activeBundles: ["dsh-active", "dsh-shadow"] });
     t.eq(shadowed.length, 1, "较早的原生候选仍会列出");
@@ -718,8 +723,7 @@ tests["F20 bundle preset 开启 all 时清单损坏/扫描不完整：报 planni
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-incomplete-"));
   try {
     const profileDir = nodePath.join(root, "profiles", "desktop");
-    nodeFs.mkdirSync(nodePath.join(profileDir, "node_modules", "dsh-good", "presets"), { recursive: true });
-    nodeFs.writeFileSync(nodePath.join(profileDir, "node_modules", "dsh-good", "presets", "ops.patch.yml"), OPS_PATCH, "utf8");
+    writeBundleFile(nodePath.join(profileDir, "node_modules", "dsh-good"), nodePath.join("presets", "ops.patch.yml"), OPS_PATCH);
     // ① 合法清单 + 一个缺失的活动 bundle ⇒ 扫描 incomplete，必须保留已有覆盖。
     nodeFs.writeFileSync(
       nodePath.join(profileDir, "package.json"),
@@ -931,6 +935,7 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     nodeFs.mkdirSync(bundleDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-good"] } } }), "utf8");
     const patchFile = nodePath.join(bundleDir, "cordis.patch.yml");
+    declareBundlePatch(bundleDir, "cordis.patch.yml");
     const combinedPatch = (spec) => `${PRESET_WITH_FOREIGN_ALL.replace('foreignPresets: all', `foreignPresets: ${spec}`)}\n${OPS_PATCH}`;
     nodeFs.writeFileSync(patchFile, combinedPatch("all"), "utf8");
 

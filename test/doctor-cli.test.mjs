@@ -48,11 +48,24 @@ function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, for
   const patches = foreignPatches !== null ? foreignPatches : foreignPatch !== null ? [foreignPatch] : [];
   if (patches.length > 0) {
     const profDir = nodePath.join(root, "profiles", "desktop");
+    const manifestByBundle = new Map();
     for (const entry of patches) {
       // ★ C94 修补：`file` 可选 —— 第三方 preset 不只写在包根，`dsh-ops` 那种放在 presets/ 子目录
-      const target = nodePath.join(profDir, "node_modules", entry.bundle, entry.file ?? "cordis.patch.yml");
+      const rel = entry.file ?? "cordis.patch.yml";
+      const target = nodePath.join(profDir, "node_modules", entry.bundle, rel);
       nodeFs.mkdirSync(nodePath.dirname(target), { recursive: true });
       nodeFs.writeFileSync(target, entry.text, "utf8");
+      const list = manifestByBundle.get(entry.bundle) ?? [];
+      list.push(rel);
+      manifestByBundle.set(entry.bundle, list);
+    }
+    for (const [bundle, files] of manifestByBundle) {
+      const pkgFile = nodePath.join(profDir, "node_modules", bundle, "package.json");
+      let json = {};
+      try { json = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8")); } catch {}
+      json.dsh = json.dsh && typeof json.dsh === "object" ? json.dsh : {};
+      json.dsh.bundle = { ...(json.dsh.bundle ?? {}), patch: files };
+      nodeFs.writeFileSync(pkgFile, JSON.stringify(json), "utf8");
     }
     nodeFs.writeFileSync(
       nodePath.join(profDir, "package.json"),

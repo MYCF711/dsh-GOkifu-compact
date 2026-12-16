@@ -112,8 +112,12 @@ dsh plugin --profile <p> add dsh-gokifu-compact@latest
 # ② 清理机器级 patch 托管段（不随降级/卸载自动撤销）
 #    编辑 <DSH_HOME>/cordis.patch.yml：从第一个 `# gokifu-compact:` 段头删到文件末尾，
 #    包括 `# gokifu-compact: 自动登记…` 与 `# gokifu-compact: 第三方 preset 覆盖…` 两段；
-#    保留文件前面的自有行。保存后确认 `grep -n "# gokifu-compact:" <DSH_HOME>/cordis.patch.yml` 无托管段残留。
+#    保留文件前面的自有 patch 行。保存后确认 `grep -n "# gokifu-compact:" <DSH_HOME>/cordis.patch.yml` 无托管段残留。
+#    若删除后已没有剩余 patch 行，必须写入合法的空列表 `[]` 或直接删除该文件，不要留下空文件。
 #    注意：面板里保存空值、切换 profile 或只降级插件都不等同于撤销，必须核对机器级文件且无残留后再换版本。
+#    共享 DSH_HOME 时机器级托管覆盖是两个 profile 共用的：回滚 profile A 不得顺手删掉 profile B 仍在使用的
+#    foreignPresets 托管覆盖。请先隔离共享的 DSH_HOME（给 A 单独 home），或先处理/关闭其它 profile 的
+#    foreignPresets 与托管配置并确认残留覆盖不会影响 A，再清理机器级文件。
 
 # ③ 换回旧版本
 dsh plugin --profile <p> add dsh-gokifu-compact@<旧版本>

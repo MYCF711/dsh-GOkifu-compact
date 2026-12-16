@@ -53,9 +53,40 @@ function foreignOwnerOf(homeText) {
   return line === undefined ? null : line.slice(FOREIGN_OWNER_PREFIX.length).trim() || null;
 }
 
-const PRESET_ROW = /^- id:\s*(preset-[A-Za-z0-9._-]+)\s*$/;
-const COMPACTION_ID_LINE = /^(\s*)- id:\s*compaction-basic\s*$/;
-const COMPACTION_NAME_LINE = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/;
+/** 解析顶层 `- id: preset-*` 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
+function parsePresetRowId(line) {
+  const m = /^-\s+id\s*:(.*)$/.exec(String(line ?? ""));
+  if (m === null) return null;
+  const raw = m[1].replace(/^[ \t]+/, "");
+  if (raw === "" || raw.startsWith("#")) return null;
+  let value;
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    let i = 1;
+    value = "";
+    for (; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
+        value += raw[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) break;
+      value += ch;
+    }
+    if (i >= raw.length || !/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+  } else {
+    const hash = raw.search(/[ \t]#/);
+    value = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+  }
+  return /^preset-[A-Za-z0-9._-]+$/.test(value) ? value : null;
+}
+
 
 /** 把 YAML 文本切成顶层行块（每个 `- ` 开头的行是一个块的起点）。 */
 export function splitTopLevelBlocks(text) {
@@ -87,13 +118,13 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
   const out = [];
   for (const block of blocks) {
     const first = block.lines[0] ?? "";
-    const idMatch = PRESET_ROW.exec(first);
-    if (idMatch === null) continue;
+    const id = parsePresetRowId(first);
+    if (id === null) continue;
     if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
     if (block.text.includes("dsh-gokifu-compact/engine")) continue; // 已经是引擎，无需登记
     const swapped = swapCompactionMember(block.lines);
     if (swapped === null) continue; // 没有 compaction-basic 成员
-    out.push({ id: idMatch[1], text: swapped.join(String.fromCharCode(10)), swapped: true });
+    out.push({ id, text: swapped.join(String.fromCharCode(10)), swapped: true });
   }
   return out;
 }
@@ -103,11 +134,14 @@ export function swapCompactionMember(lines) {
   const next = [...lines];
   let swapped = false;
   for (let i = 0; i < next.length - 1; i += 1) {
-    const idLine = COMPACTION_ID_LINE.exec(next[i]);
-    const nameLine = COMPACTION_NAME_LINE.exec(next[i + 1]);
+    const idLine = /^(\s*)- id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
+    const nameLine = /^(\s*)name:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i + 1]);
     if (idLine === null || nameLine === null) continue;
-    next[i] = `${idLine[1]}- id: gokifu-compact`;
-    next[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'`;
+    if (nameLine[1].length !== idLine[1].length + 2) continue;
+    const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
+    const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
+    next[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
+    next[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     swapped = true;
   }
   return swapped ? next : null;
@@ -129,11 +163,11 @@ export function extractForeignRows(homeText) {
   const body = text.slice(at + FOREIGN_MARKER.length).replace(/^\r?\n/, "");
   const rows = [];
   for (const block of splitTopLevelBlocks(body).blocks) {
-    const idMatch = PRESET_ROW.exec(block.lines[0] ?? "");
-    if (idMatch === null) continue;
+    const id = parsePresetRowId(block.lines[0] ?? "");
+    if (id === null) continue;
     const lines = [...block.lines];
     while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
-    rows.push({ id: idMatch[1], text: lines.join(String.fromCharCode(10)) });
+    rows.push({ id, text: lines.join(String.fromCharCode(10)) });
   }
   return rows;
 }
@@ -153,8 +187,7 @@ export function profileExistsUnderHome(home, name) {
   if (
     typeof home !== "string" ||
     home === "" ||
-    !isSafeProfileName(name) ||
-    name.includes("..")
+    !isSafeProfileName(name)
   ) {
     return false;
   }
@@ -176,8 +209,8 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // （宿主按 id 整值替换，后一条会把用户块里的 persona / 工具配置整段顶掉）。
   const userIds = new Set();
   for (const block of splitTopLevelBlocks(profilePatchText).blocks) {
-    const idMatch = PRESET_ROW.exec(block.lines[0] ?? "");
-    if (idMatch !== null) userIds.add(idMatch[1]);
+    const id = parsePresetRowId(block.lines[0] ?? "");
+    if (id !== null) userIds.add(id);
   }
   const requestedForeignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
   const existingForeignRows = extractForeignRows(homePatchText);
@@ -228,10 +261,62 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     chunks.push(FOREIGN_MARKER, `${FOREIGN_OWNER_PREFIX}${foreignOwner}`, ...foreignRows.map((row) => row.text));
   }
   const section = chunks.join(LF);
-  // 空列表 `[]` 后面不能直接跟 `- id:`（会变成「一个 [] 元素 + 一个对象」，不是合法 entry list）。
-  // 文件为空或只有 `[]` 时，整份写成我们的 section（它本身就是合法的 YAML entry list）。
-  const baseIsEmptyList = base.trim() === "" || base.trim() === "[]";
-  const next = baseIsEmptyList ? section + LF : base + LF + LF + section + LF;
+  // 根布局必须是顶层 entry list（空文件 / 注释 + `[]` / 已有 `- ` 条目）之一；
+  // 其它根形态（映射、标量等）直接拒绝，保留原文件不动，不能拼出坏 YAML。
+  const baseLines = base.split(/\r?\n/);
+  const significant = baseLines.filter((line) => {
+    const trimmed = line.trim();
+    return trimmed !== "" && !trimmed.startsWith("#");
+  });
+  let next;
+  if (significant.length === 0) {
+    next = base.trim() === "" ? section + LF : `${base.replace(/\s+$/, "")}${LF}${LF}${section}${LF}`;
+  } else if (/^\[\]\s*(?:#.*)?$/.test(significant[0].trim())) {
+    if (significant.length !== 1) {
+      return {
+        needed: false,
+        next: homePatchText ?? "",
+        ids: [],
+        foreignConflict,
+        layoutError: "无法安全合并机器级 patch：`[]` 空列表后还有其它根内容",
+      };
+    }
+    const kept = [];
+    for (const line of baseLines) {
+      if (/^\s*\[\]\s*(?:#.*)?$/.test(line)) {
+        const comment = /^\s*\[\]\s*(#.*)$/.exec(line);
+        if (comment !== null) kept.push(comment[1]);
+      } else {
+        kept.push(line);
+      }
+    }
+    while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+    next = kept.length === 0 ? section + LF : `${kept.join(LF)}${LF}${section}${LF}`;
+  } else if (/^(?:-\s|-$)/.test(significant[0]) || significant[0].trim() === "---") {
+    // `---` 文档标记之后也只能是顶层序列（或空）；已有序列的续行必须缩进。顶层映射键拼在
+    // 序列后面会得到非法 YAML，同样按不支持的根布局拒绝。
+    const rootLines = significant[0].trim() === "---" ? significant.slice(1) : significant;
+    const invalidRoot = rootLines.find((line) => !(line.startsWith(" ") || line.startsWith("\t") || /^(?:-\s|-$)/.test(line)));
+    if (invalidRoot !== undefined) {
+      return {
+        needed: false,
+        next: homePatchText ?? "",
+        ids: [],
+        foreignConflict,
+        layoutError: `无法安全合并机器级 patch：根布局含非序列顶层行（${invalidRoot.trim().slice(0, 40)}）`,
+      };
+    }
+    const prefix = base.replace(/\s+$/, "");
+    next = `${prefix === "" ? "" : `${prefix}${LF}${LF}`}${section}${LF}`;
+  } else {
+    return {
+      needed: false,
+      next: homePatchText ?? "",
+      ids: [],
+      foreignConflict,
+      layoutError: "无法安全合并机器级 patch：根布局不是顶层 entry list 或空列表 []",
+    };
+  }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
   const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict };
   if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
@@ -243,27 +328,13 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
  * 真正写盘：备份 → 写临时文件 → 原子替换。返回写入结果（不抛异常，退出钩子里必须静默）。
  * @param {{home:string, profile?:string, now?:number, foreignRows?: Array<{id:string,text:string}>}} options
  */
-export function healHomePatch({
-  home,
-  profile = "desktop",
-  now = Date.now(),
-  foreignRows = [],
-  resolveForeignRows = null,
-  preserveForeign = false,
-} = {}) {
-  let claimPath = null;
-  let claimToken = null;
-  let claimPrefix = null;
-  let tempPath = null;
-  const cleanupTemp = () => {
-    if (tempPath === null) return;
-    try {
-      nodeFs.unlinkSync(tempPath);
-    } catch {
-      /* ignore */
-    }
-    tempPath = null;
-  };
+/**
+ * 获取 home 级 patch 的互斥锁（唯一 claim 文件，兼容旧版单文件锁）。
+ * 退出钩子的机器级提交与 `apply-pending-preset` 的 live bundle 应用共用同一把锁，
+ * 避免应用脚本在“读取授权 → 提交机器级覆盖”之间修改 live preset 造成过期授权写入。
+ * @param {string} homePatch
+ */
+export function acquireHomePatchLock(homePatch) {
   const sleep = (ms) => {
     try {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -289,6 +360,179 @@ export function healHomePatch({
     } catch (error) {
       return error?.code === "EPERM";
     }
+  };
+  // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch。
+  // 锁 = 本进程独占创建的一枚**唯一 claim 文件**（文件名内嵌 pid + 时间戳 + 随机 token）：
+  //   · 原子可见：open(wx) 一创建文件，持有者身份就已在文件名里，不依赖随后写入的内容，
+  //     因而不会出现“空锁无法判断持有者是否已退出”的窗口；
+  //   · 不再有共享 .reap 守卫：回收只按唯一文件名精确删除死亡进程的 claim，绝不按共享路径
+  //     删到别的进程刚创建的新锁；
+  //   · 锁活人判定只看文件名里的 pid 与 OS 线程活性；持有进程退出后其 claim 自然可回收。
+  // 兼容上一版遗留的单文件锁 `${homePatch}.lock-gokifu`（只读不写）：仍存活则尊重它，
+  // 死亡/空文件则清掉；本版不再创建该单文件锁。
+  const legacyLockPath = `${homePatch}.lock-gokifu`;
+  const claimPrefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+  const claimDir = nodePath.dirname(homePatch);
+  const nonce = Math.floor(Math.random() * 0x7fffffff).toString(16);
+  let claimPath = null;
+  let claimToken = null;
+  let claimTs = 0;
+  const release = () => {
+    if (claimPath === null) return;
+    try {
+      nodeFs.unlinkSync(claimPath);
+    } catch {
+      /* 清理自己的唯一 claim 失败不改变写入结果；死进程 claim 由下一位按 pid 回收 */
+    }
+    claimPath = null;
+    claimToken = null;
+  };
+  const fail = (result) => {
+    release();
+    return { ok: false, ...result };
+  };
+  const parseClaim = (name) => {
+    const tail = String(name).slice(claimPrefix.length);
+    const m = /^(\d+)-(\d+)-([0-9a-f]+)$/.exec(tail);
+    if (m === null) return null;
+    return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
+  };
+  const compareClaims = (a, b) => {
+    if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
+    if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  };
+  const listClaims = () => {
+    let names = [];
+    try {
+      names = nodeFs.readdirSync(claimDir);
+    } catch (error) {
+      return { claims: [], error: `无法枚举锁目录 ${claimDir}：${String(error?.message ?? error)}` };
+    }
+    const live = [];
+    for (const name of names) {
+      if (!name.startsWith(claimPrefix)) continue;
+      const claim = parseClaim(name);
+      if (claim === null) continue;
+      if (!pidAlive(claim.pid)) {
+        try {
+          nodeFs.unlinkSync(claim.path);
+        } catch {
+          /* 另一个等待者已回收同一枚死亡 claim */
+        }
+        continue;
+      }
+      try {
+        const stat = nodeFs.statSync(claim.path, { bigint: true });
+        live.push({
+          ...claim,
+          // 顺序必须来自操作系统在文件创建时打上的时间戳，而不是取时间戳后才发布 claim 的 Date.now。
+          createdNs: stat.birthtimeNs && stat.birthtimeNs > 0n ? stat.birthtimeNs : stat.ctimeNs,
+          ino: stat.ino,
+        });
+      } catch (error) {
+        if (error?.code === "ENOENT") continue; // 刚释放
+        return { claims: [], error: `无法读取锁 ${claim.path}：${String(error?.message ?? error)}` };
+      }
+    }
+    live.sort(compareClaims);
+    return { claims: live, error: null };
+  };
+  const legacyBlocks = () => {
+    if (!nodeFs.existsSync(legacyLockPath)) return { blocked: false, error: null };
+    let owner;
+    try {
+      owner = nodeFs.readFileSync(legacyLockPath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return { blocked: false, error: null };
+      return { blocked: true, error: `无法读取旧版锁 ${legacyLockPath}：${String(error?.message ?? error)}` };
+    }
+    const ownerPid = Number(String(owner ?? "").split(":")[0]);
+    if (owner !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) return { blocked: true, error: null };
+    // 上一版遗留的单文件锁：持有 pid 已死亡（或崩溃留下的空文件）才回收。
+    try {
+      nodeFs.unlinkSync(legacyLockPath);
+    } catch {
+      /* ignore */
+    }
+    return { blocked: nodeFs.existsSync(legacyLockPath), error: null };
+  };
+  let locked = false;
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (claimPath === null) {
+      claimTs = Date.now();
+      const candidate = `${claimPrefix}${process.pid}-${claimTs}-${nonce}${attempt.toString(16)}`;
+      const full = nodePath.join(claimDir, candidate);
+      let fd;
+      try {
+        // 独占创建与写入分开：只有 open(wx) 成功才认领 claimPath；
+        // write/close 失败由本分支清理本次创建的唯一文件，EEXIST 时绝不删除已有文件。
+        fd = nodeFs.openSync(full, "wx");
+        claimPath = full;
+        claimToken = `${process.pid}:${claimTs}:${nonce}`;
+      } catch (error) {
+        if (error?.code === "EEXIST") continue;
+        return fail({ reason: "lock-init-failed", detail: String(error?.message ?? error) });
+      }
+      try {
+        nodeFs.writeFileSync(fd, claimToken, "utf8");
+        nodeFs.closeSync(fd);
+      } catch (error) {
+        try {
+          nodeFs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+        return fail({ reason: "lock-init-failed", detail: String(error?.message ?? error) });
+      }
+    }
+    const legacy = legacyBlocks();
+    if (legacy.error !== null) return fail({ reason: "lock-read-error", detail: legacy.error });
+    if (legacy.blocked) {
+      sleep(25);
+      continue;
+    }
+    const listed = listClaims();
+    if (listed.error !== null) return fail({ reason: "lock-read-error", detail: listed.error });
+    const live = listed.claims;
+    const ownName = nodePath.basename(claimPath);
+    if (live.length === 0 || (live[0].name === ownName && live.some((c) => c.name === ownName))) {
+      locked = true;
+      break;
+    }
+    sleep(25);
+  }
+  if (!locked) return fail({ reason: "lock-timeout" });
+  const verify = () => {
+    if (claimPath === null) return { ok: false, reason: "lock-lost" };
+    if (readLock(claimPath) !== claimToken) return { ok: false, reason: "lock-lost" };
+    const listed = listClaims();
+    if (listed.error !== null) return { ok: false, reason: "lock-read-error", detail: listed.error };
+    const ownName = nodePath.basename(claimPath);
+    if (listed.claims.length === 0 || listed.claims[0].name !== ownName) return { ok: false, reason: "lock-lost" };
+    return { ok: true };
+  };
+  return { ok: true, verify, release };
+}
+
+export function healHomePatch({
+  home,
+  profile = "desktop",
+  now = Date.now(),
+  foreignRows = [],
+  resolveForeignRows = null,
+  preserveForeign = false,
+} = {}) {
+  let tempPath = null;
+  let lock = null;
+  const cleanupTemp = () => {
+    if (tempPath === null) return;
+    try {
+      nodeFs.unlinkSync(tempPath);
+    } catch {
+      /* ignore */
+    }
+    tempPath = null;
   };
   const foreignNotice = (plan) => {
     const owner = plan?.foreignConflict ?? null;
@@ -321,141 +565,13 @@ export function healHomePatch({
     if (typeof home !== "string" || home === "") return { wrote: false, reason: "no-home" };
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch。
-    // 锁 = 本进程独占创建的一枚**唯一 claim 文件**（文件名内嵌 pid + 时间戳 + 随机 token）：
-    //   · 原子可见：open(wx) 一创建文件，持有者身份就已在文件名里，不依赖随后写入的内容，
-    //     因而不会出现“空锁无法判断持有者是否已退出”的窗口；
-    //   · 不再有共享 .reap 守卫：回收只按唯一文件名精确删除死亡进程的 claim，绝不按共享路径
-    //     删到别的进程刚创建的新锁；
-    //   · 锁活人判定只看文件名里的 pid 与 OS 线程活性；持有进程退出后其 claim 自然可回收。
-    // 兼容上一版遗留的单文件锁 `${homePatch}.lock-gokifu`（只读不写）：仍存活则尊重它，
-    // 死亡/空文件则清掉；本版不再创建该单文件锁。
-    const legacyLockPath = `${homePatch}.lock-gokifu`;
-    claimPrefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
-    const claimDir = nodePath.dirname(homePatch);
-    const nonce = Math.floor(Math.random() * 0x7fffffff).toString(16);
-    let claimTs = 0;
-    const parseClaim = (name) => {
-      const tail = String(name).slice(claimPrefix.length);
-      const m = /^(\d+)-(\d+)-([0-9a-f]+)$/.exec(tail);
-      if (m === null) return null;
-      return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
-    };
-    const compareClaims = (a, b) => {
-      if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
-      if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-    };
-    const listClaims = () => {
-      let names = [];
-      try {
-        names = nodeFs.readdirSync(claimDir);
-      } catch (error) {
-        return { claims: [], error: `无法枚举锁目录 ${claimDir}：${String(error?.message ?? error)}` };
-      }
-      const live = [];
-      for (const name of names) {
-        if (!name.startsWith(claimPrefix)) continue;
-        const claim = parseClaim(name);
-        if (claim === null) continue;
-        if (!pidAlive(claim.pid)) {
-          try {
-            nodeFs.unlinkSync(claim.path);
-          } catch {
-            /* 另一个等待者已回收同一枚死亡 claim */
-          }
-          continue;
-        }
-        try {
-          const stat = nodeFs.statSync(claim.path, { bigint: true });
-          live.push({
-            ...claim,
-            // 顺序必须来自操作系统在文件创建时打上的时间戳，而不是取时间戳后才发布 claim 的 Date.now。
-            createdNs: stat.birthtimeNs && stat.birthtimeNs > 0n ? stat.birthtimeNs : stat.ctimeNs,
-            ino: stat.ino,
-          });
-        } catch (error) {
-          if (error?.code === "ENOENT") continue; // 刚释放
-          return { claims: [], error: `无法读取锁 ${claim.path}：${String(error?.message ?? error)}` };
-        }
-      }
-      live.sort(compareClaims);
-      return { claims: live, error: null };
-    };
-    const legacyBlocks = () => {
-      if (!nodeFs.existsSync(legacyLockPath)) return { blocked: false, error: null };
-      let owner;
-      try {
-        owner = nodeFs.readFileSync(legacyLockPath, "utf8");
-      } catch (error) {
-        if (error?.code === "ENOENT") return { blocked: false, error: null };
-        return { blocked: true, error: `无法读取旧版锁 ${legacyLockPath}：${String(error?.message ?? error)}` };
-      }
-      const ownerPid = Number(String(owner ?? "").split(":")[0]);
-      if (owner !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) return { blocked: true, error: null };
-      // 上一版遗留的单文件锁：持有 pid 已死亡（或崩溃留下的空文件）才回收。
-      try {
-        nodeFs.unlinkSync(legacyLockPath);
-      } catch {
-        /* ignore */
-      }
-      return { blocked: nodeFs.existsSync(legacyLockPath), error: null };
-    };
-    let locked = false;
-    for (let attempt = 0; attempt < 80; attempt += 1) {
-      if (claimPath === null) {
-        claimTs = Date.now();
-        const candidate = `${claimPrefix}${process.pid}-${claimTs}-${nonce}${attempt.toString(16)}`;
-        const full = nodePath.join(claimDir, candidate);
-        let fd;
-        try {
-          // 独占创建与写入分开：只有 open(wx) 成功才认领 claimPath；
-          // write/close 失败由 finally/本分支清理本次创建的唯一文件，EEXIST 时绝不删除已有文件。
-          fd = nodeFs.openSync(full, "wx");
-          claimPath = full;
-          claimToken = `${process.pid}:${claimTs}:${nonce}`;
-        } catch (error) {
-          if (error?.code === "EEXIST") continue;
-          return { wrote: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
-        }
-        try {
-          nodeFs.writeFileSync(fd, claimToken, "utf8");
-          nodeFs.closeSync(fd);
-        } catch (error) {
-          try {
-            nodeFs.closeSync(fd);
-          } catch {
-            /* ignore */
-          }
-          return { wrote: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
-        }
-      }
-      const legacy = legacyBlocks();
-      if (legacy.error !== null) return { wrote: false, reason: "lock-read-error", detail: legacy.error };
-      if (legacy.blocked) {
-        sleep(25);
-        continue;
-      }
-      const listed = listClaims();
-      if (listed.error !== null) return { wrote: false, reason: "lock-read-error", detail: listed.error };
-      const live = listed.claims;
-      const ownName = nodePath.basename(claimPath);
-      if (live.length === 0 || (live[0].name === ownName && live.some((c) => c.name === ownName))) {
-        locked = true;
-        break;
-      }
-      sleep(25);
+    lock = acquireHomePatchLock(homePatch);
+    if (!lock.ok) {
+      const result = { wrote: false, reason: lock.reason };
+      if (lock.detail) result.detail = lock.detail;
+      return result;
     }
-    if (!locked) return { wrote: false, reason: "lock-timeout" };
-    const verifyLease = () => {
-      if (claimPath === null) return { ok: false, reason: "lock-lost" };
-      if (readLock(claimPath) !== claimToken) return { ok: false, reason: "lock-lost" };
-      const listed = listClaims();
-      if (listed.error !== null) return { ok: false, reason: "lock-read-error", detail: listed.error };
-      const ownName = nodePath.basename(claimPath);
-      if (listed.claims.length === 0 || listed.claims[0].name !== ownName) return { ok: false, reason: "lock-lost" };
-      return { ok: true };
-    };
+    const verifyLease = lock.verify;
 
     const readProfile = () => (nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "");
     const readHome = () => (nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "");
@@ -496,6 +612,7 @@ export function healHomePatch({
       } catch (error) {
         return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };
       }
+      if (plan.layoutError) return { wrote: false, reason: "home-layout-unsupported", detail: plan.layoutError };
       if (!plan.needed) return conflictResult(plan, resolutionError);
       // 乐观并发校验：规划后文件或授权来源被改动则重读重算，不覆盖别人的修改。
       const latestProfile = readProfile();
@@ -514,6 +631,7 @@ export function healHomePatch({
       } catch (error) {
         return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };
       }
+      if (finalPlan.layoutError) return { wrote: false, reason: "home-layout-unsupported", detail: finalPlan.layoutError };
       if (!finalPlan.needed) return conflictResult(finalPlan, resolutionError);
       if (finalPlan.next !== plan.next) continue;
       if (homeText.trim() !== "") {
@@ -558,12 +676,6 @@ export function healHomePatch({
     return { wrote: false, reason: String(error?.message ?? error) };
   } finally {
     cleanupTemp();
-    if (claimPath !== null) {
-      try {
-        nodeFs.unlinkSync(claimPath);
-      } catch {
-        /* 清理自己的唯一 claim 失败不改变写入结果；死进程 claim 由下一位按 pid 回收 */
-      }
-    }
+    if (lock !== null && lock.ok) lock.release();
   }
 }

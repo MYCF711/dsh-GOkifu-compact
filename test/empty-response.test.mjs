@@ -92,7 +92,10 @@ async function makeRig(kind) {
     data: { message: { content: [{ type: "text", text: `第 ${i + 1} 步：把构建跑通` }] } },
   }));
   const jsonl = [events[0], ...messages].map((e) => JSON.stringify(e)).join("\n") + "\n";
-  nodeFs.writeFileSync(nodePath.join(sessionsDir, "session.v4.jsonl.zstd"), nodeZlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const emptyLog = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
+  nodeFs.writeFileSync(emptyLog, nodeZlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const emptyOld = (Date.now() - 600_000) / 1000;
+  nodeFs.utimesSync(emptyLog, emptyOld, emptyOld);
 
   const profileDir = nodePath.join(home, "profiles", "desktop");
   nodeFs.mkdirSync(profileDir, { recursive: true });

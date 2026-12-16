@@ -425,9 +425,27 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
     nodeFs.writeFileSync(collisionExisting, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
     const originalOpen = nodeFs.openSync;
     const injectedOpenPaths = [];
+    let collisionRealOpen = null;
+    let collisionRealAttempt = 0;
+    let collisionRealError = null;
+    let collisionOpenArgs = null;
     nodeFs.openSync = function injectedOpen(file, ...args) {
       if (nodePath.basename(String(file)).startsWith(prefix)) {
         injectedOpenPaths.push(String(file));
+        // 第一次针对 collisionExisting 的打开必须真的走文件系统（独占打开），
+        // 这样生产代码若把 wx 误写成会截断的 w，现有 claim 内容就会被抓包；
+        // 后续重试继续注入 EEXIST 以覆盖重试耗尽路径。
+        if (String(file) === collisionExisting && collisionRealAttempt === 0) {
+          collisionRealAttempt = 1;
+          collisionOpenArgs = args;
+          try {
+            collisionRealOpen = originalOpen.call(this, file, ...args);
+            return collisionRealOpen;
+          } catch (error) {
+            collisionRealError = error;
+            throw error;
+          }
+        }
         const error = new Error("injected-EEXIST");
         error.code = "EEXIST";
         throw error;
@@ -443,6 +461,13 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
       Math.random = originalRandom;
     }
     t.eq(injectedOpenPaths.length > 0, true, "EEXIST 故障必须实际注入到 claim open");
+    t.eq(collisionRealAttempt, 1, "第一次针对 collisionExisting 的打开必须真实落到文件系统");
+    t.ok(String(collisionOpenArgs?.[0] ?? "").includes("x"), `第一次打开必须带独占标志 x，得到 ${JSON.stringify(collisionOpenArgs)}`);
+    t.eq(collisionRealError?.code, "EEXIST", "真实独占打开必须因文件已存在返回 EEXIST");
+    t.eq(nodeFs.readFileSync(collisionExisting, "utf8"), `${process.pid}:${fixedTs}:${nonce}`, "已有 claim 内容不得被截断或改写");
+    if (collisionRealOpen !== null) {
+      try { nodeFs.closeSync(collisionRealOpen); } catch {}
+    }
     t.eq(injectedOpenPaths[0], collisionExisting, "第一次碰撞必须尝试打开 fixture 中已存在的同一路径");
     t.eq(collision.wrote, false, "一直 EEXIST 不能写入");
     t.eq(collision.reason, "lock-timeout", `轮询耗尽报超时：${JSON.stringify(collision)}`);

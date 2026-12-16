@@ -38,6 +38,11 @@ const KNOWN_STOPPED = {
   "session-active": "等待模型期间会话恢复活跃 ⇒ 放弃旧结果，保留欠账",
   "graph-changed": "等待模型期间常驻图身份替换 ⇒ 放弃旧结果，保留欠账",
   "persist-error": "补折结果未提交到磁盘 ⇒ 保留欠账",
+  "delta-unreadable": "持久化 delta 暂不可读 ⇒ 先恢复合并，不拿不完整图继续写盘",
+  "live-log": "日志刚更新仍在写入 ⇒ 跳过活日志",
+  "unsupported-zstd": "当前 Node 不支持 zstd 解压",
+  "active-generation-changed": "等待模型期间会话活动代次变化 ⇒ 拒绝旧结果",
+  "range-covered": "等待模型期间目标区间已被在线折叠覆盖 ⇒ 拒绝重复折痕",
 };
 
 /** 从源码里抓出所有 `stopped: "xxx"` 字面量。 */

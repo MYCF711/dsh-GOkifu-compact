@@ -180,7 +180,9 @@ export function inspectSpec(spec, baseDir) {
       //   「目标必须是目录」⇒ 把每个用 tgz 装的人都报成「依赖解析到的不是目录」（doctor 唯一红字）。
       //   这里认成「包文件」，其余判据（包名 / 指向一致性）改看 node_modules 那一侧。
       // 只有 `file:` 规格才会被 pnpm 当 tarball 解析；`link:` 永远要求目录。
-      isTarball = parsed.kind === "file" && st.isFile() && TARBALL_RE.test(real);
+      // O20：pnpm 按声明的 `file:` 路径后缀决定是否按 tarball 解包，不跟随符号链接名；
+      // 同时仍确认实际目标是普通文件（空目录/目录不能冒充归档）。
+      isTarball = parsed.kind === "file" && st.isFile() && TARBALL_RE.test(abs ?? "");
     } catch {
       isDirectory = false;
       isTarball = false;

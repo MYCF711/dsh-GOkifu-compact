@@ -1,5 +1,5 @@
 {
-  "total": 2306,
+  "total": 2319,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -14,7 +14,7 @@
     "auto-backfill-switch.test.mjs": 5,
     "axiom-fact-integration.test.mjs": 9,
     "axiom-shadow.test.mjs": 24,
-    "backfill-button.test.mjs": 19,
+    "backfill-button.test.mjs": 21,
     "backfill-e2e.test.mjs": 1,
     "backfill-forecast.test.mjs": 9,
     "backfill-idle.test.mjs": 9,
@@ -39,6 +39,7 @@
     "closeout-outcome.test.mjs": 5,
     "closeout-plan.test.mjs": 2,
     "closeout-settles.test.mjs": 8,
+    "coderabbit-r2.test.mjs": 11,
     "cold-graph-release.test.mjs": 14,
     "compare-models.test.mjs": 0,
     "config-schema.test.mjs": 10,
@@ -260,8 +261,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2690,
-  "passedAt": "2026-12-16T12:35:03.000Z",
+  "passed": 2703,
+  "passedAt": "2026-12-16T14:37:55.464Z",
   "skipped": 25,
   "failed": 6
 }

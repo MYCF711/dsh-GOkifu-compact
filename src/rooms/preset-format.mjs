@@ -132,7 +132,7 @@ export function engineBlock() {
  */
 export function parseEngineBlock(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
-  const idRe = new RegExp("^(\\s*)- id: " + ENTRY_ID + "\\s*$");
+  const idRe = /^(\s*)-\s*id\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   let start = -1;
   let indent = "";
   for (let i = 0; i < lines.length; i += 1) {
@@ -152,6 +152,7 @@ export function parseEngineBlock(text) {
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.trim().length === 0) continue;
+    if (/^\s*#/.test(line)) continue;
     const lead = /^(\s*)/.exec(line)[1].length;
     if (lead <= indent.length && /^-\s/.test(line.trim())) {
       end = i;
@@ -164,30 +165,105 @@ export function parseEngineBlock(text) {
   }
   const raw = lines.slice(first, end).join("\n");
   const config = {};
-  let inConfig = false;
-  for (const line of lines.slice(start + 1, end)) {
-    if (/^\s*config:\s*$/.test(line)) {
-      inConfig = true;
+  let configIndent = -1;
+  let fieldIndent = -1;
+  let configError = null;
+  for (let i = start + 1; i < end; i += 1) {
+    const line = lines[i];
+    if (line.trim().length === 0) continue;
+    const lead = /^(\s*)/.exec(line)[1].length;
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (configIndent < 0) {
+      const m = /^config\s*:(.*)$/.exec(content);
+      if (m === null) continue;
+      const rest = m[1].trim();
+      if (rest !== "" && !rest.startsWith("#")) {
+        // 内联 flow mapping 无法在不重写其它字段的情况下安全保留，拒绝暂存。
+        configError = "config 不是块映射（内联写法无法安全保留其它字段）";
+        break;
+      }
+      configIndent = lead;
       continue;
     }
-    if (!inConfig) continue;
-    const m = /^\s+([A-Za-z_][A-Za-z0-9_]*):\s*(.*?)\s*$/.exec(line);
-    if (!m) continue;
+    if (lead <= configIndent) break;
+    if (fieldIndent < 0) fieldIndent = lead;
+    if (lead > fieldIndent) {
+      // 嵌套内容/块标量正文：无法安全 round-trip 时拒绝保存，避免丢字段。
+      configError = "config 含嵌套结构或块标量，无法安全保留其它字段";
+      break;
+    }
+    if (lead < fieldIndent) continue;
+    const m = /^([A-Za-z_][A-Za-z0-9_]*):[ \t]*(.*)$/.exec(content);
+    if (m === null) {
+      configError = `无法解析 config 行：${content.slice(0, 60)}`;
+      break;
+    }
+    const rawValue = m[2].trim();
+    if (rawValue === "" || rawValue.startsWith("#") || /^(?:[|>])/.test(rawValue)) {
+      configError = `config 字段 ${m[1]} 是嵌套/块标量，无法安全保留`;
+      break;
+    }
     const value = parseScalar(m[2]);
-    if (value !== undefined) config[m[1]] = value;
+    if (value === undefined) {
+      configError = `无法解析 config 字段 ${m[1]}`;
+      break;
+    }
+    config[m[1]] = value;
   }
-  return { indent, raw, config, commentLines: [] };
+  return configError === null
+    ? { indent, raw, config, commentLines: [] }
+    : { indent, raw, config, commentLines: [], configError };
 }
 
+/** 解析单行 YAML 标量（引号、转义、行尾注释；不把注释当值）。 */
 function parseScalar(raw) {
-  const text = String(raw).replace(/\s+#.*$/, "").trim();
-  if (text.length === 0) return undefined;
-  if (/^'.*'$/.test(text) || /^".*"$/.test(text)) return text.slice(1, -1);
-  if (text === "true") return true;
-  if (text === "false") return false;
-  if (text === "null" || text === "~") return null;
-  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
-  return text;
+  const text = String(raw ?? "").replace(/^[ \t]+/, "");
+  if (text === "" || text.startsWith("#")) return undefined;
+  const quote = text[0];
+  if (quote === "'" || quote === '"') {
+    let value = "";
+    let i = 1;
+    let closed = false;
+    for (; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote === "'" && ch === "'" && text[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+        const esc = text[i + 1];
+        const map = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", "/": "/" };
+        if (esc === "u" && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+          value += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
+          i += 5;
+          continue;
+        }
+        value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        break;
+      }
+      value += ch;
+    }
+    if (!closed) return undefined;
+    const tail = text.slice(i + 1);
+    if (!/^[ \t]*(?:#.*)?$/.test(tail)) return undefined;
+    return value;
+  }
+  const hash = text.search(/[ \t]#/);
+  const plain = (hash >= 0 ? text.slice(0, hash) : text).trim();
+  if (plain === "") return undefined;
+  if (plain === "[]" || plain === "{}") return "";
+  if (plain === "true") return true;
+  if (plain === "false") return false;
+  if (plain === "null" || plain === "~") return null;
+  if (/^-?\d+(\.\d+)?$/.test(plain)) return Number(plain);
+  return plain;
 }
 
 function formatScalar(value) {

@@ -963,11 +963,10 @@ mark('节点文档一致');
   const homePatchFile = nodePath.join(home, "cordis.patch.yml");
   if (nodeFs.existsSync(homePatchFile)) {
     try {
+      // O19：按顺序扫描同 ID 块，最后一个块决定生效后端（引擎后又被原生块覆盖则清空接管记录）。
       for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
-        if (!hasEngineCompaction(block.text)) continue;
-        const list = effectiveEngineBlocks.get(block.id) ?? [];
-        list.push(block.text.trim());
-        effectiveEngineBlocks.set(block.id, list);
+        if (hasEngineCompaction(block.text)) effectiveEngineBlocks.set(block.id, [block.text.trim()]);
+        else if (hasNativeCompaction(block.text)) effectiveEngineBlocks.set(block.id, []);
       }
     } catch {
       /* 读不出机器级 patch 时按未接管处理 */
@@ -1021,33 +1020,50 @@ mark('节点文档一致');
 {
   const profilesRoot = nodePath.join(home, "profiles");
   const hits = [];
+  const readErrors = [];
   const COMPETING = [
     { match: /(^|[/@])billion-context$/i, label: "billion-context" },
     { match: /(^|[/@])nano-context$/i, label: "nano-context" },
   ];
+  let entries = null;
   try {
-    if (nodeFs.existsSync(profilesRoot)) {
-      for (const entry of nodeFs.readdirSync(profilesRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const bundles = bundlesOfProfile(nodePath.join(profilesRoot, entry.name));
-        for (const name of bundles) {
-          for (const known of COMPETING) {
-            if (!known.match.test(name)) continue;
-            hits.push(`${entry.name}:${name}`);
-            break;
-          }
+    entries = nodeFs.readdirSync(profilesRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== "ENOENT") readErrors.push(`无法读取 profiles 目录 ${profilesRoot}：${String(error?.message ?? error)}`);
+  }
+  if (entries !== null) {
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const profileDir = nodePath.join(profilesRoot, entry.name);
+      let state;
+      try {
+        state = readProfileBundlesState(profileDir);
+      } catch (error) {
+        readErrors.push(`${entry.name}: ${String(error?.message ?? error)}`);
+        continue;
+      }
+      if (!state.ok) {
+        if (state.missing !== true) readErrors.push(`${entry.name}: ${state.reason ?? "无法读取 profile 清单"}`);
+        continue;
+      }
+      for (const name of state.bundles) {
+        for (const known of COMPETING) {
+          if (!known.match.test(name)) continue;
+          hits.push(`${entry.name}:${name}`);
+          break;
         }
       }
     }
-  } catch {
-    /* 读不出 profile 清单时不影响其它检查 */
   }
+  const errorNote = readErrors.length > 0 ? `；检查失败 ${readErrors.length} 个 profile：${readErrors.slice(0, 3).join(" / ")}` : "";
   if (hits.length > 0) {
     add(
       "压缩后端共存（billion / nano）",
       "warn",
-      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 docs/research/10-nano-billion-cross-optimization.md`,
+      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 docs/research/10-nano-billion-cross-optimization.md${errorNote}`,
     );
+  } else if (readErrors.length > 0) {
+    add("压缩后端共存（billion / nano）", "warn", `无法完成压缩后端共存检查：${readErrors.slice(0, 3).join(" / ")}`);
   } else {
     add("压缩后端共存（billion / nano）", "ok", "未发现同 profile 安装 billion-context / nano-context");
   }

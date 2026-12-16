@@ -163,7 +163,7 @@ export const SCHEMA = Object.freeze([
     default: "",
     where: "preset",
     label: "接管第三方预设的压缩后端",
-    desc: "留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）。填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层），**重启后生效**；第三方插件升级后重跑一次即可重新对齐",
+    desc: "运行期引擎配置字段（位于引擎成员 `gokifu-compact.config.foreignPresets`，不是 `preset-…` 的 config，也不是 preset 顶层 config）。留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）；填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层）。**生效方式**：运行期在面板修改后需正常退出再启动（退出时重算机器级覆盖）；停机时直接改 preset 文件则需先启动并正常退出，确认机器级覆盖已写入/清除后再启动。第三方插件升级后重跑一次即可重新对齐",
   },
 ]);
 
