@@ -178,7 +178,7 @@ export function listBundlePatchFiles(pkgDir) {
  *
  * @param {string} profileDir
  * @param {{skipPackages?:string[]}} [options]
- * @returns {Array<{pkg:string, file:string, id:string, text:string}>}
+ * @returns {Array<{pkg:string, file:string, id:string, indent:number, text:string}>}
  */
 export function scanForeignPresetSources(profileDir, options = {}) {
   const skip = new Set([SELF_PACKAGE, ...(options.skipPackages ?? [])]);
@@ -203,19 +203,30 @@ export function scanForeignPresetSources(profileDir, options = {}) {
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
         if (!hasNativeCompaction(block.text)) continue;
-        out.push({ pkg: name, file, id: block.id, text: block.text });
+        out.push({ pkg: name, file, id: block.id, indent: block.indent, text: block.text });
       }
+    }
+  };
+  /** 目录或指向目录的符号链接都算包目录（`link:` 安装的包在 node_modules 里是 symlink）。 */
+  const isDirectoryEntry = (fullPath, entry) => {
+    if (entry.isDirectory()) return true;
+    if (!entry.isSymbolicLink()) return false;
+    try {
+      return nodeFs.statSync(fullPath).isDirectory();
+    } catch {
+      return false; // 失效链接按不存在处理
     }
   };
 
   for (const entry of pkgs) {
-    if (!entry.isDirectory()) continue;
+    const fullPath = nodePath.join(nm, entry.name);
+    if (!isDirectoryEntry(fullPath, entry)) continue;
     const name = entry.name;
     if (name.startsWith(".")) continue;
     // scoped 包：`node_modules/@scope/name` —— 必须再下一层。漏了这一层就等于
     // 「所有 @scope 的第三方插件都不被接管」，而且是静默的（目录读不到就当没有）。
     if (name.startsWith("@")) {
-      const scopeDir = nodePath.join(nm, name);
+      const scopeDir = fullPath;
       let children = [];
       try {
         children = nodeFs.readdirSync(scopeDir, { withFileTypes: true });
@@ -223,15 +234,16 @@ export function scanForeignPresetSources(profileDir, options = {}) {
         continue;
       }
       for (const child of children) {
-        if (!child.isDirectory()) continue;
+        const childPath = nodePath.join(scopeDir, child.name);
+        if (!isDirectoryEntry(childPath, child)) continue;
         const full = `${name}/${child.name}`;
         if (skip.has(full) || skip.has(child.name)) continue;
-        scanPackage(full, nodePath.join(scopeDir, child.name));
+        scanPackage(full, childPath);
       }
       continue;
     }
     if (skip.has(name)) continue;
-    scanPackage(name, nodePath.join(nm, name));
+    scanPackage(name, fullPath);
   }
   return out;
 }

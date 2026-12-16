@@ -1,5 +1,5 @@
 {
- "total": 2214,
+ "total": 2219,
  "files": {
   "accept-newcode.test.mjs": 3,
   "action-cost.test.mjs": 6,
@@ -82,7 +82,7 @@
   "fold-protocol.test.mjs": 3,
   "fold-quality.test.mjs": 23,
   "fold-timeline.test.mjs": 6,
-  "foreign-presets.test.mjs": 13,
+  "foreign-presets.test.mjs": 15,
   "gap-coordinate-unit.test.mjs": 4,
   "gap-coordinate.test.mjs": 3,
   "gate.test.mjs": 5,
@@ -248,7 +248,7 @@
   "usability-by-age.test.mjs": 23,
   "usage-score.test.mjs": 19,
   "usage-shape.test.mjs": 11,
-  "user-patch-heal.test.mjs": 10,
+  "user-patch-heal.test.mjs": 11,
   "user-patch-shadow.test.mjs": 5,
   "user-route.test.mjs": 19,
   "verifier.test.mjs": 0,
@@ -257,8 +257,8 @@
   "weak-shell.test.mjs": 0,
   "weak-success.test.mjs": 22,
   "worldhash.test.mjs": 0,
-  "ws-install.test.mjs": 20,
-  "session-rehydrate.test.mjs": 10
+  "ws-install.test.mjs": 21,
+  "session-rehydrate.test.mjs": 11
  },
  "passed": 2608,
  "passedAt": "2026-12-01T05:53:17.155Z"

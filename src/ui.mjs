@@ -1489,12 +1489,13 @@ let homePatchHealScheduled = false;
  * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里只抓**同一行**的标量值，
  * 抓不到就当关闭 —— 语义与引擎侧 `resolveChess` 一致（只认字符串、trim、空串=关）。
  */
-const FOREIGN_PRESETS_RE = /^\s*foreignPresets:\s*['"]?([^'"\n#]*?)['"]?\s*$/m;
+const FOREIGN_PRESETS_RE = /^\s*foreignPresets:\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#'"\r\n]*?))\s*(?:#.*)?$/m;
 
-/** 从任一 patch/preset 文本抓 `foreignPresets` 标量（抓不到返回 null）。 */
+/** 从任一 patch/preset 文本抓 `foreignPresets` 标量（抓不到返回 null；引号外的行尾注释不算值）。 */
 function matchForeignPresetsSpec(text) {
   const m = FOREIGN_PRESETS_RE.exec(String(text ?? ""));
-  return m === null ? null : m[1].trim();
+  if (m === null) return null;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim();
 }
 
 export function readForeignPresetsSpec(home, profile = "desktop") {
@@ -1538,7 +1539,7 @@ export function planForeignRows(home, profile = "desktop") {
   return { spec, rows, unknown, skipped };
 }
 
-function scheduleHomePatchHeal(ctx) {
+export function scheduleHomePatchHeal(ctx) {
   if (homePatchHealScheduled) return;
   homePatchHealScheduled = true;
   if (String(process.env.DSH_GOKIFU_NO_HEAL ?? "") === "1") return;
@@ -1571,7 +1572,15 @@ function scheduleHomePatchHeal(ctx) {
     pending = false;
   }
   process.once("exit", () => {
-    const result = healHomePatch({ home, profile, foreignRows });
+    // 运行期用户可能改过 `foreignPresets`：退出写盘前按**当前**配置重算覆盖行，
+    // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净。
+    let exitForeignRows = foreignRows;
+    try {
+      exitForeignRows = planForeignRows(home, profile).rows;
+    } catch {
+      /* 读不到当前配置时退回启动时计划，至少不丢已有覆盖 */
+    }
+    const result = healHomePatch({ home, profile, foreignRows: exitForeignRows });
     if (result.wrote) {
       try {
         process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）

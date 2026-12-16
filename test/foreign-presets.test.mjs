@@ -11,6 +11,8 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import nodeOs from "node:os";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   extractPresetBlocks,
@@ -152,7 +154,10 @@ tests["F8 扫描真的看 presets/ 子目录（dsh-ops 那种布局），并跳�
     const found = scanForeignPresetSources(profile);
     const ids = found.map((s) => s.id).sort();
     t.eq(ids, ["preset-hub", "preset-ops-ptc"], "只收第三方且带原生压缩的（官方与本包都排除）");
-    t.eq(found.find((s) => s.id === "preset-ops-ptc")?.pkg, "dsh-ops", "记下来源包（doctor 要用）");
+    const ops = found.find((s) => s.id === "preset-ops-ptc");
+    t.eq(ops?.pkg, "dsh-ops", "记下来源包（doctor 要用）");
+    t.eq(ops?.indent, 4, "扫描结果必须保留块缩进（否则回到顶层时不会 dedent）");
+    t.ok(buildOverrideRow(ops)?.text.startsWith("- id: preset-ops-ptc"), "扫描出的嵌套块生成的覆盖行必须是顶层");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -205,7 +210,7 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
     // 用户层 patch：这就是用户手写 foreignPresets 最常落的位置（doctor 的「用户层遮蔽」说的就是它）
     nodeFs.writeFileSync(
       nodePath.join(profileDir, "cordis.patch.yml"),
-      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: \"all\"", ""].join("\n"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: \"all\" # 行尾注释示例", ""].join("\n"),
       "utf8",
     );
     // 第三方包：preset 藏在 presets/ 子目录里
@@ -213,12 +218,21 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
     nodeFs.mkdirSync(opsDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
 
-    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "从用户层 patch 读到配置（不是只扫 bundle）");
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "从用户层 patch 读到配置（引号外的行尾注释不入值）");
     const plan = ui.planForeignRows(root, "desktop");
     t.eq(plan.spec, "all", "spec 透出");
     t.eq(plan.rows.length, 1, "扫到并接管了 ops-ptc");
     t.eq(plan.rows[0].id, "preset-ops-ptc", "id 保持");
+    t.ok(plan.rows[0].text.startsWith("- id: preset-ops-ptc"), "嵌套 preset 覆盖行必须 dedent 成顶层");
     t.ok(plan.rows[0].text.includes("dsh-gokifu-compact/engine"), "换成了本引擎");
+
+    // 无引号值 + 行尾注释也要只抓配置值
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "cordis.patch.yml"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: all # 保留模板注释", ""].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "无引号标量带注释也只读配置值");
 
     // 关掉时一条都不产出（默认路径零 IO 增量，也绝不越权）
     nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), "- id: x\n  config: {}\n", "utf8");
@@ -242,6 +256,81 @@ tests["F13 scoped 包也要扫到（@scope/name）：漏这一层等于所有 @s
     t.eq(found.length, 1, "scoped 包里的 preset 也要被扫到");
     t.eq(found[0].pkg, "@someone/dsh-design-studio", "pkg 要带 scope 前缀（doctor 展示用）");
     t.eq(found[0].id, "preset-ops-ptc", "id 正常抽出来");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F14 node_modules 里的符号链接包目录（link: 安装）也要扫描，失效链接跳过"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-link-"));
+  try {
+    const profile = nodePath.join(root, "desktop");
+    const nm = nodePath.join(profile, "node_modules");
+    nodeFs.mkdirSync(nm, { recursive: true });
+    const writePkg = (dir, rel, text) => {
+      nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dir, rel)), { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, rel), text, "utf8");
+    };
+    const linkedOps = nodePath.join(root, "linked-packages", "dsh-ops");
+    writePkg(linkedOps, nodePath.join("presets", "ops-ptc.patch.yml"), OPS_PATCH);
+    const linkedScoped = nodePath.join(root, "linked-packages", "@someone", "dsh-design-studio");
+    writePkg(linkedScoped, "cordis.patch.yml", OPS_PATCH);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    nodeFs.symlinkSync(linkedOps, nodePath.join(nm, "dsh-ops"), linkType);
+    nodeFs.mkdirSync(nodePath.join(nm, "@someone"), { recursive: true });
+    nodeFs.symlinkSync(linkedScoped, nodePath.join(nm, "@someone", "dsh-design-studio"), linkType);
+    try {
+      nodeFs.symlinkSync(nodePath.join(root, "does-not-exist"), nodePath.join(nm, "dsh-broken"), linkType);
+    } catch {
+      /* Windows 某些环境不能建失效链接；不影响主断言 */
+    }
+    const found = scanForeignPresetSources(profile);
+    const pkgs = found.map((s) => s.pkg).sort();
+    t.eq(pkgs, ["@someone/dsh-design-studio", "dsh-ops"], "普通包与 scoped 包的符号链接目录都要扫到，失效链接跳过");
+    t.eq(found.find((s) => s.pkg === "dsh-ops")?.indent, 4, "符号链接包里的嵌套缩进也保留");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F15 退出自愈按当前配置重算：运行期关掉 foreignPresets 会清掉旧托管段"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-exit-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    const opsDir = nodePath.join(profileDir, "node_modules", "dsh-ops", "presets");
+    nodeFs.mkdirSync(opsDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    const profilePatchFile = nodePath.join(profileDir, "cordis.patch.yml");
+    nodeFs.writeFileSync(
+      profilePatchFile,
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: \"all\"", ""].join("\n"),
+      "utf8",
+    );
+    const row = buildOverrideRow(extractPresetBlocks(OPS_PATCH)[0]);
+    const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatchFile, planHomePatch("", "", { foreignRows: [row] }).next, "utf8");
+    const uiPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "ui.mjs");
+    const runner = nodePath.join(root, "run-heal.mjs");
+    nodeFs.writeFileSync(
+      runner,
+      [
+        `import nodeFs from "node:fs";`,
+        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
+        `ui.scheduleHomePatchHeal({ logger: { info() {} } });`,
+        `nodeFs.writeFileSync(${JSON.stringify(profilePatchFile)}, "- id: gokifu-compact\\n  name: 'dsh-gokifu-compact/engine'\\n  config: {}\\n", "utf8");`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const child = spawnSync(process.execPath, [runner], {
+      env: { ...process.env, DSH_HOME: home, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "" },
+      encoding: "utf8",
+    });
+    t.eq(child.status, 0, `子进程应正常退出：${child.stderr ?? ""}`);
+    const after = nodeFs.readFileSync(homePatchFile, "utf8");
+    t.ok(!after.includes(FOREIGN_MARKER), "关闭配置后退出必须清掉外来覆盖子段");
+    t.ok(!after.includes("preset-ops-ptc"), "旧覆盖行不许残留（否则关了还生效）");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

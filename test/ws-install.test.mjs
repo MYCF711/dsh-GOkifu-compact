@@ -868,6 +868,37 @@ tests["F1-4 缺 engines.dsh / engines 与 peer 口径不一致 → 各自红（�
   t.ok(bad.enginesProblems.some((line) => line.includes("口径不一致")), bad.enginesProblems.join("；"));
 };
 
+tests["F1-4b 范围交集语义：caret/精确版不覆盖已有边界，<= 不放松排他上界，排他下界与同形 peer 自洽"] = (t) => {
+  t.eq(satisfies("0.2.1", ">=0.3.0 ^0.2.0"), false, "caret 下界不能覆盖更紧的 >=0.3.0");
+  t.eq(satisfies("0.4.0", "<0.3.0 =0.4.0"), false, "精确版不能覆盖更紧的 <0.3.0");
+  t.eq(satisfies("0.2.1", "^0.2.0"), true, "单独 caret 语义不变");
+  t.eq(satisfies("0.4.0", "=0.4.0"), true, "单独精确版语义不变");
+  t.eq(satisfies("0.3.0", ">=0.2.0 <0.3.0 <=0.3.0"), false, "<= 与已有 < 同界时必须保留排他限制");
+  t.eq(satisfies("0.3.0", ">=0.2.0 <=0.3.0"), true, "单独 <= 仍接受相等上界");
+
+  const exclusiveRange = ">0.2.0 <0.3.0";
+  const peersExclusive = Object.fromEntries(DSH_PEERS.map((name) => [name, exclusiveRange]));
+  const exclusiveOk = evaluateManifest(
+    manifestFixture({
+      engines: { node: ">=20", dsh: exclusiveRange },
+      peerDependencies: { ...manifestFixture().peerDependencies, ...peersExclusive },
+    }),
+    { hostVersion: "0.2.1" },
+  );
+  t.eq(exclusiveOk.ok, true, `同样排他范围不该误报口径不一致：${JSON.stringify(exclusiveOk.enginesProblems)}`);
+
+  const inclusiveRange = ">=0.2.0 <0.3.0";
+  const peersInclusive = Object.fromEntries(DSH_PEERS.map((name) => [name, inclusiveRange]));
+  const inclusiveOk = evaluateManifest(
+    manifestFixture({
+      engines: { node: ">=20", dsh: inclusiveRange },
+      peerDependencies: { ...manifestFixture().peerDependencies, ...peersInclusive },
+    }),
+    { hostVersion: "0.2.1" },
+  );
+  t.eq(inclusiveOk.ok, true, `同样包含范围应通过：${JSON.stringify(inclusiveOk.enginesProblems)}`);
+};
+
 tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.1-rc.5 下 20/20 全绿，改回精确钉死即转红"] = (t) => {
   const fixture = makeHealthyHome("f1-5");
   try {
@@ -922,6 +953,10 @@ tests["TGZ-1 file:…tgz 本地 tarball 规格：目标是个 .tgz 文件也是�
     const resolveCheck = named(r, "依赖规格解析后目标存在");
     t.ok(resolveCheck?.ok === true, `verify-install 的解析检查必须绿：${resolveCheck?.detail}`);
     t.includes(resolveCheck.detail, "tarball", "详情要说清是本地 tarball");
+    const packageCheck = named(r, "解析到的包名是本包");
+    t.ok(packageCheck?.ok === true, "tarball 包名检查必须绿");
+    t.includes(packageCheck.detail, PKG, "健康 tarball 的包名详情要显示真实包名");
+    t.ok(!packageCheck.detail.includes("包名读不出"), "健康 tarball 不该显示包名读不出");
 
     // 负例：普通文件（不是 .tgz）仍按「解析到的不是目录」判红 —— 不放水
     const plain = nodePath.join(home, "packages", "不是包.txt");
@@ -931,6 +966,24 @@ tests["TGZ-1 file:…tgz 本地 tarball 规格：目标是个 .tgz 文件也是�
     const bad = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
     t.eq(bad.checks.specResolves, false, "非 .tgz 的普通文件仍不可解析");
     t.includes(bad.failure, "解析到的不是目录");
+
+    // 负例：`link:` 指向 .tgz 是目录规格，不许按 file: tarball 放行
+    pkg.dependencies[PKG] = `link:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    const linkSpec = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(linkSpec.spec.target.isTarball, false, "link: 指向 .tgz 不能认成 tarball");
+    t.eq(linkSpec.checks.specResolves, false, "link: 必须指向目录，普通文件应判红");
+    t.includes(linkSpec.failure, "解析到的不是目录");
+
+    // 失败诊断：tarball 解包目录里包名读不出时，应报解包目录而不是 .tgz 文件路径
+    pkg.dependencies[PKG] = `file:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    nodeFs.rmSync(nodePath.join(nm, "package.json"));
+    const noName = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(noName.checks.packageMatches, false, "缺 package.json 读不出包名应判红");
+    t.includes(noName.failure, "解包目录", "诊断要指向 tarball 解包目录");
+    t.includes(noName.failure, nm, "诊断路径应是 node_modules 里的解包目录");
+    t.ok(!noName.failure.includes(".tgz"), "tarball 包名失败不能把 .tgz 文件当目录报告");
   } finally {
     fixture.cleanup();
   }

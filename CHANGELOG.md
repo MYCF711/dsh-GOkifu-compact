@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C714 | CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集 |
 | C713 | 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛 |
 | C712 | 接管旧会话时从本地完整会话记录回放并编入棋谱 |
 | C711 | `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字） |
@@ -647,6 +648,20 @@
 # 更新记录
 
 ## 未发布
+
+### C714 · CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集
+
+**逐条处理 fork PR #2 的 CodeRabbit 审查意见（4 Major / 8 Minor / 1 Nitpick），不做静默忽略。**
+
+- **回放状态哈希（Major）**：`#replayHistoryIntoGraph` 的 `worldHashOf` 从纯路径集合改为「回放序号 + 触碰集合」合成哈希，零 stat 且每个 `step/end` 状态不同 —— 两轮修改同一文件不再被 `stateIndex` 合并而丢掉第二个节点的 `seq`/`goal`；历史回放期保守禁用状态置换。
+- **第三方 preset 扫描（Major）**：`scanForeignPresetSources` 保留 `block.indent`，嵌套块生成覆盖行时正确 dedent 为顶层；`node_modules` 普通包与 `@scope` 子包都跟随指向目录的符号链接（`link:` 安装），失效链接跳过。
+- **`foreignPresets` 行尾注释（Major）**：`FOREIGN_PRESETS_RE` 支持引号外 `#` 注释，带注释的发布说明示例/模板只捕获配置值。
+- **doctor C94 生效判断（Minor）**：结合机器级 `cordis.patch.yml` 中已换成 `dsh-gokifu-compact/engine` 的 preset 块；已接管的不再误报仍走原生压缩，只对真正未接管的 warn。
+- **tarball 规格与诊断（Minor）**：`inspectSpec` 仅对 `file:` 识别 tarball（`link:x.tgz` 仍按目录判红）；tarball 包名读不出时诊断指向 `node_modules/<pkg>` 解包目录；`inspectProfileInstall` 补返回 `specPackageName`，健康 tarball 不再显示「包名读不出」。
+- **home 层自愈（Minor）**：缺失 profile patch 不再直接早退（按空文本计算，让只写在 bundle preset 里的 `foreignPresets` 能落盘；无待写内容仍不造文件）；退出钩子在写盘前按当前配置重算 `planForeignRows`，运行期关闭开关也会清掉旧覆盖段并已在测试中复核。
+- **semver 范围判定（Minor）**：`parseRange` 对 caret/精确版与既有上下界取交集、`<=` 与同界排他上界保留排他；新增 `rangeLowerBoundInfo`，`evaluateManifest` 按排他/包含下界正确比较 `engines.dsh` 与 peer 口径。
+- **审查配置（Nitpick）**：审查分支 `.coderabbit.yaml` 移除 `!lib/**`，保留公开入口 `lib/client.js` 的后续审查。
+- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）并补缩进/行尾注释断言；`doctor-cli` 加已接管场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集与 tarball 诊断断言；基线总数 2214→2219，`session-rehydrate` 10→11、`foreign-presets` 13→15、`user-patch-heal` 10→11、`ws-install` 20→21。
 
 ### C713 · 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛
 

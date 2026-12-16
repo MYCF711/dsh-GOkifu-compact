@@ -134,6 +134,35 @@ export function parseRange(range) {
     if (parts.length === 0) return null;
     const bounds = { comparators: [], lower: null, lowerInclusive: true, upper: null, upperInclusive: false };
     const push = (op, version) => bounds.comparators.push({ op, version });
+    // 并列比较子取交集：更紧的边界赢；同版本时两侧都要求包含才包含（任一侧排他就保留排他）。
+    const tightenLower = (version, inclusive) => {
+      if (bounds.lower === null) {
+        bounds.lower = version;
+        bounds.lowerInclusive = inclusive;
+        return;
+      }
+      const c = compareVersion(version, bounds.lower);
+      if (c > 0) {
+        bounds.lower = version;
+        bounds.lowerInclusive = inclusive;
+      } else if (c === 0) {
+        bounds.lowerInclusive = bounds.lowerInclusive && inclusive;
+      }
+    };
+    const tightenUpper = (version, inclusive) => {
+      if (bounds.upper === null) {
+        bounds.upper = version;
+        bounds.upperInclusive = inclusive;
+        return;
+      }
+      const c = compareVersion(version, bounds.upper);
+      if (c < 0) {
+        bounds.upper = version;
+        bounds.upperInclusive = inclusive;
+      } else if (c === 0) {
+        bounds.upperInclusive = bounds.upperInclusive && inclusive;
+      }
+    };
     for (const term of parts) {
       const caret = /^\^(.+)$/.exec(term);
       if (caret !== null) {
@@ -150,8 +179,8 @@ export function parseRange(range) {
               : `0.0.${base.patch + 1}-0`;
         push(">=", lower);
         push("<", upper);
-        bounds.lower = lower;
-        bounds.upper = upper;
+        tightenLower(lower, true);
+        tightenUpper(upper, false);
         continue;
       }
       const m = /^(>=|<=|>|<|=)?\s*(.+)$/.exec(term);
@@ -161,30 +190,16 @@ export function parseRange(range) {
       if (parseVersion(ver) === null) return null;
       push(op, ver);
       if (op === "=") {
-        bounds.lower = ver;
-        bounds.lowerInclusive = true;
-        bounds.upper = ver;
-        bounds.upperInclusive = true;
+        tightenLower(ver, true);
+        tightenUpper(ver, true);
       } else if (op === ">=") {
-        if (bounds.lower === null || compareVersion(ver, bounds.lower) > 0) {
-          bounds.lower = ver;
-          bounds.lowerInclusive = true;
-        }
+        tightenLower(ver, true);
       } else if (op === ">") {
-        if (bounds.lower === null || compareVersion(ver, bounds.lower) >= 0) {
-          bounds.lower = ver;
-          bounds.lowerInclusive = false;
-        }
+        tightenLower(ver, false);
       } else if (op === "<") {
-        if (bounds.upper === null || compareVersion(ver, bounds.upper) < 0) {
-          bounds.upper = ver;
-          bounds.upperInclusive = false;
-        }
+        tightenUpper(ver, false);
       } else if (op === "<=") {
-        if (bounds.upper === null || compareVersion(ver, bounds.upper) <= 0) {
-          bounds.upper = ver;
-          bounds.upperInclusive = true;
-        }
+        tightenUpper(ver, true);
       }
     }
     out.push(bounds);
@@ -253,18 +268,45 @@ export function satisfies(version, range, options = {}) {
 }
 
 /**
- * 范围里能取到的最低版本（`^1.2.3` → `1.2.3`；精确版原样；union 取各段下界的最小值）。
- * @returns {string|null} 不认识的写法、或某段压根没有下界（如 `<0.4.0`）时返回 null
+ * 范围下界及其包含性（`^1.2.3` → `{version:"1.2.3", inclusive:true}`；
+ * `>0.2.0 <0.3.0` → `{version:"0.2.0", inclusive:false}`）。
+ * union 取各段下界的最小值；同版本时只要有一段包含就当包含。
+ * @returns {{version:string, inclusive:boolean}|null} 不认识的写法、或某段无下界时返回 null
  */
-export function rangeLowerBound(range) {
+export function rangeLowerBoundInfo(range) {
   const ranges = parseRange(range);
   if (ranges === null || ranges.length === 0) return null;
   let min = null;
-  for (const { lower } of ranges) {
+  for (const { lower, lowerInclusive } of ranges) {
     if (lower === null) return null;
-    if (min === null || compareVersion(lower, min) < 0) min = lower;
+    if (min === null || compareVersion(lower, min.version) < 0) {
+      min = { version: lower, inclusive: lowerInclusive };
+    } else if (compareVersion(lower, min.version) === 0) {
+      min.inclusive = min.inclusive || lowerInclusive;
+    }
   }
   return min;
+}
+
+/**
+ * 范围里能取到的最低版本（`^1.2.3` → `1.2.3`；精确版原样；union 取各段下界的最小值）。
+ * 需要知道下界是否排他时用 `rangeLowerBoundInfo`。
+ * @returns {string|null} 不认识的写法、或某段压根没有下界（如 `<0.4.0`）时返回 null
+ */
+export function rangeLowerBound(range) {
+  return rangeLowerBoundInfo(range)?.version ?? null;
+}
+
+/** 下界边界本身是否被某个范围接纳（排他下界按「紧邻其上的版本」检查）。 */
+function lowerBoundAcceptedByRange(lowerBound, range) {
+  if (lowerBound.inclusive) return satisfies(lowerBound.version, range);
+  const ranges = parseRange(range);
+  if (ranges === null) return false;
+  return ranges.some((clause) => {
+    const lowerOk = clause.lower === null || compareVersion(clause.lower, lowerBound.version) <= 0;
+    const upperOk = clause.upper === null || compareVersion(clause.upper, lowerBound.version) > 0;
+    return lowerOk && upperOk;
+  });
 }
 
 /**
@@ -330,14 +372,16 @@ export function evaluateManifest(manifest, options = {}) {
   const engineRange = typeof engines.dsh === "string" ? engines.dsh.trim() : "";
   if (engineRange === "") enginesProblems.push("缺 engines.dsh（宿主有声明就只按它判，缺了就只能靠 peer 一条条对）");
   else {
-    const lower = rangeLowerBound(engineRange);
+    const lower = rangeLowerBoundInfo(engineRange);
     if (lower === null) enginesProblems.push(`engines.dsh=${engineRange} 不是本判定支持的范围写法`);
-    else
+    else {
+      const lowerLabel = `${lower.inclusive ? "" : ">"}${lower.version}`;
       for (const name of DSH_PEERS) {
         const range = peers[name];
-        if (typeof range !== "string" || rangeLowerBound(range) === null) continue;
-        if (!satisfies(lower, range)) enginesProblems.push(`engines.dsh 下界 ${lower} 不在 ${name}=${range} 内（两处闸门口径不一致）`);
+        if (typeof range !== "string" || rangeLowerBoundInfo(range) === null) continue;
+        if (!lowerBoundAcceptedByRange(lower, range)) enginesProblems.push(`engines.dsh 下界 ${lowerLabel} 不在 ${name}=${range} 内（两处闸门口径不一致）`);
       }
+    }
     if (hostVersion !== null && satisfies(hostVersion, engineRange) && !satisfies(hostVersion, engineRange, { includePrerelease: false })) {
       metadataWarnings.push(
         `engines.dsh 在标准 semver 下判 ${hostVersion} 不满足（缺 core 相同的比较子）。宿主闸用 includePrerelease 所以装得上，但声明面有洞`,

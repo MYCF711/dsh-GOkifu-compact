@@ -122,13 +122,27 @@ tests["H-7 healHomePatch 真写盘（临时 home）：首次写、二次幂等�
   }
 };
 
-tests["H-8 用户层不存在 ⇒ 不写（不凭空造 home patch）"] = (t) => {
+tests["H-8 用户层不存在且没有外来覆盖 ⇒ 不写（不凭空造 home patch）"] = (t) => {
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-empty-"));
   try {
     const result = healHomePatch({ home: root, profile: "desktop" });
-    t.eq(result.wrote, false, "没有用户层 patch 时不许写");
-    t.eq(result.reason, "no-profile-patch", `原因必须写清：${JSON.stringify(result)}`);
+    t.eq(result.wrote, false, "没有用户层 patch 且无外来覆盖时不许写");
+    t.eq(result.reason, "nothing-to-do", `原因必须写清：${JSON.stringify(result)}`);
     t.eq(nodeFs.existsSync(nodePath.join(root, "cordis.patch.yml")), false, "不许凭空创建 home patch");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-11 用户层不存在但配置了外来覆盖 ⇒ 仍写 home 层（foreignPresets 不只配在 profile patch）"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-foreign-"));
+  try {
+    const foreignRows = [{ id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc\n    plugins:\n      - id: gokifu-compact\n        name: dsh-gokifu-compact/engine" }];
+    const result = healHomePatch({ home: root, profile: "desktop", foreignRows });
+    t.eq(result.wrote, true, `缺 profile patch 时仍应写外来覆盖：${JSON.stringify(result)}`);
+    const text = nodeFs.readFileSync(nodePath.join(root, "cordis.patch.yml"), "utf8");
+    t.includes(text, "preset-ops-ptc", "覆盖行必须落盘");
+    t.includes(text, "dsh-gokifu-compact/engine", "引擎行必须落盘");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

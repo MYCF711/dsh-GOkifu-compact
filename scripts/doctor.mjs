@@ -49,7 +49,7 @@ import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
 import { planHomePatch } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { extractPresetBlocks, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
+import { extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -930,8 +930,21 @@ mark('节点文档一致');
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
   const pkgFile = nodePath.join(profileDir, "package.json");
-  const foreign = [];
+  const native = [];
+  const seen = new Set();
   let scanned = 0;
+  // 机器级 patch 是宿主最后应用的一层；其中已换成棋谱引擎的 preset 才是最终生效的后端。
+  const effectiveEngineIds = new Set();
+  const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+  if (nodeFs.existsSync(homePatchFile)) {
+    try {
+      for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
+        if (hasEngineCompaction(block.text)) effectiveEngineIds.add(block.id);
+      }
+    } catch {
+      /* 读不出机器级 patch 时按未接管处理 */
+    }
+  }
   if (nodeFs.existsSync(pkgFile)) {
     try {
       const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
@@ -953,7 +966,9 @@ mark('节点文档一致');
           for (const block of extractPresetBlocks(text)) {
             if (!hasNativeCompaction(block.text)) continue;
             const label = `${name}:${block.id}`;
-            if (!foreign.includes(label)) foreign.push(label);
+            if (seen.has(label)) continue;
+            seen.add(label);
+            native.push({ id: block.id, label });
           }
         }
       }
@@ -961,16 +976,20 @@ mark('节点文档一致');
       /* 读不出 profile 清单不影响其它检查 */
     }
   }
+  const overridden = native.filter((entry) => effectiveEngineIds.has(entry.id));
+  const foreign = native.filter((entry) => !effectiveEngineIds.has(entry.id)).map((entry) => entry.label);
   if (scanned === 0) {
     add("第三方 preset 的压缩后端（C94）", "ok", "未采集（profile 里没有其它带 bundle patch 的插件）");
   } else if (foreign.length > 0) {
+    const taken = overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
     add(
       "第三方 preset 的压缩后端（C94）",
       "warn",
-      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）`,
+      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）${taken}`,
     );
   } else {
-    add("第三方 preset 的压缩后端（C94）", "ok", `扫了 ${scanned} 个第三方 bundle patch，没有 preset 自带压缩后端`);
+    const taken = overridden.length > 0 ? `，其中 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
+    add("第三方 preset 的压缩后端（C94）", "ok", `扫了 ${scanned} 个第三方 bundle patch，没有未接管的原生压缩 preset${taken}`);
   }
 }
 

@@ -150,8 +150,8 @@ tests["R1 接管旧会话：首个事件触发从本地日志回放完整历史�
     t.eq(users[0].text, "旧会话第一问：把构建跑通", "历史原话逐字进图");
     t.eq(users[0].manual, true, "历史消息的 manual（rpcId）也一并恢复");
     t.eq(users[1].seq, 6, "第二条历史用户消息也在");
-    // 两轮的工具调用都没改动文件系统 ⇒ 状态哈希相同 ⇒ 第二次 step/end 命中置换（复用同一个状态节点）
-    t.eq(agents.map((n) => n.seq).join(","), "5", "step/end 的状态节点（同状态置换命中，只建一个）");
+    // 回放期保守禁用状态置换：两次 step/end 各自建状态节点，不靠路径集合误合并
+    t.eq(agents.map((n) => n.seq).join(","), "5,9", "两个 step/end 各自保留状态节点");
     t.eq(Object.keys(g.edges).length, 2, "两条 tool-call 边都回放出来");
     const edges = Object.values(g.edges);
     t.eq(edges.map((e) => e.evidence?.start).sort((a, b) => a - b).join(","), "3,7", "边的证据起点 = 原事件 seq");
@@ -160,7 +160,7 @@ tests["R1 接管旧会话：首个事件触发从本地日志回放完整历史�
     const paths = sessionPaths(nodePath.join(home, "chess-context"), sid);
     t.ok(nodeFs.existsSync(paths.graphFile), "回放后 graph.json 已落盘");
     const disk = JSON.parse(nodeFs.readFileSync(paths.graphFile, "utf8"));
-    t.eq(disk.order.length, 3, "基线里是回放出的 3 个节点（当前触发事件还没进这份基线）");
+    t.eq(disk.order.length, 4, "基线里是回放出的 4 个节点（2 用户 + 2 状态；当前触发事件还没进这份基线）");
     t.ok(
       infos.some((m) => m.includes("接管旧会话") && m.includes("回放") && m.includes("10 条")),
       `要打一行接管回放日志（回放全部 10 条历史事件）：${JSON.stringify(infos.filter((m) => m.includes("接管")))}`,
@@ -257,7 +257,7 @@ tests["R5 pre-step 路径也补历史：没有 session/event 时在注入前把�
     const users = nodeList(g).filter((n) => n.kind === "user");
     const agents = nodeList(g).filter((n) => n.kind === "agent");
     t.eq(users.map((n) => n.seq).join(","), "2,6", "两条历史用户消息已进棋谱");
-    t.eq(agents.length, 1, "历史状态节点也补齐（同状态置换命中，只建一个）");
+    t.eq(agents.length, 2, "历史状态节点各自补齐（回放期不做状态置换）");
     t.eq(Object.keys(g.edges).length, 2, "两条历史边也在");
     clearFlushTimers(engine);
   });
@@ -367,5 +367,62 @@ tests["R10 日志索引：按会话目录名精确建表，候选名去重且前
     t.eq(sessionDirNameKeys("abc").join(","), "abc,session-abc", "无前缀 id 的两代候选");
     t.eq(sessionDirNameKeys("session-abc").join(","), "session-abc,abc", "带前缀 id 也会试裸名且去重");
     t.eq(sessionDirNameKeys("").length, 0, "空 id 不给候选");
+  });
+};
+
+tests["R11 回放两轮修改同一文件：路径集合相同也不合并状态节点（不丢 seq/goal）"] = async (t) => {
+  await withHome("r11", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "same-file-two-turns";
+    const toolCall = (seq, id) => ({
+      type: "assistant/message",
+      seq,
+      data: {
+        message: {
+          id: `a-${id}`,
+          role: "assistant",
+          content: [
+            { type: "text", text: `写同一文件 ${id}` },
+            { type: "tool-call", id, name: "write", arguments: JSON.stringify({ file_path: "/tmp/same.js" }) },
+          ],
+        },
+      },
+    });
+    const toolResult = (seq, id) => ({
+      type: "tool/result",
+      seq,
+      data: {
+        message: {
+          id: `r-${id}`,
+          role: "tool",
+          toolCallId: id,
+          source: { kind: "tool", callId: id },
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+      },
+    });
+    const events = [
+      { seq: 1, type: "user/message", data: { id: "u1", role: "user", content: [{ type: "text", text: "第一轮" }], source: { kind: "prompt", rpcId: "r1" } } },
+      toolCall(2, "c1"),
+      toolResult(3, "c1"),
+      { seq: 4, type: "step/end", data: { turn: 1, step: 1 } },
+      { seq: 5, type: "user/message", data: { id: "u5", role: "user", content: [{ type: "text", text: "第二轮" }], source: { kind: "prompt", rpcId: "r5" } } },
+      toolCall(6, "c2"),
+      toolResult(7, "c2"),
+      { seq: 8, type: "step/end", data: { turn: 2, step: 1 } },
+    ];
+    writeLog(home, sid, events);
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctx.emitRaw("session/event", sessionStub(sid, 9), userMessageEvent(9, "接管后"));
+    const g = engine.graphs.get(sid);
+    const agents = nodeList(g).filter((n) => n.kind === "agent");
+    t.eq(agents.map((n) => n.seq).join(","), "4,8", "两轮各自保留自己的状态节点");
+    t.eq(new Set(agents.map((n) => n.worldHash)).size, 2, "同路径集合也必须得到不同状态哈希");
+    t.ok(agents.every((n) => n.worldHash !== "pending"), "合成哈希不能留 pending（否则下次 fold 会全部合并）");
+    t.eq(agents.map((n) => n.goal).join("|").includes("写同一文件 c1"), true, "第一轮 goal 保留");
+    t.eq(agents.map((n) => n.goal).join("|").includes("写同一文件 c2"), true, "第二轮 goal 保留");
+    clearFlushTimers(engine);
   });
 };

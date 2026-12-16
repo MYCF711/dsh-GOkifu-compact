@@ -774,14 +774,21 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
 
   /**
    * 把一批历史事件按 seq 顺序喂给 observeEvent。只吃 `seq < cutoff`；返回 `false` 时调用方应停止供给。
-   * 回放期把 `worldHashOf` 临时换成「触碰集合哈希」：真实 `hash()` 每个 step/end 要 stat 最多 200 个
-   * 文件，旧会话两三千个 step/end 就是几十万次 stat，同步卡住事件循环好几秒；集合哈希确定性、零 IO。
+   * 回放期真实 `hash()` 每个 step/end 要 stat 最多 200 个文件，旧会话两三千个 step/end 就是几十万次
+   * stat，同步卡住事件循环好几秒。这里用**回放序号 + 触碰集合**的合成哈希：零 IO，且每个 step/end
+   * 都不同 —— 不靠路径集合判状态等价（同一文件被两轮修改时路径集合相同，会错误合并节点、丢掉
+   * 第二个状态节点的 seq/goal）。历史回放期间保守禁用状态置换，代价只是多保留几个节点。
    */
   #replayHistoryIntoGraph(g, st, cutoff, feed) {
     let replayed = 0;
     let changed = 0;
+    let replayedStates = 0;
     const realWorldHashOf = st.worldHashOf;
-    st.worldHashOf = () => hashSet(Array.isArray(st.touched) ? st.touched : []);
+    st.worldHashOf = () => {
+      replayedStates += 1;
+      const touched = Array.isArray(st.touched) ? st.touched : [];
+      return hashSet(["replay-state", String(replayedStates), ...touched]);
+    };
     const take = (event) => {
       if (event === null || typeof event !== "object") return undefined;
       // 文件头 `{type:"session",version,id…}` 没有 seq：不是事件，跳过。

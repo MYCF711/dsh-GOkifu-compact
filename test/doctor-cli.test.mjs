@@ -26,8 +26,9 @@ const REPO = nodePath.join(HERE, "..");
 export const tests = {};
 
 /** 造最小 home；`mutate(graph)` 可在落盘前改图。 */
-function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, foreignPatches = null, uiRoute = null } = {}) {
+function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, foreignPatches = null, uiRoute = null, homePatch = null } = {}) {
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-doctor-"));
+  if (homePatch !== null) nodeFs.writeFileSync(nodePath.join(root, "cordis.patch.yml"), homePatch, "utf8");
   const dir = nodePath.join(root, "chess-context", "sessions", "session-doctor-1");
   nodeFs.mkdirSync(dir, { recursive: true });
   const g = createGraph({ sessionId: "session-doctor-1" });
@@ -359,6 +360,28 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
     t.includes(row.detail, "dsh-ops:preset-design", "要点名到包:preset");
   } finally {
     nodeFs.rmSync(homeSub, { recursive: true, force: true });
+  }
+
+  // 机器级 patch 已把该 preset 接管成棋谱引擎 ⇒ 最终生效后端是棋谱，不再误报 warn
+  const takenOver = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    plugins:",
+      "      - id: gokifu-compact",
+      "        name: dsh-gokifu-compact/engine",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(takenOver).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "ok", `已由机器级 patch 接管就不该再 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "已由机器级 patch 接管", "结论里要说明已接管");
+    t.ok(!row.detail.includes("仍用 compaction-basic"), "不许再把已接管的 preset 说成仍用原生压缩");
+  } finally {
+    nodeFs.rmSync(takenOver, { recursive: true, force: true });
   }
 
   // 没有第三方 bundle ⇒ 「未采集」ok（不是失败）

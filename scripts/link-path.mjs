@@ -179,7 +179,8 @@ export function inspectSpec(spec, baseDir) {
       //   pnpm 把 tarball 解进 `node_modules/<pkg>/`（真目录，不在 profile 外）。旧判据要求
       //   「目标必须是目录」⇒ 把每个用 tgz 装的人都报成「依赖解析到的不是目录」（doctor 唯一红字）。
       //   这里认成「包文件」，其余判据（包名 / 指向一致性）改看 node_modules 那一侧。
-      isTarball = st.isFile() && TARBALL_RE.test(real);
+      // 只有 `file:` 规格才会被 pnpm 当 tarball 解析；`link:` 永远要求目录。
+      isTarball = parsed.kind === "file" && st.isFile() && TARBALL_RE.test(real);
     } catch {
       isDirectory = false;
       isTarball = false;
@@ -279,6 +280,7 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
     linked,
     linkedPackageName,
     linkedPackageNameHint,
+    specPackageName,
     specPackageNameHint,
     packageNameHint,
     linkedInsideProfile,
@@ -303,9 +305,9 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
       if (!packageMatches) {
         if (specPackageName !== null) return `解析到的包名是 ${specPackageName}，不是 ${pkgName}`;
         const hint = packageNameHint ?? "原因未知";
-        return local
-          ? `目标目录 ${spec.target.realPath ?? spec.path ?? "(未知)"} 里的 package.json 读不出包名：${hint}`
-          : `profile/node_modules 里的 ${pkgName} 读不出包名：${hint}`;
+        if (!local) return `profile/node_modules 里的 ${pkgName} 读不出包名：${hint}`;
+        if (specIsTarball) return `本地 tarball 解包目录 ${linkedPath} 里的 package.json 读不出包名：${hint}`;
+        return `目标目录 ${spec.target.realPath ?? spec.path ?? "(未知)"} 里的 package.json 读不出包名：${hint}`;
       }
       if (!linkConsistent) {
         return `node_modules 实际指向 ${linked.realPath ?? "(断链)"}，与依赖规格 ${spec?.target?.realPath ?? declared} 不一致`;

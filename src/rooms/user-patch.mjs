@@ -158,8 +158,9 @@ export function healHomePatch({ home, profile = "desktop", now = Date.now(), for
     if (typeof home !== "string" || home === "") return { wrote: false, reason: "no-home" };
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    if (!nodeFs.existsSync(profilePatch)) return { wrote: false, reason: "no-profile-patch" };
-    const profileText = nodeFs.readFileSync(profilePatch, "utf8");
+    // 缺失用户层 patch 按空文本处理：`foreignPresets` 只配在 bundle 的 cordis.patch.yml 时，
+    // profile 下可能根本没有这个文件；此时仍要允许 home 层托管段写入（否则开关永远不生效）。
+    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
     const plan = planHomePatch(profileText, homeText, { foreignRows });
     if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
