@@ -1,12 +1,12 @@
 {
-  "total": 2301,
+  "total": 2305,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
     "add-changelog.test.mjs": 4,
     "archive-flush-md.test.mjs": 3,
     "archive-fold-gap.test.mjs": 3,
-    "archive-fold.test.mjs": 8,
+    "archive-fold.test.mjs": 9,
     "archive-quadrant.test.mjs": 40,
     "archive-value.test.mjs": 15,
     "audit-duplicates.test.mjs": 4,
@@ -82,7 +82,7 @@
     "fold-protocol.test.mjs": 3,
     "fold-quality.test.mjs": 23,
     "fold-timeline.test.mjs": 6,
-    "foreign-presets.test.mjs": 29,
+    "foreign-presets.test.mjs": 30,
     "gap-coordinate-unit.test.mjs": 4,
     "gap-coordinate.test.mjs": 3,
     "gate.test.mjs": 5,
@@ -201,8 +201,8 @@
     "selfloop.test.mjs": 1,
     "session-activity.test.mjs": 2,
     "session-label.test.mjs": 4,
-    "session-log-layout.test.mjs": 9,
-    "session-rehydrate.test.mjs": 28,
+    "session-log-layout.test.mjs": 10,
+    "session-rehydrate.test.mjs": 29,
     "session-scan.test.mjs": 7,
     "slash-merge.test.mjs": 7,
     "small-window-oom.test.mjs": 1,
@@ -260,8 +260,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2685,
-  "passedAt": "2026-12-16T11:54:03.000Z",
+  "passed": 2689,
+  "passedAt": "2026-12-16T12:13:32.312Z",
   "skipped": 25,
   "failed": 6
 }

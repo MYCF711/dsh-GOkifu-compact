@@ -990,6 +990,51 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     };
     try {
       feed(take);
+      if (preserveCursor) {
+        // 重试补历史前，当前流已经按“历史缺失”的游标落过账（如首个事件是工具调用，边 from 为空）。
+        // 历史补回后，按已补全节点重接所有 cutoff 之后的调用边，并把仍停在历史里的当前游标推进到
+        // 最新历史节点；当前流已有的节点（seq >= cutoff）更晚，优先保留，不倒退当前步骤游标。
+        const nodesBySeq = Object.values(g.nodes ?? {})
+          .filter((node) => node && Number.isFinite(Number(node.seq)))
+          .sort((a, b) => Number(a.seq) - Number(b.seq));
+        for (const [edgeId, edge] of Object.entries(g.edges ?? {})) {
+          const start = Number(edge?.evidence?.start);
+          if (!edge || !Number.isFinite(start) || start < cutoff) continue;
+          let expectedFrom = null;
+          for (const node of nodesBySeq) {
+            if (Number(node.seq) >= start) break;
+            expectedFrom = node.id;
+          }
+          const currentFrom = edge.from ?? null;
+          if (currentFrom !== expectedFrom) {
+            edge.from = expectedFrom;
+            markEdgeDirty(g, edgeId);
+            changed += 1;
+          }
+        }
+        const latestBefore = (boundary) => {
+          let latest = null;
+          for (const node of nodesBySeq) {
+            if (Number(node.seq) >= boundary) break;
+            latest = node;
+          }
+          return latest;
+        };
+        const currentCursorSeq = Number(g.nodes?.[st.lastNodeId]?.seq);
+        if (!st.lastNodeId || !Number.isFinite(currentCursorSeq) || currentCursorSeq < cutoff) {
+          const latest = latestBefore(cutoff);
+          if (latest) st.lastNodeId = latest.id;
+        }
+        const currentUserSeq = Number(g.nodes?.[st.lastUserNodeId]?.seq);
+        if (!st.lastUserNodeId || !Number.isFinite(currentUserSeq) || currentUserSeq < cutoff) {
+          let latestUser = null;
+          for (const node of nodesBySeq) {
+            if (Number(node.seq) >= cutoff) break;
+            if (node.kind === "user") latestUser = node;
+          }
+          if (latestUser) st.lastUserNodeId = latestUser.id;
+        }
+      }
     } finally {
       if (!preserveCursor) st.worldHashOf = realWorldHashOf;
     }

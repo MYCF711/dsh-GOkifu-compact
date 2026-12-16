@@ -142,6 +142,23 @@ tests["S5 真帧边界：中间帧 magic 损坏/截断不丢后帧，badFrames �
   t.includes(trunc.text, "session/start", "截断帧之前的完整帧仍然解出");
 };
 
+tests["S5c zstd 帧头：Unused_bit 必须忽略，只有 Reserved_bit 才拒绝帧（RFC 8878）"] = (t) => {
+  const raw = nodeZlib.zstdCompressSync(Buffer.from(`${JSON.stringify(EVENTS[0])}\n`, "utf8"));
+  const unused = Buffer.from(raw);
+  unused[4] |= 0x10;
+  const ok = decodeMultiFrameZstd(unused);
+  t.eq(ok.frames, 1, "Unused_bit=1 的帧仍应按完整合法帧计入");
+  t.eq(ok.okFrames, 1, "Unused_bit=1 的帧必须能解码（解码器不解释该位）");
+  t.includes(ok.text, "session/start", "Unused_bit=1 帧里的内容正常解出");
+
+  const reserved = Buffer.from(raw);
+  reserved[4] |= 0x08;
+  const bad = decodeMultiFrameZstd(reserved);
+  t.eq(bad.okFrames, 0, "Reserved_bit=1 的帧必须拒绝");
+  t.ok(bad.badFrames >= 1, "保留位非零计入坏帧");
+  t.eq(bad.text.includes("session/start"), false, "保留位非零的帧不得被解压");
+};
+
 tests["S5b 合法可跳过帧不拆 UTF-8；损坏缺口重置 decoder 与行 carry（不拼假事件）"] = (t) => {
   const home = mkHome();
   const skippable = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);

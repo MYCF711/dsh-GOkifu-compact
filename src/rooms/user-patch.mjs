@@ -195,24 +195,22 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // 清单读取失败等无法重算授权时也保留已有托管段，由调用方报告原因并等待重试。
   const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
   const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
-  const foreignConflict = ownedByOtherProfile && requestedForeignRows.length > 0 ? existingOwner : null;
   // 所有被保留的外来行（其它 profile 的归属段，或清单读取失败/本 profile 保留旧授权）若与当前
   // 用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”这种后行整值覆盖前行的冲突计划；
-  // 保留归属段原样不删，直接阻断本次写入并暴露冲突原因与同 ID 集合。
+  // 保留归属段原样不删，只跳过冲突 ID 的自愈行（无关 ID 仍正常登记），并暴露冲突原因与同 ID 集合。
   const conflictingIds = keepExistingForeign
     ? existingForeignRows.filter((row) => userIds.has(row.id)).map((row) => row.id)
     : [];
-  if (conflictingIds.length > 0) {
-    return {
-      needed: false,
-      next: homePatchText ?? "",
-      ids: [],
-      foreignConflict: existingOwner ?? profile,
-      conflictingIds,
-    };
-  }
+  const conflictingIdSet = new Set(conflictingIds);
+  const effectiveRows = conflictingIdSet.size > 0 ? rows.filter((row) => !conflictingIdSet.has(row.id)) : rows;
+  const foreignConflict =
+    ownedByOtherProfile && requestedForeignRows.length > 0
+      ? existingOwner
+      : conflictingIds.length > 0
+        ? existingOwner ?? profile
+        : null;
   const base = stripManagedSection(homePatchText);
-  if (rows.length === 0 && foreignRows.length === 0) {
+  if (effectiveRows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
     // 这条同时管「用户层遮蔽恢复了」和「`foreignPresets` 被关掉」两种情况 ——
     // 关了还生效，比一开始没开更糟。
@@ -225,7 +223,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
   // 也必须先写段头，否则下一次计算剥不掉旧段 ⇒ 段会一层层叠上去（幂等破坏）。
-  const chunks = [MANAGED_MARKER, ...rows.map((row) => row.text)];
+  const chunks = [MANAGED_MARKER, ...effectiveRows.map((row) => row.text)];
   if (foreignRows.length > 0) {
     chunks.push(FOREIGN_MARKER, `${FOREIGN_OWNER_PREFIX}${foreignOwner}`, ...foreignRows.map((row) => row.text));
   }
@@ -234,8 +232,10 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // 文件为空或只有 `[]` 时，整份写成我们的 section（它本身就是合法的 YAML entry list）。
   const baseIsEmptyList = base.trim() === "" || base.trim() === "[]";
   const next = baseIsEmptyList ? section + LF : base + LF + LF + section + LF;
-  const ids = [...rows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  return { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict };
+  const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
+  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict };
+  if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
+  return plan;
 }
 
 

@@ -1042,3 +1042,48 @@ tests["F25 其它 profile 的归属请求被拒：无同 ID 冲突也返回 fore
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };
+
+tests["F26 归属同 ID 冲突只跳过该 ID：当前 profile 其它 preset 自愈仍写入"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-conflict-partial-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const webDir = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(nodePath.join(home, "profiles", "desktop"), { recursive: true });
+    nodeFs.mkdirSync(webDir, { recursive: true });
+    const opsRow = { id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" };
+    const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+    const initial = planHomePatch("", "", { foreignRows: [opsRow], profile: "desktop" }).next;
+    nodeFs.writeFileSync(homePatchFile, initial, "utf8");
+    const webPatch = [
+      "- id: preset-ops-ptc",
+      "  config:",
+      "    id: ops-ptc",
+      "    persona:",
+      "      instruction: web-custom",
+      "- id: preset-standard",
+      "  config:",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join("\n");
+    nodeFs.writeFileSync(nodePath.join(webDir, "cordis.patch.yml"), webPatch, "utf8");
+    const plan = planHomePatch(webPatch, initial, { profile: "web", foreignRows: [] });
+    t.eq(plan.needed, true, "无关 ID 的 preset-standard 仍应产生写入计划");
+    t.eq(plan.foreignConflict, "desktop", "暴露保留段归属");
+    t.eq((plan.conflictingIds ?? []).join(","), "preset-ops-ptc", "只报同 ID 冲突");
+    t.eq((plan.next.match(/^- id: preset-ops-ptc$/gm) ?? []).length, 1, "冲突 ID 不重复写自愈行");
+    t.includes(plan.next, "dsh-gokifu-compact/engine", "preset-standard 自愈行仍写入");
+    t.includes(plan.next, FOREIGN_OWNER_PREFIX + "desktop", "原归属段原样保留");
+    const healed = healHomePatch({ home, profile: "web", foreignRows: [], now: Date.now() });
+    t.eq(healed.wrote, true, "实际写盘不被单个同 ID 冲突阻断");
+    t.eq(healed.foreignConflict, "desktop", "仍报告归属冲突");
+    t.includes(healed.foreignNotice ?? "", "preset-ops-ptc", "报告冲突 ID");
+    const after = nodeFs.readFileSync(homePatchFile, "utf8");
+    t.includes(after, "dsh-gokifu-compact/engine", "磁盘写入了 preset-standard 的引擎覆盖");
+    t.includes(after, FOREIGN_OWNER_PREFIX + "desktop", "归属 desktop 的覆盖段未被替换");
+    t.eq((after.match(/^- id: preset-ops-ptc$/gm) ?? []).length, 1, "磁盘上同 ID 仍只有保留的一条");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

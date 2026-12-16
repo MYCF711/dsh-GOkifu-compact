@@ -1189,3 +1189,33 @@ tests["R28 扫描不完整不能当空历史；目录恢复可读后确认空历
     clearFlushTimers(engine);
   });
 };
+
+tests["R29 首个新事件是工具调用且历史缺失：重试补回历史后重接跨边界调用边并推进游标"] = async (t) => {
+  await withHome("r29", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "cross-boundary-tool-edge";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 12);
+    await ctx.emitRaw("session/event", session, noopToolCall(10, "c3"));
+    let g = engine.graphs.get(sid);
+    const edgeId = Object.keys(g.edges).find((id) => Number(g.edges[id]?.evidence?.start) === 10);
+    t.ok(edgeId !== undefined, "历史缺失时当前工具调用先建边");
+    t.eq(g.edges[edgeId].from, null, "无历史前驱时边 from 暂为空");
+    t.eq(engine.runtime.get(sid).lastNodeId, null, "当前事件流尚无节点游标");
+
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx.emitRaw("session/event", sessionStub(sid, 13), noopToolResult(11, "c3"));
+    g = engine.graphs.get(sid);
+    const st = engine.runtime.get(sid);
+    const agent9 = nodeList(g).find((n) => n.kind === "agent" && n.seq === 9);
+    t.ok(agent9 !== undefined, "补回历史末尾的 step/end 节点");
+    t.eq(g.edges[edgeId].from, agent9.id, "跨接管边界的工具调用边必须重接到补回的最后历史节点");
+    t.eq(g.edges[edgeId].result, "success", "当前工具结果仍正常结算该边");
+    t.eq(st.lastNodeId, agent9.id, "当前游标从空推进到最新历史节点，后续同步骤调用不再丢失前驱");
+    t.eq(g.historyPending, undefined, "补历史完成后清待补标记");
+    clearFlushTimers(engine);
+  });
+};

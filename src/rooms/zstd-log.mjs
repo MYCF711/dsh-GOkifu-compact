@@ -50,11 +50,11 @@ function zstdFrameEnd(b, start) {
   cur += 1;
   const fcsFlag = (fhd >>> 6) & 3;
   const singleSegment = (fhd >>> 5) & 1;
-  const unusedBit = (fhd >>> 4) & 1;
+  // RFC 8878：bit4 是 Unused_bit（解码器必须忽略），只有 bit3 的 Reserved_bit 必须为 0。
   const reservedBit = (fhd >>> 3) & 1;
   const checksumFlag = (fhd >>> 2) & 1;
   const dictIdFlag = fhd & 3;
-  if (unusedBit !== 0 || reservedBit !== 0) return -1;
+  if (reservedBit !== 0) return -1;
   if (singleSegment === 0) {
     if (cur >= b.length) return -1;
     cur += 1; // Window_Descriptor

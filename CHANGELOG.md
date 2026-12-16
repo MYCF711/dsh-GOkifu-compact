@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C724 | CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接 |
 | C723 | 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘 |
 | C722 | doctor 交叉共存告警：同 profile 的 billion-context / nano-context |
 | C721 | 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步 |
@@ -651,6 +652,17 @@
 # 更新记录
 
 ## 未发布
+
+### C724 · CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接
+
+处理 PR #2 第十一轮（commit 6d3bf10）的 2 条行内、1 条越界与 2 条架构意见：
+
+- **zstd 帧头（Outside diff）**：`src/rooms/zstd-log.mjs` 按 RFC 8878 只拒绝 `Reserved_bit`（bit3），忽略 `Unused_bit`（bit4）；此前把 `Unused_bit=1` 的合法帧误判坏帧。新增 `session-log-layout` S5c 验证两态。
+- **外来覆盖同 ID 冲突（Architecture Minor）**：`planHomePatch` 不再因保留段与当前用户层某个同 ID 冲突而放弃整份写入计划，只过滤掉冲突 ID 的自愈行，其它无关 preset 照常落盘；保留外来段原样不动并继续报告 `foreignConflict`/`conflictingIds`。新增 `foreign-presets` F26（含实际退出自愈写盘）。
+- **跨接管边界调用边（Architecture Minor）**：`#replayHistoryIntoGraph` 在重试补历史（`preserveCursor`）成功后，把 `evidence.start >= cutoff` 的已落账边按补全后的节点重接到 `< start` 的最新前驱；若当前游标为空或仍停在历史节点，则推进到最新历史节点，保证同一未结束步骤的后续调用继续挂在正确因果链上。新增 `session-rehydrate` R29（首个新事件即工具调用、历史缺失后重试）。
+- **archive-fold 传入环境（Inline）**：`main(argv, env)` 用 `env.DSH_PROFILE` 读取默认模型，不再绕过入参读 `process.env`；新增 `archive-fold` C724 回归。
+- **HANDOFF 门禁记录（Inline）**：区分 `npm run gate` 实测 **7/9** 判分门通过（`handoff` 真机 live 数据 FAIL 1；`test` 因 6 条 Linux 平台性既有失败判红）与同一次全量测试 **2689 passed / 25 skipped / 6 failed**，不再把两者混写为 9/9。
+- 验证：以上相关单测全部通过，全量测试 **2689 passed / 25 skipped / 6 failed**（4 条新增回归，基线 2305 条）。
 
 ### C723 · 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘
 
