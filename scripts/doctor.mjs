@@ -46,10 +46,10 @@ import { accumulateCacheUsage, createCacheUsage, summarizeCacheUsage } from "./c
 //   模块级零副作用；ui.mjs 是**宿主半**（webServer 路由 + DEFAULTS），CLI 不该为一段发现逻辑拉它进来。
 import { presetsWithCompaction } from "./install.mjs";
 import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
-import { planHomePatch } from "../src/rooms/user-patch.mjs";
+import { extractForeignRows, planHomePatch } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
+import { buildOverrideRow, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -217,7 +217,8 @@ add(
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     if (nodeFs.existsSync(homePatch) && findShadowedUserPresets(profileText).length > 0) {
       checked = true;
-      drift = planHomePatch(profileText, nodeFs.readFileSync(homePatch, "utf8")).needed;
+      const homeText = nodeFs.readFileSync(homePatch, "utf8");
+      drift = planHomePatch(profileText, homeText, { foreignRows: extractForeignRows(homeText) }).needed;
     }
   } catch {
     /* 读不出按未采集处理 */
@@ -933,13 +934,16 @@ mark('节点文档一致');
   const native = [];
   const seen = new Set();
   let scanned = 0;
-  // 机器级 patch 是宿主最后应用的一层；其中已换成棋谱引擎的 preset 才是最终生效的后端。
-  const effectiveEngineIds = new Set();
+  // 机器级 patch 是宿主最后应用的一层；其中已换成棋谱引擎、且与源块逐字对齐的 preset 才是最终生效后端。
+  const effectiveEngineBlocks = new Map();
   const homePatchFile = nodePath.join(home, "cordis.patch.yml");
   if (nodeFs.existsSync(homePatchFile)) {
     try {
       for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
-        if (hasEngineCompaction(block.text)) effectiveEngineIds.add(block.id);
+        if (!hasEngineCompaction(block.text)) continue;
+        const list = effectiveEngineBlocks.get(block.id) ?? [];
+        list.push(block.text.trim());
+        effectiveEngineBlocks.set(block.id, list);
       }
     } catch {
       /* 读不出机器级 patch 时按未接管处理 */
@@ -968,7 +972,8 @@ mark('节点文档一致');
             const label = `${name}:${block.id}`;
             if (seen.has(label)) continue;
             seen.add(label);
-            native.push({ id: block.id, label });
+            const expectedText = buildOverrideRow(block)?.text?.trim() ?? null;
+            native.push({ id: block.id, label, expectedText });
           }
         }
       }
@@ -976,8 +981,11 @@ mark('节点文档一致');
       /* 读不出 profile 清单不影响其它检查 */
     }
   }
-  const overridden = native.filter((entry) => effectiveEngineIds.has(entry.id));
-  const foreign = native.filter((entry) => !effectiveEngineIds.has(entry.id)).map((entry) => entry.label);
+  const overridden = native.filter(
+    (entry) => entry.expectedText !== null && (effectiveEngineBlocks.get(entry.id) ?? []).includes(entry.expectedText),
+  );
+  const overriddenSet = new Set(overridden);
+  const foreign = native.filter((entry) => !overriddenSet.has(entry)).map((entry) => entry.label);
   if (scanned === 0) {
     add("第三方 preset 的压缩后端（C94）", "ok", "未采集（profile 里没有其它带 bundle patch 的插件）");
   } else if (foreign.length > 0) {

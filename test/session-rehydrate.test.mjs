@@ -355,6 +355,28 @@ tests["R9 本地日志缺失时退回宿主 session.snapshotEvents 快照回放�
   });
 };
 
+tests["R12 日志路径存在但读不出事件时，仍切换到宿主 snapshotEvents 快照回放"] = async (t) => {
+  await withHome("r12", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "broken-log-snapshot";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    // 路径仍在日志索引里，但文件不是可解码的 zstd 帧（模拟临时权限/损坏/空帧）
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const infos = [];
+    ctx.logger.info = (m) => infos.push(String(m));
+    const session = sessionStub(sid, 11);
+    session.snapshotEvents = () => oldEvents();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    const g = engine.graphs.get(sid);
+    const users = nodeList(g).filter((n) => n.kind === "user");
+    t.eq(users.map((n) => n.seq).join(","), "2,6,10", "日志读不出时快照补回历史，当前事件仍只落一次");
+    t.eq(infos.some((m) => m.includes("snapshotEvents") && m.includes("10 条")), true, "日志来源切换要可见");
+    clearFlushTimers(engine);
+  });
+};
+
 tests["R10 日志索引：按会话目录名精确建表，候选名去重且前缀不撞车"] = async (t) => {
   const { buildSessionLogIndex, sessionDirNameKeys } = await import("../src/rooms/zstd-log.mjs");
   await withHome("r10", async (home) => {

@@ -42,6 +42,15 @@ export const MANAGED_MARKER = "# gokifu-compact: 自动登记（下次启动生�
  * 但分开标记，doctor 与用户都能一眼看出这批行是「主动接管别人的 preset」而不是「自愈」。
  */
 export const FOREIGN_MARKER = "# gokifu-compact: 第三方 preset 覆盖（配置 foreignPresets 指定；勿手改这一段）";
+/** 外来覆盖子段归属的 profile：共享 DSH_HOME 下其它 profile 退出时不得清掉/改写别人的授权。 */
+export const FOREIGN_OWNER_PREFIX = "# gokifu-compact: 第三方覆盖归属 profile=";
+
+function foreignOwnerOf(homeText) {
+  const line = String(homeText ?? "")
+    .split(/\r?\n/)
+    .find((l) => l.startsWith(FOREIGN_OWNER_PREFIX));
+  return line === undefined ? null : line.slice(FOREIGN_OWNER_PREFIX.length).trim() || null;
+}
 
 const PRESET_ROW = /^- id:\s*(preset-[A-Za-z0-9._-]+)\s*$/;
 const COMPACTION_ID_LINE = /^(\s*)- id:\s*compaction-basic\s*$/;
@@ -111,6 +120,23 @@ export function stripManagedSection(homeText) {
   return text.slice(0, at).replace(/\s+$/, "");
 }
 
+/** 从 home 层现有文本里读出外来覆盖子段（doctor 漂移检查要用同一份写入计划，不能漏掉这些行）。 */
+export function extractForeignRows(homeText) {
+  const text = String(homeText ?? "");
+  const at = text.indexOf(FOREIGN_MARKER);
+  if (at < 0) return [];
+  const body = text.slice(at + FOREIGN_MARKER.length).replace(/^\r?\n/, "");
+  const rows = [];
+  for (const block of splitTopLevelBlocks(body).blocks) {
+    const idMatch = PRESET_ROW.exec(block.lines[0] ?? "");
+    if (idMatch === null) continue;
+    const lines = [...block.lines];
+    while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+    rows.push({ id: idMatch[1], text: lines.join(String.fromCharCode(10)) });
+  }
+  return rows;
+}
+
 /**
  * 计算 home 层应有的内容。
  * @param {string} profilePatchText 用户层 patch 原文
@@ -120,6 +146,7 @@ export function stripManagedSection(homeText) {
  */
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
+  const profile = typeof extra?.profile === "string" && extra.profile.trim() !== "" ? extra.profile.trim() : "desktop";
   // 用户层已定义的 preset ID：第三方默认块不得再落一条同 ID 行覆盖用户配置
   // （宿主按 id 整值替换，后一条会把用户块里的 persona / 工具配置整段顶掉）。
   const userIds = new Set();
@@ -127,7 +154,14 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     const idMatch = PRESET_ROW.exec(block.lines[0] ?? "");
     if (idMatch !== null) userIds.add(idMatch[1]);
   }
-  const foreignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
+  const requestedForeignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
+  const existingForeignRows = extractForeignRows(homePatchText);
+  const existingOwner = foreignOwnerOf(homePatchText);
+  const ownedByOtherProfile = existingForeignRows.length > 0 && existingOwner !== null && existingOwner !== profile;
+  // 共享 DSH_HOME 的其它 profile 不拥有这个子段：即使它关闭/改了自己的选项，也不许清掉或换掉现有归属。
+  const foreignRows = ownedByOtherProfile ? existingForeignRows : requestedForeignRows;
+  const foreignOwner = foreignRows.length > 0 ? (ownedByOtherProfile ? existingOwner : profile) : null;
+  const foreignConflict = ownedByOtherProfile && requestedForeignRows.length > 0 ? existingOwner : null;
   const base = stripManagedSection(homePatchText);
   if (rows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
@@ -136,15 +170,15 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     const hadSection =
       String(homePatchText ?? "").includes(MANAGED_MARKER) ||
       String(homePatchText ?? "").includes(FOREIGN_MARKER);
-    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [] };
-    return { needed: base !== (homePatchText ?? ""), next: base, ids: [] };
+    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict };
+    return { needed: base !== (homePatchText ?? ""), next: base, ids: [], foreignConflict };
   }
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
   // 也必须先写段头，否则下一次计算剥不掉旧段 ⇒ 段会一层层叠上去（幂等破坏）。
   const chunks = [MANAGED_MARKER, ...rows.map((row) => row.text)];
   if (foreignRows.length > 0) {
-    chunks.push(FOREIGN_MARKER, ...foreignRows.map((row) => row.text));
+    chunks.push(FOREIGN_MARKER, `${FOREIGN_OWNER_PREFIX}${foreignOwner}`, ...foreignRows.map((row) => row.text));
   }
   const section = chunks.join(LF);
   // 空列表 `[]` 后面不能直接跟 `- id:`（会变成「一个 [] 元素 + 一个对象」，不是合法 entry list）。
@@ -152,7 +186,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const baseIsEmptyList = base.trim() === "" || base.trim() === "[]";
   const next = baseIsEmptyList ? section + LF : base + LF + LF + section + LF;
   const ids = [...rows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  return { needed: next !== (homePatchText ?? ""), next, ids };
+  return { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict };
 }
 
 
@@ -169,7 +203,7 @@ export function healHomePatch({ home, profile = "desktop", now = Date.now(), for
     // profile 下可能根本没有这个文件；此时仍要允许 home 层托管段写入（否则开关永远不生效）。
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const plan = planHomePatch(profileText, homeText, { foreignRows });
+    const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
     if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
     if (homeText.trim() !== "") {
       try {

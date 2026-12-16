@@ -369,9 +369,13 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
       "- id: preset-design",
       "  name: dsh-foreign/preset",
       "  config:",
+      "    id: design",
       "    plugins:",
-      "      - id: gokifu-compact",
-      "        name: dsh-gokifu-compact/engine",
+      "      - id: compaction",
+      "        group: true",
+      "        config:",
+      "          - id: gokifu-compact",
+      "            name: 'dsh-gokifu-compact/engine'",
       "",
     ].join(NL),
   });
@@ -382,6 +386,27 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
     t.ok(!row.detail.includes("仍用 compaction-basic"), "不许再把已接管的 preset 说成仍用原生压缩");
   } finally {
     nodeFs.rmSync(takenOver, { recursive: true, force: true });
+  }
+
+  // 只有同 ID 的引擎行、内容与源 preset 不匹配 ⇒ 不能给该第三方来源背书
+  const staleOverride = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    plugins:",
+      "      - id: gokifu-compact",
+      "        name: dsh-gokifu-compact/engine",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(staleOverride).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `同 ID 但源块不匹配时必须仍 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "仍用 compaction-basic", "不能凭同 ID 引擎行背书");
+  } finally {
+    nodeFs.rmSync(staleOverride, { recursive: true, force: true });
   }
 
   // 机器级 patch 只在注释里提到引擎、实际仍配置 compaction-basic ⇒ 仍须 warn（不能把注释当接管证据）

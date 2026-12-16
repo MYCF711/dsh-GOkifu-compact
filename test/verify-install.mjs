@@ -510,10 +510,16 @@ export function verifyInstall(options = {}) {
         ? `${install.linkedPackageName ?? `(包名读不出：${install.linkedPackageNameHint ?? "原因未知"})`}`
         : `(未核对：node_modules 里没有 ${PKG} 的链接（或链接已断）：${install.linkedPath})`;
     add("解析到的包名是本包", install.checks.packageMatches, packageDetail);
-    const linkDetail = install.local
-      ? `实际 → ${install.linked.realPath ?? "(断链)"}｜规格 → ${install.spec.target.realPath ?? (install.spec.target.exists ? "(未解析)" : `(目标目录不存在：${install.spec.path ?? "?"})`)}`
-      : `实际 → ${install.linked.realPath ?? "(断链)"}`;
-    add("profile/node_modules 实际指向与依赖规格一致", install.checks.linkConsistent, linkDetail);
+    const isTarballInstall = install.local && install.spec.target.isTarball === true;
+    const linkCheckName = isTarballInstall
+      ? "profile/node_modules 存在同名 tarball 解包目录（不校验归档内容）"
+      : "profile/node_modules 实际指向与依赖规格一致";
+    const linkDetail = isTarballInstall
+      ? `同名解包目录 → ${install.linked.realPath ?? "(断链)"}｜声明 → ${install.declared}（仅核对目录在 profile 内且包名一致，未核对归档内容）`
+      : install.local
+        ? `实际 → ${install.linked.realPath ?? "(断链)"}｜规格 → ${install.spec.target.realPath ?? (install.spec.target.exists ? "(未解析)" : `(目标目录不存在：${install.spec.path ?? "?"})`)}`
+        : `实际 → ${install.linked.realPath ?? "(断链)"}`;
+    add(linkCheckName, install.checks.linkConsistent, linkDetail);
     // ★ task-118：UI 挂载有两条**语义等价**的通道 ——
     //   bundle（本包自带 cordis.patch.yml，profile 的 dsh.profile.bundles 写本包即自动合并）
     //   与手工行（profile 自己的 cordis.patch.yml 里 `- id: gokifu-ui`）。

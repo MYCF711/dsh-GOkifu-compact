@@ -841,41 +841,67 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     try {
       if (session === null || typeof session !== "object" || !g || !st) return empty;
       if (st.rehydrated === true) return empty;
-      // 闸门只过一次：哪怕这次没补成（没有日志 / 新会话），之后也不再试。
-      st.rehydrated = true;
       // 已有棋谱（正常重启、冷图回收后重载）⇒ 不重放。
-      if (Array.isArray(g.order) && g.order.length > 0) return empty;
+      if (Array.isArray(g.order) && g.order.length > 0) {
+        st.rehydrated = true;
+        return empty;
+      }
       const cutoff = Math.floor(Number(beforeSeq));
-      if (!Number.isFinite(cutoff) || cutoff <= 0) return empty;
+      if (!Number.isFinite(cutoff) || cutoff <= 0) {
+        st.rehydrated = true;
+        return empty;
+      }
 
       const logFile = this.#findLocalSessionLog(session);
-      const snapshot = logFile === null ? this.#historyFromSnapshot(session, cutoff) : null;
-      if (logFile === null && (snapshot === null || snapshot.length === 0)) return empty;
-
       const t0 = Date.now();
       const beforeNodes = g.order.length;
       const beforeEdges = Object.keys(g.edges ?? {}).length;
-      const { replayed, changed } =
+      let source = null;
+      let logStream = null;
+      let { replayed, changed } =
         logFile !== null
           ? this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-              streamSessionEvents(logFile, take);
+              logStream = streamSessionEvents(logFile, take);
             })
-          : this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-              for (const event of snapshot) {
-                if (take(event) === false) break;
-              }
-            });
+          : { replayed: 0, changed: 0 };
+      if (logFile !== null && (replayed > 0 || (logStream !== null && logStream.okFrames > 0))) {
+        source = logFile;
+      }
+      // 日志路径存在但读不出（权限/临时错误/空帧）时，0.3 宿主快照仍可用就必须切换；
+      // 不能因为路径在索引里就放弃更可靠的来源。
+      let snapshot = null;
+      if (source === null) {
+        snapshot = this.#historyFromSnapshot(session, cutoff);
+        if (snapshot !== null && snapshot.length > 0) {
+          ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
+            for (const event of snapshot) {
+              if (take(event) === false) break;
+            }
+          }));
+          if (replayed > 0 || changed > 0) source = "session.snapshotEvents";
+        }
+      }
+      if (source === null) {
+        // 没有可回放来源：0.3 空快照/0.2 新会话确认无需回放；日志临时不可读则保持闸门未过，
+        // 不把“没有棋谱节点”伪装成“历史已完整接手”。
+        const confirmedEmpty = snapshot !== null && snapshot.length === 0;
+        const noHistoryApi = logFile === null && typeof session?.snapshotEvents !== "function";
+        if (confirmedEmpty || noHistoryApi) st.rehydrated = true;
+        return empty;
+      }
+      st.rehydrated = true;
+
       if (replayed > 0) {
         st.events = (Number(st.events) || 0) + replayed;
         const nodes = g.order.length - beforeNodes;
         const edges = Object.keys(g.edges ?? {}).length - beforeEdges;
-        const sourceLabel = logFile !== null ? "本地会话日志" : "宿主 session.snapshotEvents";
+        const sourceLabel = source === "session.snapshotEvents" ? "宿主 session.snapshotEvents" : "本地会话日志";
         this.ctx.logger?.info?.(
           `chess-context: 接管旧会话，从${sourceLabel}回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
         );
         if (changed > 0) this.#flush(session, { full: true });
       }
-      return { replayed, changed, source: logFile ?? "session.snapshotEvents" };
+      return { replayed, changed, source };
     } catch (error) {
       this.ctx?.logger?.warn?.(`chess-context: 旧会话历史回放失败（不影响新事件落账）：${String(error)}`);
       return empty;

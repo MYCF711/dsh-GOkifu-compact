@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   extractPresetBlocks,
   hasNativeCompaction,
+  hasEngineCompaction,
   buildOverrideRow,
   buildOverrideRows,
   selectForeignPresets,
@@ -24,7 +25,7 @@ import {
   dedentLines,
   swapCompaction,
 } from "../src/rooms/foreign-presets.mjs";
-import { planHomePatch, FOREIGN_MARKER, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
+import { planHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
 
 /** 真实形状：`dsh-ops/presets/*.patch.yml` 那种 `- insert:` 内嵌 preset。 */
 const OPS_PATCH = [
@@ -429,7 +430,114 @@ tests["F17 foreignPresets 只读引擎 config 直接字段：跨行值、块标�
       "utf8",
     );
     t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "文件里没有引擎块时不能把文本示例当配置");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "- id: gokifu-compact",
+        "  name: 'dsh-gokifu-compact/engine'",
+        "# 接管第三方 preset（注释缩进不影响块边界）",
+        "  config:",
+        "# config 里的注释同样不能结束扫描",
+        "    foreignPresets: all",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "块前/块内注释行不能截断配置扫描");
+
+    nodeFs.writeFileSync(
+      patchFile,
+      [
+        "notes: |",
+        "  - id: gokifu-compact",
+        "    name: 'dsh-gokifu-compact/engine'",
+        "    config:",
+        "      foreignPresets: all",
+        "- id: gokifu-compact",
+        "  name: 'dsh-gokifu-compact/engine'",
+        "  config:",
+        "    foreignPresets: \"\"",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    t.eq(ui.readForeignPresetsSpec(root, "desktop"), "", "块标量里整段伪 preset 示例也不能冒充真实引擎块");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
+};
+
+tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接管，真实引擎仍需幂等跳过"] = (t) => {
+  const source = [
+    "- id: preset-ops-ptc",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    id: ops-ptc",
+    "    persona:",
+    "      suffix: |",
+    "        - id: gokifu-compact",
+    "          name: 'dsh-gokifu-compact/engine'",
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  const block = extractPresetBlocks(source)[0];
+  t.eq(hasEngineCompaction(block.text), false, "块标量里的伪引擎行不算已接管");
+  const row = buildOverrideRow(block);
+  t.ok(row !== null, "真实 compaction-basic 仍必须生成覆盖行（不能被示例误判跳过）");
+  t.ok(row.text.includes("- id: gokifu-compact"), "覆盖行真的换了压缩成员");
+
+  const already = OPS_PATCH.replace("- id: compaction-basic", "- id: gokifu-compact")
+    .replace("name: '@deepseek-ai/dsh-compaction-basic'", "name: 'dsh-gokifu-compact/engine'");
+  t.eq(hasEngineCompaction(extractPresetBlocks(already)[0].text), true, "真实引擎成员仍识别为已接管");
+};
+
+tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧（不输出重复行）"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-bundles-"));
+  try {
+    const profile = nodePath.join(root, "desktop");
+    const mk = (pkg) => {
+      const dir = nodePath.join(profile, "node_modules", pkg, "presets");
+      nodeFs.mkdirSync(dir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(dir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    };
+    mk("dsh-active");
+    mk("dsh-inactive");
+    const active = scanForeignPresetSources(profile, { activeBundles: ["dsh-active"] });
+    t.eq(active.map((s) => s.pkg).join(","), "dsh-active", "只扫活动 bundle 包");
+    const all = scanForeignPresetSources(profile);
+    t.eq(all.length, 2, "不带清单时保持旧的全扫行为");
+    const picked = selectForeignPresets("all", all);
+    t.eq(picked.selected.length, 0, "同 ID 多来源 all 也不能盲选");
+    t.eq(picked.ambiguous.join(","), "preset-ops-ptc", "点名无法消歧的 ID");
+    const named = selectForeignPresets("ops-ptc", all);
+    t.eq(named.selected.length, 0, "点名到重复 ID 同样拒绝");
+    t.eq(named.ambiguous.join(","), "preset-ops-ptc", "报出 ambiguous");
+    const built = buildOverrideRows(all);
+    t.eq(built.rows.length, 1, "即使调用方给重复源，也只落一条覆盖行");
+    t.eq(built.skipped.length, 1, "重复来源记入 skipped");
+    t.includes(built.skipped[0].reason, "无法消歧");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["F20 共享 DSH_HOME 外来覆盖按 profile 归属：其它 profile 不得清除或替换已有授权"] = (t) => {
+  const opsRow = { id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" };
+  const owned = planHomePatch("", "", { foreignRows: [opsRow], profile: "desktop" });
+  t.includes(owned.next, `${FOREIGN_OWNER_PREFIX}desktop`, "写入归属 profile");
+  const otherOff = planHomePatch("", owned.next, { foreignRows: [], profile: "web" });
+  t.eq(otherOff.needed, false, "非归属 profile 关闭开关时不会重写/清掉");
+  t.ok(otherOff.next.includes("preset-ops-ptc"), "原 profile 的覆盖仍在");
+  const otherOn = planHomePatch("", owned.next, {
+    foreignRows: [{ id: "preset-hub", text: "- id: preset-hub\n  config:\n    id: hub" }],
+    profile: "web",
+  });
+  t.eq(otherOn.foreignConflict, "desktop", "冲突要暴露归属");
+  t.ok(otherOn.next.includes("preset-ops-ptc"), "保留原归属行的内容");
+  t.ok(!otherOn.next.includes("preset-hub"), "不能把别人的覆盖换成自己的整块配置");
+  const ownerOff = planHomePatch("", owned.next, { foreignRows: [], profile: "desktop" });
+  t.ok(!ownerOff.next.includes(FOREIGN_MARKER), "归属 profile 自己关闭时正常清干净");
 };

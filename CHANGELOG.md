@@ -661,8 +661,9 @@
 - **home 层自愈（Minor）**：缺失 profile patch 不再直接早退（按空文本计算，让只写在 bundle preset 里的 `foreignPresets` 能落盘；无待写内容仍不造文件）；退出钩子在写盘前按当前配置重算 `planForeignRows`，运行期关闭开关也会清掉旧覆盖段并已在测试中复核。
 - **semver 范围判定（Minor）**：`parseRange` 对 caret/精确版与既有上下界取交集、`<=` 与同界排他上界保留排他；新增 `rangeLowerBoundInfo`，`evaluateManifest` 按排他/包含下界正确比较 `engines.dsh` 与 peer 口径。
 - **第二轮复审（1 Major + 5 条评论共 6 项）**：`planHomePatch` 先收集用户层顶层 preset ID 并过滤 `foreignRows`，同 ID 不再写出两条行、第三方默认块不会整值覆盖用户配置；`hasEngineCompaction` 改为只认实际 `name:` 行（支持引号与行尾注释），注释里提到引擎名时 doctor 仍 warn；tarball 解包目录不存在/断链时先明确诊断目标缺失，不再落入「package.json 原因未知」；`foreignPresets` 读取改为按缩进只读 `- id: gokifu-compact` 块 `config:` 的直接字段，空白不跨行、块标量/其它块里的示例不算配置；`verify-install` 在 peer/engines 前置闸失败时把「标准 semver 下也成立」标为 warn「未核对」而非通过。
+- **第三轮复审（3 条行内 + 架构/诊断项）**：解析器跳过 YAML 块标量内容并让注释行不截断块边界（`hasEngineCompaction` / `matchForeignPresetsSpec`）；外来覆盖子段记录归属 profile，其它 profile 退出/冲突时不清除或替换已有授权；扫描绑定活动 bundle 清单，同 ID 多来源拒绝消歧并禁止重复行输出；面板保存绑定当前 profile，用户层显式定义 `foreignPresets` 时明确拒绝假成功；doctor C94 用源块转换后的逐字副本核对实际接管、漂移检查把外来覆盖计入同一份写入计划；tarball 安装校验改为只声明「同名解包目录存在（不校验归档内容）」；日志路径存在但读不出事件时仍回退宿主快照。
 - **审查配置（Nitpick）**：审查分支 `.coderabbit.yaml` 移除 `!lib/**`，保留公开入口 `lib/client.js` 的后续审查。
-- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）与 F16/F17（同 ID 用户层优先、配置行解析边界）并补缩进/行尾注释断言；`doctor-cli` 加已接管与仅注释场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集、tarball 诊断与「未核对」断言；基线总数 2214→2221，`session-rehydrate` 10→11、`foreign-presets` 13→17、`user-patch-heal` 10→11、`ws-install` 20→21。
+- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）与 R12（日志读不出时回退宿主快照）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）、F16/F17（同 ID 用户层优先、配置行解析边界）、F18/F19/F20（块标量示例排除、活动 bundle 绑定与同 ID 消歧、共享 home 归属隔离）；`doctor-cli` 加已接管/仅注释/源块不匹配场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集、tarball 诊断与「未核对」断言；基线总数 2214→2225，`session-rehydrate` 10→12、`foreign-presets` 13→20、`user-patch-heal` 10→11、`ws-install` 20→21。
 
 ### C713 · 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛
 

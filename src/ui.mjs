@@ -1397,6 +1397,7 @@ export function sanitizePatch(patch) {
  */
 export function saveConfig(patch, options = {}) {
   const home = options.home ?? resolveHome();
+  const profile = typeof options.profile === "string" && options.profile.trim() !== "" ? options.profile.trim() : "desktop";
   const { patch: clean, skipped } = sanitizePatch(patch);
   if (skipped.length > 0 && options.strictKeys !== false) {
     const error = new Error(`不支持的配置键：${skipped.join("、")}（只有 ${Object.keys(DEFAULTS).length} 个已知键可以通过页面写入，这些键一个都没写）`);
@@ -1407,7 +1408,21 @@ export function saveConfig(patch, options = {}) {
     // ★ T62：`label` 在本文件从未定义。这里要打印的是**键名**（不是值），直接用 `key` 即可。
     if (SECRET_KEY_RE.test(key)) throw new Error(`含密钥的键不允许通过页面写入：${key}`);
   }
-  const presets = findPresetFiles(home).filter((p) => p.text.includes(ENTRY_ID));
+  // 第三方接管的授权读的是当前 profile：若用户层 patch 显式写了 foreignPresets，
+  // 它会压过 bundle preset；此时不能把保存结果假装成“已修改当前授权”，明确让用户改来源。
+  if (Object.prototype.hasOwnProperty.call(clean, "foreignPresets")) {
+    const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
+    let userHasForeign = false;
+    try {
+      userHasForeign = nodeFs.existsSync(userPatch) && matchForeignPresetsSpec(nodeFs.readFileSync(userPatch, "utf8")) !== null;
+    } catch {
+      /* 读不到用户层时按原保存路径继续（bundle preset 仍是合法来源） */
+    }
+    if (userHasForeign) {
+      throw new Error(`当前 profile (${profile}) 的用户层 patch 显式定义了 foreignPresets（优先级高于 bundle preset）：请直接修改 ${userPatch}`);
+    }
+  }
+  const presets = findPresetFiles(home, profile).filter((p) => p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
   const changed = [];
   const staged = [];
@@ -1524,27 +1539,48 @@ function parseForeignPresetScalar(rawRest) {
   return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
 }
 
+/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 其后的更深缩进行是文本，不是真实 preset。 */
+function isBlockScalarHeader(content) {
+  if (/^-\s+[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content)) return true;
+  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content);
+}
+
 /** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets` 标量（抓不到返回 null）。 */
 function matchForeignPresetsSpec(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  let skipScalarIndent = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const idMatch = /^([ \t]*)-[ \t]+id:[ \t]*gokifu-compact[ \t]*(?:#.*)?$/.exec(lines[i]);
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    const lead = line.match(/^[ \t]*/)[0].length;
+    if (skipScalarIndent >= 0) {
+      if (lead > skipScalarIndent) continue;
+      skipScalarIndent = -1;
+    }
+    const content0 = line.slice(lead);
+    if (content0.startsWith("#")) continue;
+    if (isBlockScalarHeader(content0)) {
+      skipScalarIndent = lead;
+      continue;
+    }
+    const idMatch = /^([ \t]*)-[ \t]+id:[ \t]*gokifu-compact[ \t]*(?:#.*)?$/.exec(line);
     if (idMatch === null) continue;
     const blockIndent = idMatch[1].length;
     let directIndent = null;
     let configIndex = -1;
     let configIndent = -1;
     for (let j = i + 1; j < lines.length; j += 1) {
-      const line = lines[j];
-      if (line.trim() === "") continue;
-      const lead = line.match(/^[ \t]*/)[0].length;
-      if (lead <= blockIndent) break;
-      const content = line.slice(lead);
-      if (content.startsWith("#")) continue;
-      if (directIndent === null) directIndent = lead;
-      if (lead === directIndent && /^config:[ \t]*(?:#.*)?$/.test(content)) {
+      const inner = lines[j];
+      if (inner.trim() === "") continue;
+      const innerLead = inner.match(/^[ \t]*/)[0].length;
+      const innerContent = inner.slice(innerLead);
+      // YAML 注释不参与缩进结构：注释行不能结束块扫描
+      if (innerContent.startsWith("#")) continue;
+      if (innerLead <= blockIndent) break;
+      if (directIndent === null) directIndent = innerLead;
+      if (innerLead === directIndent && /^config:[ \t]*(?:#.*)?$/.test(innerContent)) {
         configIndex = j;
-        configIndent = lead;
+        configIndent = innerLead;
         break;
       }
     }
@@ -1552,15 +1588,15 @@ function matchForeignPresetsSpec(text) {
     let fieldIndent = null;
     let value = null;
     for (let k = configIndex + 1; k < lines.length; k += 1) {
-      const line = lines[k];
-      if (line.trim() === "") continue;
-      const lead = line.match(/^[ \t]*/)[0].length;
-      if (lead <= configIndent) break;
-      const content = line.slice(lead);
-      if (content.startsWith("#")) continue;
-      if (fieldIndent === null) fieldIndent = lead;
-      if (lead !== fieldIndent) continue; // 嵌套 map / 块标量里的同名字样不算直接配置
-      const m = /^foreignPresets[ \t]*:(.*)$/.exec(content);
+      const inner = lines[k];
+      if (inner.trim() === "") continue;
+      const innerLead = inner.match(/^[ \t]*/)[0].length;
+      const innerContent = inner.slice(innerLead);
+      if (innerContent.startsWith("#")) continue;
+      if (innerLead <= configIndent) break;
+      if (fieldIndent === null) fieldIndent = innerLead;
+      if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量里的同名字样不算直接配置
+      const m = /^foreignPresets[ \t]*:(.*)$/.exec(innerContent);
       if (m === null) continue;
       const parsed = parseForeignPresetScalar(m[1]);
       if (parsed !== null) value = parsed;
@@ -1603,12 +1639,13 @@ export function readForeignPresetsSpec(home, profile = "desktop") {
  */
 export function planForeignRows(home, profile = "desktop") {
   const spec = readForeignPresetsSpec(home, profile);
-  if (spec === "") return { spec, rows: [], unknown: [], skipped: [] };
+  if (spec === "") return { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
   const profileDir = nodePath.join(home, "profiles", profile);
-  const sources = scanForeignPresetSources(profileDir);
-  const { selected, unknown } = selectForeignPresets(spec, sources);
+  const activeBundles = readProfileBundles(profileDir);
+  const sources = scanForeignPresetSources(profileDir, { activeBundles });
+  const { selected, unknown, ambiguous } = selectForeignPresets(spec, sources);
   const { rows, skipped } = buildOverrideRows(selected);
-  return { spec, rows, unknown, skipped };
+  return { spec, rows, unknown, ambiguous, skipped };
 }
 
 export function scheduleHomePatchHeal(ctx) {
@@ -1629,14 +1666,18 @@ export function scheduleHomePatchHeal(ctx) {
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
     const foreign = planForeignRows(home, profile);
     foreignRows = foreign.rows;
-    const plan = planHomePatch(profileText, homeText, { foreignRows });
+    const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
     pending = plan.needed;
+    if (plan.foreignConflict) {
+      ctx?.logger?.warn?.(`[gokifu-compact] 机器级第三方覆盖归属 profile=${plan.foreignConflict}，当前 profile=${profile} 不会覆盖/清除；共享 DSH_HOME 下请只在归属 profile 管理该开关`);
+    }
     if (pending) {
       ctx?.logger?.info?.(`[gokifu-compact] 待写入机器级 patch（${plan.ids.join(", ")}）；退出后写入，下次启动生效`);
     }
     if (foreign.spec !== "") {
       const parts = [`配置 foreignPresets=${foreign.spec}`, `接管 ${foreign.rows.length} 个第三方 preset`];
       if (foreign.unknown.length > 0) parts.push(`找不到 ${foreign.unknown.join(", ")}`);
+      if (foreign.ambiguous.length > 0) parts.push(`同 ID 多来源无法消歧 ${foreign.ambiguous.join(", ")}`);
       if (foreign.skipped.length > 0) parts.push(`跳过 ${foreign.skipped.map((s) => s.id).join(", ")}`);
       ctx?.logger?.info?.(`[gokifu-compact] ${parts.join(" · ")}`);
     }
@@ -2052,7 +2093,7 @@ function applyInner(ctx) {
           return sendJson(res, 200, { ok: true, defaults: uiDefaults(), fieldLabels: uiFieldLabels(), configItems: CONFIG_ITEMS });
         }
         if (action === "save") {
-          const result = saveConfig(body.patch ?? {}, { home: resolveHome() });
+          const result = saveConfig(body.patch ?? {}, { home: resolveHome(), profile: profileName });
           return sendJson(res, 200, { ok: true, ...result });
         }
         if (action === "health") {

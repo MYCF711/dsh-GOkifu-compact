@@ -101,9 +101,47 @@ export function hasNativeCompaction(blockText) {
   return /^\s*- id:\s*compaction-basic\s*$/m.test(String(blockText ?? ""));
 }
 
-/** 块里是否已经是棋谱引擎（只认实际 `name:` 行，注释里提到引擎名不算）。 */
+/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 其后的更深缩进行是文本，不是真实字段。 */
+function isBlockScalarHeader(content) {
+  if (/^-\s+[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content)) return true;
+  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content);
+}
+
+/** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */
 export function hasEngineCompaction(blockText) {
-  return /^\s*(?:-\s+)?name:\s*['"]?dsh-gokifu-compact\/engine['"]?\s*(?:#.*)?$/m.test(String(blockText ?? ""));
+  const lines = splitLines(blockText);
+  let skipScalarIndent = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    const lead = trimStartLength(line);
+    if (skipScalarIndent >= 0) {
+      if (lead > skipScalarIndent) continue;
+      skipScalarIndent = -1;
+    }
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (isBlockScalarHeader(content)) {
+      skipScalarIndent = lead;
+      continue;
+    }
+    const idMatch = /^(?:-\s+)?id:\s*gokifu-compact\s*(?:#.*)?$/.exec(content);
+    if (idMatch === null) continue;
+    const isListItem = content.startsWith("-");
+    const nameIndent = isListItem ? lead + 2 : lead;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (next.trim() === "") continue;
+      const nextLead = trimStartLength(next);
+      const nextContent = next.slice(nextLead);
+      if (nextContent.startsWith("#")) continue;
+      if (nextLead < nameIndent) break;
+      if (nextLead > nameIndent) continue;
+      if (/^(?:-\s+)?name:\s*['"]?dsh-gokifu-compact\/engine['"]?\s*(?:#.*)?$/.test(nextContent)) return true;
+      break;
+    }
+  }
+  return false;
 }
 
 /**
@@ -183,6 +221,9 @@ export function listBundlePatchFiles(pkgDir) {
 export function scanForeignPresetSources(profileDir, options = {}) {
   const skip = new Set([SELF_PACKAGE, ...(options.skipPackages ?? [])]);
   const official = new Set(OFFICIAL_PRESET_IDS);
+  const activeBundles = Array.isArray(options.activeBundles) && options.activeBundles.length > 0
+    ? new Set(options.activeBundles)
+    : null;
   const nm = nodePath.join(String(profileDir ?? ""), "node_modules");
   const out = [];
   let pkgs = [];
@@ -238,11 +279,13 @@ export function scanForeignPresetSources(profileDir, options = {}) {
         if (!isDirectoryEntry(childPath, child)) continue;
         const full = `${name}/${child.name}`;
         if (skip.has(full) || skip.has(child.name)) continue;
+        if (activeBundles !== null && !activeBundles.has(full)) continue;
         scanPackage(full, childPath);
       }
       continue;
     }
     if (skip.has(name)) continue;
+    if (activeBundles !== null && !activeBundles.has(name)) continue;
     scanPackage(name, fullPath);
   }
   return out;
@@ -253,28 +296,47 @@ export function scanForeignPresetSources(profileDir, options = {}) {
  *
  * `spec`：
  *   · `""` / undefined —— 关闭（默认）；
- *   · `"all"` —— 全部；
+ *   · `"all"` —— 全部（同 ID 多来源时无法消歧，整组拒绝并报 ambiguous）；
  *   · `"preset-ops-ptc,preset-hub"` —— 只接管列出的（允许不带 `preset-` 前缀，按后缀匹配）。
  *
- * @returns {{selected:Array, unknown:string[]}} unknown = 用户点名但没找到的 id（给 doctor 用）
+ * @returns {{selected:Array, unknown:string[], ambiguous:string[]}} unknown = 用户点名但没找到的 id（给 doctor 用）
  */
 export function selectForeignPresets(spec, sources) {
   const list = Array.isArray(sources) ? sources : [];
   const raw = String(spec ?? "").trim();
-  if (raw === "") return { selected: [], unknown: [] };
-  if (raw.toLowerCase() === "all") return { selected: list, unknown: [] };
+  if (raw === "") return { selected: [], unknown: [], ambiguous: [] };
+  const byId = new Map();
+  for (const source of list) {
+    const group = byId.get(source.id);
+    if (group === undefined) byId.set(source.id, [source]);
+    else group.push(source);
+  }
+  const ambiguous = [...byId.entries()].filter(([, group]) => group.length > 1).map(([id]) => id);
+  if (raw.toLowerCase() === "all") {
+    const unique = [...byId.values()].filter((group) => group.length === 1).map((group) => group[0]);
+    return { selected: unique, unknown: [], ambiguous };
+  }
   const wanted = raw
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s !== "");
   const selected = [];
   const unknown = [];
+  const ambiguousWanted = [];
   for (const want of wanted) {
-    const hit = list.find((s) => s.id === want || s.id === `preset-${want}`);
-    if (hit === undefined) unknown.push(want);
-    else if (!selected.includes(hit)) selected.push(hit);
+    const id = byId.has(want) ? want : byId.has(`preset-${want}`) ? `preset-${want}` : null;
+    if (id === null) {
+      if (!unknown.includes(want)) unknown.push(want);
+      continue;
+    }
+    const group = byId.get(id);
+    if (group.length > 1) {
+      if (!ambiguousWanted.includes(id)) ambiguousWanted.push(id);
+      continue;
+    }
+    if (!selected.includes(group[0])) selected.push(group[0]);
   }
-  return { selected, unknown };
+  return { selected, unknown, ambiguous: ambiguousWanted };
 }
 
 /**
@@ -284,12 +346,18 @@ export function selectForeignPresets(spec, sources) {
 export function buildOverrideRows(sources) {
   const rows = [];
   const skipped = [];
+  const seen = new Set();
   for (const source of Array.isArray(sources) ? sources : []) {
+    if (seen.has(source.id)) {
+      skipped.push({ id: source.id, reason: "同 ID 多来源，无法消歧已跳过" });
+      continue;
+    }
     const row = buildOverrideRow(source);
     if (row === null) {
       skipped.push({ id: source.id, reason: "没有 compaction-basic 可换（或已是引擎）" });
       continue;
     }
+    seen.add(source.id);
     rows.push(row);
   }
   return { rows, skipped };
