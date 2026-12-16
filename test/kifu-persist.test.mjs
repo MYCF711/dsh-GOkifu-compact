@@ -771,7 +771,7 @@ tests["C703 新会话（graph.json 不存在）不许被标成 repaired（否则
   });
 };
 
-tests["C717 基线 rename 后清 delta 失败：flush 必须报告 baselineReplaced 且保留 dirty，后续可补写"] = (t) => {
+tests["C717 基线 rename 后清 delta 失败：保留旧 delta/dirty，重试全量落盘后可恢复仅重试写入的节点"] = (t) => {
   withTmp((root) => {
     let failClearDelta = false;
     const p = sessionPaths(root, "s1");
@@ -782,21 +782,38 @@ tests["C717 基线 rename 后清 delta 失败：flush 必须报告 baselineRepla
     const g = buildGraph();
     const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
     t.eq(first.ok, true, "首次基线写入成功");
+    // 先在故障注入前写一个真实增量帧，避免用“空 delta 仍存在”冒充旧帧未清。
     addUserNodeId(g, { seq: 2, turn: 1, text: "基线之后的新节点" });
+    const incremental = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(incremental.ok, true, "增量写入成功");
+    t.eq(incremental.wroteDelta, true, "故障前 delta 必须含至少一帧");
+    const oldDelta = nodeFs.readFileSync(p.deltaFile, "utf8");
+    t.ok(oldDelta !== "", "故障前旧 delta 帧非空");
+    addUserNodeId(g, { seq: 3, turn: 2, text: "触发全量重写的节点" });
     const nodeCount = Object.keys(JSON.parse(toJSON(g)).nodes).length;
     failClearDelta = true;
     const failed = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g, { full: true });
     t.eq(failed.ok, false, "清 delta 失败时 flush 不能报 ok");
     t.eq(failed.baselineReplaced, true, "必须明确告知基线已替换");
     t.eq(failed.dirtyKept, true, "dirty 保留等待重试");
+    t.eq(failed.deltaCleared, false, "必须明确报告 delta 未清理");
     t.eq(nodeFs.existsSync(p.deltaFile), true, "旧 delta 文件确实仍在（故障已发生）");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), oldDelta, "旧 delta 内容保持原样（未误截断）");
     const disk = JSON.parse(nodeFs.readFileSync(p.graphFile, "utf8"));
     t.eq(Object.keys(disk.nodes).length, nodeCount, "新基线已包含新增节点");
     t.eq(peekDirty(g).empty, false, "内存 dirty 未清空");
     failClearDelta = false;
+    addUserNodeId(g, { seq: 4, turn: 3, text: "只在重试时写入的新节点" });
     const retry = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
     t.eq(retry.ok, true, "故障解除后可继续 flush");
-    t.eq(retry.baselineReplaced, false, "重试只补增量，不再报基线刚替换");
+    t.eq(retry.baselineReplaced, true, "残留旧 delta 时重试必须升级全量重写基线，不能把新帧接在失效旧帧后面");
+    t.eq(retry.deltaCleared, true, "重试成功后 delta 清理完成");
+    const reloaded = createPersistStore({ port: makePort().port, root }).load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(
+      Object.values(reloaded.graph.nodes).some((n) => String(n?.text ?? "").includes("只在重试时写入的新节点")),
+      true,
+      "独立存储重载后必须恢复只在重试中落盘的节点",
+    );
   });
 };
 
@@ -827,5 +844,26 @@ tests["C718 readBaseline 只读 graph.json：delta 不可读也不改名/写盘/
     t.eq(bad.ok, false, "坏 JSON 返回 ok:false");
     t.ok(typeof bad.error === "string" && bad.error.length > 0, "带出错误原因");
     t.eq(made.writes().length, 0, "读坏基线也不触发任何修复写盘");
+  });
+};
+
+tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    const g = buildGraph();
+    nodeFs.writeFileSync(p.graphFile, JSON.stringify(g, null, 1), "utf8");
+    const deltaText = "unreadable-but-still-there\n";
+    nodeFs.writeFileSync(p.deltaFile, deltaText, "utf8");
+    const made = makePort({
+      failWhen: (op, args) => op === "readFileSync" && args[0] === p.deltaFile,
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const loaded = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(loaded.repaired, false, "delta 读失败不能把图标成损坏");
+    t.eq(Object.keys(loaded.graph.nodes).length, Object.keys(g.nodes).length, "有效基线节点完整保留");
+    t.includes(String(loaded.deltaDropped ?? ""), "读取 delta 失败", "报告 delta 读取失败原因");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), deltaText, "delta 文件内容原样保留");
+    t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), false, "读取失败不得把 delta 挪成坏文件");
   });
 };

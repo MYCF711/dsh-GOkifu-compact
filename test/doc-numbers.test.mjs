@@ -128,6 +128,24 @@ tests["文档数字 5：锚点失配必须报错（文案改了、脚本没改 �
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 };
+tests["文档数字 13：HANDOFF 历史追加日志里的全量数字不得被同步改写"] = (t) => {
+  const dir = makeFixture();
+  try {
+    const file = nodePath.join(dir, "HANDOFF.md");
+    const before = nodeFs.readFileSync(file, "utf8");
+    const historyBefore = before.slice(before.indexOf("\n---", before.indexOf("## ✅ 当前状态")));
+    breakPassedIn(dir);
+    const w = run(["--write", `--root=${dir}`]);
+    t.eq(w.status, 0, `--write 必须成功：${String(w.stdout ?? "")}${String(w.stderr ?? "")}`);
+    const after = nodeFs.readFileSync(file, "utf8");
+    const historyAfter = after.slice(after.indexOf("\n---", after.indexOf("## ✅ 当前状态")));
+    t.eq(historyAfter, historyBefore, "历史追加日志必须逐字保持（包括当时的 passed/skipped/failed 与日期）");
+    t.includes(after.slice(0, after.indexOf("\n---", after.indexOf("## ✅ 当前状态"))), "failed（", "现行块必须带实测日期说明");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
 
 tests["文档数字 6：解析口径 —— C36.1 / C322（已回滚）同样算「一条条目」"] = (t) => {
   const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "docnums-cl-"));

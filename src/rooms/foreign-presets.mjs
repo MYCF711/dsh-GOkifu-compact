@@ -99,22 +99,12 @@ export function extractPresetBlocks(text) {
 /** 块里有没有声明原生压缩后端（跳过注释与块标量里的示例）。 */
 export function hasNativeCompaction(blockText) {
   const lines = splitLines(blockText);
-  let skipScalarIndent = -1;
+  const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line.trim() === "") continue;
+    if (scalars.skipLine(line)) continue;
     const lead = trimStartLength(line);
-    if (skipScalarIndent >= 0) {
-      if (lead > skipScalarIndent) continue;
-      skipScalarIndent = -1;
-    }
     const content = line.slice(lead);
-    if (content.startsWith("#")) continue;
-    const scalarIndent = blockScalarHeaderIndent(content);
-    if (scalarIndent !== null) {
-      skipScalarIndent = lead + scalarIndent;
-      continue;
-    }
     if (/^(?:-\s+)?id:\s*compaction-basic\s*(?:#.*)?$/.test(content)) return true;
   }
   return false;
@@ -131,24 +121,80 @@ export function hasNativeCompaction(blockText) {
 export function blockScalarHeaderIndent(content) {
   const text = String(content ?? "");
   if (text === "") return null;
-  let pos = 0;
-  let seqCount = 0;
-  for (;;) {
-    const m = /^-\s+/.exec(text.slice(pos));
-    if (m === null) break;
-    pos += m[0].length;
-    seqCount += 1;
-  }
-  const rest = text.slice(pos);
+  const { rest, pos } = splitSeqPrefix(text);
   // YAML 块标量头允许节点属性前缀（tag/anchor）：`suffix: !!str |-`、`- !!str |`、`&a !!str |`。
   const props = "(?:[!&]\\S*\\s+)*";
   const scalar = "[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$";
   const indicator = new RegExp(`^${props}${scalar}`);
   if (indicator.test(rest)) return 0;
-  const keyWithScalar = new RegExp(
-    `^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\\s*:\\s*${props}${scalar}`,
-  );
+  const key = "(?:[A-Za-z0-9_.-]+|'[^']*'|\"[^\"]*\")";
+  const keyWithScalar = new RegExp(`^${key}\\s*:\\s*${props}${scalar}`);
   return keyWithScalar.test(rest) ? pos : null;
+}
+
+function splitSeqPrefix(content) {
+  let pos = 0;
+  for (;;) {
+    const m = /^-\s+/.exec(content.slice(pos));
+    if (m === null) break;
+    pos += m[0].length;
+  }
+  return { pos, rest: content.slice(pos) };
+}
+
+/** 属性行（例如 `suffix: !!str` / `- suffix: &a !!str`）后面另起一行写 `|` 时，正文边界取父键列。 */
+function blockScalarPropertyParentIndent(content) {
+  const text = String(content ?? "");
+  if (text === "" || text.startsWith("#")) return null;
+  const { pos, rest } = splitSeqPrefix(text);
+  const key = "(?:[A-Za-z0-9_.-]+|'[^']*'|\"[^\"]*\")";
+  const propsOnly = "(?:[!&]\\S*\\s*)+(?:#.*)?$";
+  if (new RegExp(`^${propsOnly}`).test(rest)) return pos === 0 ? 0 : 0;
+  if (new RegExp(`^${key}\\s*:\\s*${propsOnly}`).test(rest)) return pos;
+  return null;
+}
+
+/**
+ * 逐行块标量跳过器：识别普通同行头、节点属性换行后再写 `|`/`>`，以及其正文范围。
+ * 返回 `skipLine(line) === true` 表示该行属于块标量头/正文，不得当成 YAML 成员扫描。
+ */
+export function createBlockScalarTracker() {
+  let skipIndent = -1;
+  let pendingBoundary = null;
+  const props = "(?:[!&]\\S*\\s+)*";
+  const scalar = "[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$";
+  const indicatorOnly = new RegExp(`^${props}${scalar}`);
+  return {
+    skipLine(line) {
+      if (line.trim() === "") return true;
+      const lead = trimStartLength(line);
+      const content = line.slice(lead);
+      if (skipIndent >= 0) {
+        if (lead > skipIndent) return true;
+        skipIndent = -1;
+      }
+      if (content.startsWith("#")) return true;
+      if (pendingBoundary !== null) {
+        if (indicatorOnly.test(content)) {
+          skipIndent = pendingBoundary;
+          pendingBoundary = null;
+          return true;
+        }
+        pendingBoundary = null;
+      }
+      const scalarIndent = blockScalarHeaderIndent(content);
+      if (scalarIndent !== null) {
+        skipIndent = lead + scalarIndent;
+        return true;
+      }
+      const propertyParent = blockScalarPropertyParentIndent(content);
+      if (propertyParent !== null) {
+        pendingBoundary = lead + propertyParent;
+        return true;
+      }
+      return false;
+    },
+  };
 }
 
 /** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 支持映射键、序列项映射键与 `|2-` / `|-2`。 */
@@ -159,22 +205,12 @@ export function isBlockScalarHeader(content) {
 /** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */
 export function hasEngineCompaction(blockText) {
   const lines = splitLines(blockText);
-  let skipScalarIndent = -1;
+  const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line.trim() === "") continue;
+    if (scalars.skipLine(line)) continue;
     const lead = trimStartLength(line);
-    if (skipScalarIndent >= 0) {
-      if (lead > skipScalarIndent) continue;
-      skipScalarIndent = -1;
-    }
     const content = line.slice(lead);
-    if (content.startsWith("#")) continue;
-    const scalarIndent = blockScalarHeaderIndent(content);
-    if (scalarIndent !== null) {
-      skipScalarIndent = lead + scalarIndent;
-      continue;
-    }
     const idMatch = /^(?:-\s+)?id:\s*gokifu-compact\s*(?:#.*)?$/.exec(content);
     if (idMatch === null) continue;
     const isListItem = content.startsWith("-");
@@ -200,23 +236,11 @@ export function hasEngineCompaction(blockText) {
  */
 export function swapCompaction(blockText) {
   const lines = splitLines(blockText);
+  const scalars = createBlockScalarTracker();
   let swapped = false;
-  let skipScalarIndent = -1;
   for (let i = 0; i < lines.length - 1; i += 1) {
     const line = lines[i];
-    if (line.trim() === "") continue;
-    const lead = trimStartLength(line);
-    if (skipScalarIndent >= 0) {
-      if (lead > skipScalarIndent) continue;
-      skipScalarIndent = -1;
-    }
-    const content = line.slice(lead);
-    if (content.startsWith("#")) continue;
-    const scalarIndent = blockScalarHeaderIndent(content);
-    if (scalarIndent !== null) {
-      skipScalarIndent = lead + scalarIndent;
-      continue;
-    }
+    if (scalars.skipLine(line)) continue;
     const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(line);
     const nameLine = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/.exec(lines[i + 1]);
     if (idLine === null || nameLine === null) continue;
@@ -260,7 +284,14 @@ export function listBundlePatchFiles(pkgDir, onError = null) {
   const dir = String(pkgDir ?? "");
   if (dir === "") return files;
   const rootPatch = nodePath.join(dir, "cordis.patch.yml");
-  if (nodeFs.existsSync(rootPatch)) files.push(rootPatch);
+  try {
+    if (nodeFs.statSync(rootPatch).isFile()) files.push(rootPatch);
+  } catch (error) {
+    // 仅 ENOENT 视为可选根 patch 不存在；ELOOP/EACCES 等读取错误必须交给规划器。
+    if (error?.code !== "ENOENT" && typeof onError === "function") {
+      onError(`无法访问 ${rootPatch}：${String(error?.message ?? error)}`);
+    }
+  }
   const presetsDir = nodePath.join(dir, "presets");
   try {
     for (const f of nodeFs.readdirSync(presetsDir).sort()) {

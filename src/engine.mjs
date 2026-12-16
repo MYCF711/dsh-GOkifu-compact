@@ -832,10 +832,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const realWorldHashOf = st.worldHashOf;
     const setSyntheticWorldHash = () => {
       replayState.worldHashOf = () => {
-        const touched = Array.isArray(replayState.touched) ? replayState.touched : [];
-        // 状态标识必须绑定当前事件 seq，而不是仅在本次回放内的状态计数：
-        // 部分回放首次跳过早期步骤、重试补回时计数会重排，若仍用计数会让不同 seq 撞出同一哈希。
-        return hashSet(["replay-state", String(replayEventSeq), ...touched]);
+        // 状态标识只绑定回放命名空间与当前事件 seq（不混入文件名/触碰集合）：
+        // 不同事件序号各自成节点，且路径字符串不会与序号编码混淆。
+        return hashSet([JSON.stringify(["replay-state", Number(replayEventSeq)])]);
       };
     };
     setSyntheticWorldHash();
@@ -3804,27 +3803,53 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           ...(persistError === null ? {} : { persistError }),
         };
       }
+      // 折痕基线已提交：先把候选图原位并入常驻图（保持对象身份不变，补账 pin / 调用方引用不失效）。
+      // 但只有 delta 清理也确认成功时才算完整落盘；否则保留 dirty 与 fullFlushPending，等下一次 full 重写。
+      const fullSuccess = written !== null && written !== undefined && written.ok === true;
+      const deltaCleared = fullSuccess || written?.deltaCleared === true;
       // 提交成功后把候选图内容原位并入已有常驻图，保持对象身份不变（补账 pin / 调用方引用不失效）。
       const resident = this.graphs.get(id);
       if (resident !== undefined && resident !== null && resident !== candidate) {
         for (const key of Object.keys(resident)) delete resident[key];
         Object.assign(resident, candidate);
-        clearDirty(resident);
+        if (deltaCleared) clearDirty(resident);
         this.graphs.set(id, resident);
       } else {
-        clearDirty(candidate);
+        if (deltaCleared) clearDirty(candidate);
         this.graphs.set(id, candidate);
       }
-      if (written !== null && written !== undefined && written.ok === true) {
+      if (fullSuccess) {
+        this.fullFlushPending.delete(id);
         // ★ C656：这条 full 写就是补折的提交点 —— 必须进「落盘结局表」，
         //   否则回收闸门永远看到 no-full-flush（补过的会话白留一份图在内存里）。
         this.#noteFlush(id, written, { full: true });
-      } else {
-        this.ctx.logger?.warn?.(
-          `chess-context: 离线补折落盘返回失败（${written?.error ?? String(flushError ?? "unknown")}），但磁盘基线已包含本轮折痕；按已提交处理`,
+      } else if (deltaCleared) {
+        this.fullFlushPending.add(id);
+        this.#noteFlush(
+          id,
+          { ...(written ?? {}), ok: false, error: String(written?.error ?? flushError?.message ?? "delta 清理状态未确认") },
+          { full: true },
         );
-        this.fullFlushPending.delete(id);
-        this.#noteFlush(id, { ...(written ?? {}), ok: true, baselineReplaced: true }, { full: true });
+        this.ctx.logger?.warn?.(
+          `chess-context: 离线补折基线已提交，但落盘调用返回失败（${written?.error ?? String(flushError ?? "unknown")}）；待下一次全量写入确认`,
+        );
+      } else {
+        this.fullFlushPending.add(id);
+        this.#noteFlush(
+          id,
+          {
+            ...(written ?? {}),
+            ok: false,
+            dirtyKept: true,
+            baselineReplaced: true,
+            deltaCleared: false,
+            error: `折痕基线已提交但 delta 清理失败：${written?.error ?? String(flushError ?? "unknown")}`,
+          },
+          { full: true },
+        );
+        this.ctx.logger?.warn?.(
+          `chess-context: 离线补折基线已提交，但 delta 清理未确认（${written?.error ?? String(flushError ?? "unknown")}）；保留待全量写入`,
+        );
       }
       this.ctx.logger?.info?.(
         `chess-context: 离线补折完成 ${applied.marksAdded} 段（段 ${lastChunk.start}-${lastChunk.end}，` +

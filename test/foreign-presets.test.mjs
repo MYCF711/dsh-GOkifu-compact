@@ -881,6 +881,32 @@ tests["F23 显式空 activeBundles 且 node_modules 缺失仍返回 complete；�
   }
 };
 
+tests["F22b 多行节点属性后另起一块标量头：正文按父键列跳过，不误改示例"] = (t) => {
+  const text = [
+    "- id: preset-ops-ptc",
+    "  config:",
+    "    plugins:",
+    "      - id: demo",
+    "        suffix: !!str",
+    "          |",
+    "          - id: compaction-basic",
+    "            name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - suffix: !!str",
+    "          |",
+    "          - id: compaction-basic",
+    "            name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  t.eq(hasNativeCompaction(text), true, "真实 compaction-basic 仍在");
+  const swapped = swapCompaction(text);
+  t.ok(swapped !== null, "真实成员被替换");
+  t.eq((swapped.match(/- id: compaction-basic/g) ?? []).length, 2, "两个块标量里的示例都必须保持原样");
+  t.eq((swapped.match(/name: '@deepseek-ai\/dsh-compaction-basic'/g) ?? []).length, 2, "示例 name 不得被替换");
+  t.eq((swapped.match(/- id: gokifu-compact/g) ?? []).length, 1, "只替换真实 plugins 成员");
+};
+
 tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时文件不读 .pending"] = async (t) => {
   const ui = await import("../src/ui.mjs");
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-ui-source-"));
@@ -890,7 +916,8 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     nodeFs.mkdirSync(bundleDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-good"] } } }), "utf8");
     const patchFile = nodePath.join(bundleDir, "cordis.patch.yml");
-    nodeFs.writeFileSync(patchFile, PRESET_WITH_FOREIGN_ALL, "utf8");
+    const combinedPatch = (spec) => `${PRESET_WITH_FOREIGN_ALL.replace('foreignPresets: all', `foreignPresets: ${spec}`)}\n${OPS_PATCH}`;
+    nodeFs.writeFileSync(patchFile, combinedPatch("all"), "utf8");
 
     const originalRead = nodeFs.readFileSync;
     nodeFs.readFileSync = function injectedRead(file, ...args) {
@@ -916,11 +943,13 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     t.eq(ok.planningError, undefined, "正常读取无 planningError");
 
     // 实时配置写 ""，面板保存的 .pending 写 all：面板可展示待应用值，退出规划必须仍按实时 ""。
-    const liveEmpty = PRESET_WITH_FOREIGN_ALL.replace("foreignPresets: all", 'foreignPresets: ""');
-    nodeFs.writeFileSync(patchFile, liveEmpty, "utf8");
-    nodeFs.writeFileSync(`${patchFile}.pending`, PRESET_WITH_FOREIGN_ALL, "utf8");
+    // 夹具里必须有可被 all 接管的第三方活动 preset（含 compaction-basic），否则测不出 pending 是否漏读。
+    nodeFs.writeFileSync(patchFile, combinedPatch('""'), "utf8");
+    nodeFs.writeFileSync(`${patchFile}.pending`, combinedPatch("all"), "utf8");
     t.eq(ui.readForeignPresetsSpecInfo(root, "desktop").value, "all", "面板默认读取 pending 展示待应用配置");
-    t.eq(ui.planForeignRows(root, "desktop").spec, "all", "默认规划与面板一致读 pending");
+    const pendingPlan = ui.planForeignRows(root, "desktop");
+    t.eq(pendingPlan.spec, "all", "默认规划与面板一致读 pending");
+    t.eq(pendingPlan.rows.some((row) => row.id === "preset-ops-ptc"), true, "读 .pending 的 all 必须能生成第三方 preset 覆盖");
     const livePlan = ui.planForeignRows(root, "desktop", { includePending: false });
     t.eq(livePlan.spec, "", "退出规划只读实时 bundle 文件");
     t.eq(livePlan.rows.length, 0, "尚未应用 all 时不产出机器级覆盖");
@@ -946,6 +975,7 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     const homePatchFile = nodePath.join(root, "cordis.patch.yml");
     const homeText = nodeFs.existsSync(homePatchFile) ? nodeFs.readFileSync(homePatchFile, "utf8") : "";
     t.eq(homeText.includes("dsh-gokifu-compact/engine"), false, "退出规划不得用 .pending 的 all 写出机器级覆盖");
+    t.eq(homeText.includes("preset-ops-ptc"), false, "退出规划不得写出 pending 中的第三方 preset 覆盖");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

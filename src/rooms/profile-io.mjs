@@ -19,10 +19,16 @@ import nodePath from "node:path";
 export function readProfileBundlesState(profileDir) {
   const file = nodePath.join(profileDir, "package.json");
   try {
-    if (!nodeFs.existsSync(file)) return { ok: false, bundles: [], reason: `缺少 ${file}` };
+    let text;
+    try {
+      text = nodeFs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return { ok: false, missing: true, bundles: [], reason: `缺少 ${file}` };
+      return { ok: false, bundles: [], reason: `无法读取 ${file}：${String(error?.message ?? error)}` };
+    }
     let pkg;
     try {
-      pkg = JSON.parse(nodeFs.readFileSync(file, "utf8"));
+      pkg = JSON.parse(text);
     } catch (error) {
       return { ok: false, bundles: [], reason: `package.json 不是合法 JSON：${String(error?.message ?? error)}` };
     }
@@ -43,7 +49,10 @@ export function readProfileBundlesState(profileDir) {
     const raw = pkg?.dsh?.profile?.bundles;
     if (raw === undefined) return { ok: true, bundles: [] };
     if (!Array.isArray(raw)) return { ok: false, bundles: [], reason: "dsh.profile.bundles 不是数组" };
-    return { ok: true, bundles: raw.filter((b) => typeof b === "string" && b.trim() !== "") };
+    if (raw.some((b) => typeof b !== "string" || b.trim() === "")) {
+      return { ok: false, bundles: [], reason: "dsh.profile.bundles 的每个条目都必须是非空白字符串" };
+    }
+    return { ok: true, bundles: raw };
   } catch (error) {
     return { ok: false, bundles: [], reason: String(error?.message ?? error) };
   }

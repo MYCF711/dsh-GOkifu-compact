@@ -389,8 +389,10 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
     nodeFs.writeFileSync(existing, `${process.pid}:${oldTs}:beef2`, "utf8");
 
     const originalWrite = nodeFs.writeFileSync;
+    let injectedWriteCalls = 0;
     nodeFs.writeFileSync = function injectedWrite(file, ...args) {
       if (typeof file === "number") {
+        injectedWriteCalls += 1;
         const error = new Error("injected-write-EIO");
         error.code = "EIO";
         throw error;
@@ -403,15 +405,29 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
     } finally {
       nodeFs.writeFileSync = originalWrite;
     }
+    t.eq(injectedWriteCalls, 1, "故障必须实际注入到本次新建 claim 的 token 写入");
     t.eq(failed.wrote, false, "claim 写入失败不能继续");
     t.eq(failed.reason, "lock-init-failed", `明确报告初始化失败：${JSON.stringify(failed)}`);
     t.eq(nodeFs.existsSync(existing), true, "已有 claim 绝不能被本次失败清理误删");
     t.eq(nodeFs.existsSync(homePatch), false, "未拿到锁不写盘");
     t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "只清理本次创建失败的 claim");
 
+    // 用固定时钟/随机数把候选 claim 路径钉到 fixture 中真实已存在的文件上，
+    // 并只拦截 basename 匹配的候选路径；断言确实发生了 EEXIST 碰撞且已有文件不被清理。
+    nodeFs.rmSync(existing, { force: true });
+    const fixedTs = 1700000000000;
+    const originalNow = Date.now;
+    const originalRandom = Math.random;
+    Date.now = () => fixedTs;
+    Math.random = () => 0.25;
+    const nonce = Math.floor(0.25 * 0x7fffffff).toString(16);
+    const collisionExisting = nodePath.join(home, `${prefix}${process.pid}-${fixedTs}-${nonce}0`);
+    nodeFs.writeFileSync(collisionExisting, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
     const originalOpen = nodeFs.openSync;
+    const injectedOpenPaths = [];
     nodeFs.openSync = function injectedOpen(file, ...args) {
-      if (String(file).startsWith(prefix)) {
+      if (nodePath.basename(String(file)).startsWith(prefix)) {
+        injectedOpenPaths.push(String(file));
         const error = new Error("injected-EEXIST");
         error.code = "EEXIST";
         throw error;
@@ -423,10 +439,14 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
       collision = healHomePatch({ home, profile: "desktop", now: 812 });
     } finally {
       nodeFs.openSync = originalOpen;
+      Date.now = originalNow;
+      Math.random = originalRandom;
     }
+    t.eq(injectedOpenPaths.length > 0, true, "EEXIST 故障必须实际注入到 claim open");
+    t.eq(injectedOpenPaths[0], collisionExisting, "第一次碰撞必须尝试打开 fixture 中已存在的同一路径");
     t.eq(collision.wrote, false, "一直 EEXIST 不能写入");
     t.eq(collision.reason, "lock-timeout", `轮询耗尽报超时：${JSON.stringify(collision)}`);
-    t.eq(nodeFs.existsSync(existing), true, "EEXIST 时绝不删除已存在 claim");
+    t.eq(nodeFs.existsSync(collisionExisting), true, "EEXIST 时绝不删除已存在 claim");
     t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "没有留下额外 claim");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });

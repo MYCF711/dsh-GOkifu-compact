@@ -15,8 +15,14 @@ tests["C306 readProfileBundles：正常/缺文件/坏 JSON/非数组 都要给�
   const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "profile-io-"));
   try {
     // ① 正常
-    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["a", "b", ""] } } }), "utf8");
-    t.eq(readProfileBundles(dir), ["a", "b"], "空串要被过滤");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["a", "b"] } } }), "utf8");
+    t.eq(readProfileBundles(dir), ["a", "b"], "正常数组原样返回");
+    for (const bad of [["a", ""], ["a", "   "], ["a", null], ["a", 1]]) {
+      nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: bad } } }), "utf8");
+      const state = readProfileBundlesState(dir);
+      t.eq(state.ok, false, `非法 bundle 条目 ${JSON.stringify(bad[1])} 不能静默过滤`);
+      t.eq(readProfileBundles(dir).length, 0, "非法条目时不产出半截清单");
+    }
 
     // ② 不是数组
     nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: "x" } } }), "utf8");

@@ -142,6 +142,39 @@ tests["S5 真帧边界：中间帧 magic 损坏/截断不丢后帧，badFrames �
   t.includes(trunc.text, "session/start", "截断帧之前的完整帧仍然解出");
 };
 
+tests["S5b 合法可跳过帧不拆 UTF-8；损坏缺口重置 decoder 与行 carry（不拼假事件）"] = (t) => {
+  const home = mkHome();
+  const skippable = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+  const emojiLine = Buffer.from(`${JSON.stringify({ type: "user/message", seq: 1, data: { text: "😀" } })}\n`, "utf8");
+  const emojiAt = emojiLine.indexOf(Buffer.from("😀", "utf8"));
+  const cut = emojiAt + 2; // 把 4 字节 emoji 拆到两帧
+  const fA = nodeZlib.zstdCompressSync(emojiLine.subarray(0, cut));
+  const fB = nodeZlib.zstdCompressSync(emojiLine.subarray(cut));
+  const file = nodePath.join(home, "sessions", "p", "skippable", "session.v4.jsonl.zstd");
+  nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
+  nodeFs.writeFileSync(file, Buffer.concat([fA, skippable, fB]));
+  const events = [];
+  const stats = streamSessionEvents(file, (event) => { events.push(event); });
+  t.eq(stats.badFrames, 0, "合法可跳过帧不计坏帧");
+  t.eq(stats.badLines, 0, "跨帧 emoji 不得拆成 U+FFFD 坏行");
+  t.eq(events.length, 1, "跨帧 emoji 行仍解析为一条事件");
+  t.eq(events[0]?.data?.text, "😀", "emoji 完整保留");
+
+  const partial = Buffer.from('{"type":"user/message","seq":1', "utf8");
+  const tail = Buffer.from('}\n{"type":"user/message","seq":2}\n', "utf8");
+  const g1 = nodeZlib.zstdCompressSync(partial);
+  const gap = Buffer.from("XXXX", "utf8");
+  const g2 = nodeZlib.zstdCompressSync(tail);
+  const file2 = nodePath.join(home, "sessions", "p", "gap-carry", "session.v4.jsonl.zstd");
+  nodeFs.mkdirSync(nodePath.dirname(file2), { recursive: true });
+  nodeFs.writeFileSync(file2, Buffer.concat([g1, gap, g2]));
+  const events2 = [];
+  const stats2 = streamSessionEvents(file2, (event) => { events2.push(event); });
+  t.eq(events2.filter((e) => e?.seq === 1).length, 0, "损坏缺口两侧残片不得拼成假 seq1 事件");
+  t.eq(events2.filter((e) => e?.seq === 2).length, 1, "缺口后的完整新事件仍正常解析");
+  t.ok(stats2.badLines >= 1, "缺口后的残片行计入 badLines");
+};
+
 tests["S6 日志身份头与目录名精确匹配：拒绝前缀碰撞与无头/错头日志"] = (t) => {
   const home = mkHome();
   const exactFile = nodePath.join(home, "sessions", `--proj-abc--`, "session-abc", "session.v4.jsonl.zstd");

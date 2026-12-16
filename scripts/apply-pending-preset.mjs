@@ -58,7 +58,23 @@ function atomicReplace(livePath, text) {
 if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fileURLToPath(import.meta.url))) {
   const home = flagValue("home") || resolveHome();
   const profileValue = flagValue("profile");
-  const profile = typeof profileValue === "string" && profileValue.trim() !== "" ? profileValue.trim() : "desktop";
+  const rawArgs = process.argv.slice(2);
+  const profileFlagIndex = rawArgs.findIndex((a) => a === "--profile" || a.startsWith("--profile="));
+  let profile = "desktop";
+  if (profileFlagIndex >= 0) {
+    const rawFlag = rawArgs[profileFlagIndex];
+    let rawValue;
+    if (rawFlag.includes("=")) rawValue = rawFlag.slice("--profile=".length);
+    else {
+      rawValue = rawArgs[profileFlagIndex + 1];
+      if (rawValue === undefined || rawValue.startsWith("-")) rawValue = undefined;
+    }
+    if (typeof rawValue !== "string" || rawValue.trim() === "" || typeof profileValue !== "string" || profileValue.trim() === "") {
+      console.error("apply-pending-preset · --profile 需要一个非空的 profile 值；未处理任何 .pending");
+      process.exit(2);
+    }
+    profile = profileValue.trim();
+  }
   console.log(`apply-pending-preset · home=${home} · profile=${profile} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
   let applied = 0, skipped = 0;
   for (const preset of findPresetFiles(home, profile)) {

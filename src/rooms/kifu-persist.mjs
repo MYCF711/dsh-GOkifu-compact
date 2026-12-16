@@ -114,6 +114,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const treeWritten = new Set();
   /** 已进入 graph.json/delta 但还没写过 nodes/<id>.md 的节点（fold 时补写）。 */
   const nodesPendingMd = new Map();
+  /** 基线已替换但 delta 清理失败的会话：下一次 flush 必须全量重写基线并清掉残留旧帧。 */
+  const needsFullRewrite = new Set();
 
   const warn = (line) => {
     try {
@@ -146,8 +148,18 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const graph = fromJSON(text);
       const base = base16(text);
       baseHash.set(key, base);
-      if (port.existsSync(p.deltaFile)) {
-        const dtext = port.readFileSync(p.deltaFile, "utf8");
+      let dtext = null;
+      try {
+        dtext = port.readFileSync(p.deltaFile, "utf8");
+      } catch (readDeltaError) {
+        if (readDeltaError?.code !== "ENOENT" && !/ENOENT/.test(String(readDeltaError?.message ?? readDeltaError))) {
+          // delta 读取失败（EIO/EACCES 等）不代表 delta 或基线损坏：保留有效基线，也不改名/截断 delta。
+          truncatedFrames = 1;
+          deltaDropped = `读取 delta 失败：${String(readDeltaError?.message ?? readDeltaError)}`;
+          warn(`chess-context: delta 读取失败（${deltaDropped}），本次只加载基线并保留 delta 文件`);
+        }
+      }
+      if (dtext !== null) {
         // ★ C695（AB 复核 MAJOR）：**delta 的问题不许毁掉基线**。
         //   旧代码把 `applyDelta` 放在同一个 try 里 ⇒ 只要 delta 里有一帧版本不符 / 结构怪，
         //   异常就会冒到外层 catch，把**已经成功解析的基线整份丢弃**、改成空图
@@ -304,6 +316,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let wroteBaseline = false;
     let wroteDelta = false;
     let baselineReplaced = false;
+    let deltaCleared = false;
+    const mustFull = full === true || needsFullRewrite.has(key);
     try {
       port.mkdirSync(p.dir, { recursive: true });
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。
@@ -380,6 +394,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         baseHash.set(key, base16(text));
         step("rename");
         port.writeFileSync(p.deltaFile, "", "utf8");
+        deltaCleared = true;
+        needsFullRewrite.delete(key);
         step("delta");
         wroteBaseline = true;
       } else {
@@ -391,7 +407,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const baseBytes = port.statSync(p.graphFile).size;
         const deltaBytes = port.existsSync(p.deltaFile) ? port.statSync(p.deltaFile).size : 0;
         const compactLimit = Math.max(DELTA_COMPACT_MIN, Math.floor(baseBytes * DELTA_COMPACT_RATIO));
-        if (full || deltaBytes > compactLimit) {
+        if (mustFull || deltaBytes > compactLimit) {
           const text = toJSON(graph);
           const tmp = `${p.graphFile}.tmp`;
           port.writeFileSync(tmp, text, "utf8");
@@ -401,6 +417,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           baseHash.set(key, base16(text));
           step("rename");
           port.writeFileSync(p.deltaFile, "", "utf8");
+          deltaCleared = true;
+          needsFullRewrite.delete(key);
           step("delta");
           wroteBaseline = true;
         } else if (!dirty.empty) {
@@ -411,12 +429,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       clearDirty(graph);
       step("clearDirty");
-      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced };
+      return { ok: true, baseHash: baseHash.get(key), wroteBaseline, wroteDelta, baselineReplaced, deltaCleared };
     } catch (error) {
       // ★ A2-2 行为变更②：不吞错、也**不清 dirty** —— 下次 flush 会把这一轮变更一起写下去。
       // baselineReplaced 表示 graph.json rename 已成功（即便后续 delta 清理失败），
       // 供引擎用只读基线校验确认提交状态，避免误报失败。
-      return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced };
+      if (baselineReplaced && !deltaCleared) needsFullRewrite.add(key);
+      return { ok: false, error: String(error?.message ?? error), dirtyKept: true, baselineReplaced, deltaCleared };
     }
   }
 

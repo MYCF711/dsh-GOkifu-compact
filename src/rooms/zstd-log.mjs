@@ -85,24 +85,29 @@ function zstdFrameEnd(b, start) {
   return cur;
 }
 
-const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-const SKIPPABLE_TAIL_BYTES = Buffer.from([0x2a, 0x4d, 0x18]);
+const FRAME_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const SKIPPABLE_MAGIC_TAIL = Buffer.from([0x2a, 0x4d, 0x18]);
 
-/** 从 from 起找下一个看起来像 zstd 帧魔数的位置（仅在边界损坏后重新同步时使用，原生 indexOf）。 */
+/** 从 from 起向前搜索下一个标准帧或可跳过帧魔数；原生 indexOf 单次前进，总耗时为 O(n)。 */
 function findNextFrameMagic(b, from) {
   const start = Math.max(0, from);
-  const magic = ZSTD_MAGIC_BYTES;
-  let best = b.indexOf(magic, start);
-  let tail = b.indexOf(SKIPPABLE_TAIL_BYTES, start);
-  while (tail >= 0) {
+  const magic = FRAME_MAGIC;
+  const standard = b.indexOf(magic, start);
+  let skippable = -1;
+  let probe = start;
+  for (;;) {
+    const tail = b.indexOf(SKIPPABLE_MAGIC_TAIL, probe);
+    if (tail < 0) break;
     const at = tail - 1;
     if (at >= start && b[at] >= 0x50 && b[at] <= 0x5f) {
-      if (best < 0 || at < best) best = at;
+      skippable = at;
       break;
     }
-    tail = b.indexOf(SKIPPABLE_TAIL_BYTES, tail + 1);
+    probe = tail + SKIPPABLE_MAGIC_TAIL.length;
   }
-  return best;
+  if (standard < 0) return skippable;
+  if (skippable < 0) return standard;
+  return Math.min(standard, skippable);
 }
 
 /**
@@ -373,15 +378,28 @@ export function streamSessionEvents(logFile, onEvent) {
     carry = out.stopped ? "" : joined.slice(idx);
   };
   // 相邻有效帧之间复用同一个增量 UTF-8 解码器：合法日志里一个中文字符/emoji 可能跨帧拆开，
-  // 逐帧 toString 会把两半都变成 U+FFFD。遇到损坏帧或边界不连续时刷新并重置解码器。
+  // 逐帧 toString 会把两半都变成 U+FFFD。合法可跳过帧只是偏移间隔，不打断解码/行状态；
+  // 只有真正的损坏缺口或解压失败才同时重置解码器与 carry（避免缺口两侧残片拼成一条假事件）。
   let decoder = new StringDecoder("utf8");
   let lastEnd = -1;
-  for (let k = 0; k < standardFrames.length && !out.stopped; k += 1) {
+  const resetDecoderAndLine = () => {
+    decoder = new StringDecoder("utf8");
+    carry = "";
+  };
+  for (const frame of scan.frames) {
+    if (out.stopped) break;
+    if (frame.skippable) {
+      // 只有与上一段连续时才推进边界；损坏缺口后的可跳过帧不能凭空建立连续关系。
+      if (lastEnd === frame.start) lastEnd = frame.end;
+      continue;
+    }
     out.processedFrames += 1;
-    const frame = standardFrames[k];
     if (lastEnd !== frame.start) {
-      if (lastEnd >= 0) feedText(decoder.end());
-      decoder = new StringDecoder("utf8");
+      if (lastEnd >= 0) resetDecoderAndLine();
+      else {
+        decoder = new StringDecoder("utf8");
+        carry = "";
+      }
     }
     let raw;
     try {
@@ -389,8 +407,7 @@ export function streamSessionEvents(logFile, onEvent) {
       out.okFrames += 1;
     } catch {
       out.badFrames += 1;
-      decoder.end();
-      decoder = new StringDecoder("utf8");
+      resetDecoderAndLine();
       lastEnd = -1;
       continue; /* 损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
     }

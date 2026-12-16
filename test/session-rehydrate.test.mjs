@@ -1095,6 +1095,8 @@ tests["R26 重试预算耗尽：下一条事件不扫描 sessions/、不调用 s
       snapshotCalls += 1;
       throw new Error("snapshot should not be called when retry throttled");
     };
+    // 让 30s 本地日志索引缓存过期（5 分钟重试窗口仍有效）：若预算检查前先查日志，会重建索引并遍历 sessions/。
+    engine.sessionLogIndexCache.clear();
     try {
       await ctx.emitRaw("session/event", session, userMessageEvent(13, "预算耗尽后的新事件"));
     } finally {

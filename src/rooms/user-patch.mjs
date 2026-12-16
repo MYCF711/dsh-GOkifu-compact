@@ -158,10 +158,14 @@ export function profileExistsUnderHome(home, name) {
   ) {
     return false;
   }
+  const profilePath = nodePath.join(home, "profiles", name);
   try {
-    return nodeFs.existsSync(nodePath.join(home, "profiles", name));
-  } catch {
+    nodeFs.statSync(profilePath);
     return true;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    // EACCES/ELOOP/EIO 等无法确认时必须抛错，让规划失败并保留旧覆盖，不能误判为孤儿 profile。
+    throw new Error(`无法确认 profile ${name} 是否存在：${String(error?.message ?? error)}`);
   }
 }
 
@@ -250,6 +254,16 @@ export function healHomePatch({
   let claimPath = null;
   let claimToken = null;
   let claimPrefix = null;
+  let tempPath = null;
+  const cleanupTemp = () => {
+    if (tempPath === null) return;
+    try {
+      nodeFs.unlinkSync(tempPath);
+    } catch {
+      /* ignore */
+    }
+    tempPath = null;
+  };
   const sleep = (ms) => {
     try {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -507,32 +521,26 @@ export function healHomePatch({
           const backupPath =
             attempt === 0 ? `${homePatch}.bak-before-gokifu-${now}` : `${homePatch}.bak-before-gokifu-${now}-${attempt}`;
           nodeFs.copyFileSync(homePatch, backupPath);
-        } catch {
-          /* 备份失败不阻断（写入本身是幂等的：托管段可重算） */
+        } catch (error) {
+          return { wrote: false, reason: "backup-failed", detail: String(error?.message ?? error) };
         }
       }
       const temp = `${homePatch}.tmp-gokifu-${process.pid}-${attempt}`;
+      tempPath = temp;
       nodeFs.writeFileSync(temp, finalPlan.next, "utf8");
       const lease = verifyLease();
       const verifyHome = readHome();
       const verifyProfile = readProfile();
       if (!lease.ok) {
-        try {
-          nodeFs.unlinkSync(temp);
-        } catch {
-          /* ignore */
-        }
+        cleanupTemp();
         return lease.detail ? { wrote: false, reason: lease.reason, detail: lease.detail } : { wrote: false, reason: lease.reason };
       }
       if (verifyHome !== homeText || verifyProfile !== profileText) {
-        try {
-          nodeFs.unlinkSync(temp);
-        } catch {
-          /* ignore */
-        }
+        cleanupTemp();
         continue;
       }
       nodeFs.renameSync(temp, homePatch);
+      tempPath = null;
       const result = { wrote: true, ids: finalPlan.ids, path: homePatch };
       if (resolutionError) result.warning = resolutionError;
       if (finalPlan.foreignConflict) {
@@ -549,6 +557,7 @@ export function healHomePatch({
   } catch (error) {
     return { wrote: false, reason: String(error?.message ?? error) };
   } finally {
+    cleanupTemp();
     if (claimPath !== null) {
       try {
         nodeFs.unlinkSync(claimPath);
