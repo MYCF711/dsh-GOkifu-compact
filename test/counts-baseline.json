@@ -1,5 +1,5 @@
 {
-  "total": 2297,
+  "total": 2300,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -55,7 +55,7 @@
     "docs-commands.test.mjs": 8,
     "docs-index-check.test.mjs": 4,
     "docs-numbers.test.mjs": 12,
-    "doctor-cli.test.mjs": 47,
+    "doctor-cli.test.mjs": 49,
     "doctor-fixes.test.mjs": 12,
     "doctor-perf.test.mjs": 11,
     "doctor-silent-stop.test.mjs": 7,
@@ -66,7 +66,7 @@
     "evidence-consistency.test.mjs": 25,
     "evidence-privacy.test.mjs": 8,
     "fact-guard.test.mjs": 0,
-    "facts-prompt.test.mjs": 7,
+    "facts-prompt.test.mjs": 8,
     "fictitious-gap.test.mjs": 3,
     "finish-reason.test.mjs": 12,
     "fold-boundary.test.mjs": 4,
@@ -260,8 +260,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2681,
-  "passedAt": "2026-12-16T10:50:32.664Z",
+  "passed": 2684,
+  "passedAt": "2026-12-16T11:29:04.540Z",
   "skipped": 25,
   "failed": 6
 }

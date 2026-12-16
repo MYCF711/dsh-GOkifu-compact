@@ -1418,3 +1418,42 @@ tests["C401 doctor 要说清「折叠证据字段到底有没有值」（存在�
     nodeFs.rmSync(filled, { recursive: true, force: true });
   }
 };
+
+tests["C722 交叉优化：同 profile 同时启用 billion-context / nano-context 时报共存告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "billion-context", "@quekenao/nano-context"] } } }, null, 2),
+      "utf8",
+    );
+    const r = runDoctor(home);
+    const row = r.find("压缩后端共存");
+    t.eq(row?.status, "warn", `应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:billion-context", "要点名发现 billion-context 的 profile");
+    t.includes(row.detail, "web:@quekenao/nano-context", "要点名发现 nano-context 的 profile");
+    t.includes(row.detail, "docs/research/10-nano-billion-cross-optimization.md", "要指向交叉优化说明");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：没有 billion/nano 同装时共存检查为 ok"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact"] } } }, null, 2),
+      "utf8",
+    );
+    const r = runDoctor(home);
+    const row = r.find("压缩后端共存");
+    t.eq(row?.status, "ok", `应报 ok：${JSON.stringify(row)}`);
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

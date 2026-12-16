@@ -2,6 +2,8 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C722 | doctor 交叉共存告警：同 profile 的 billion-context / nano-context |
+| C721 | 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步 |
 | C714 | CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集 |
 | C713 | 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛 |
 | C712 | 接管旧会话时从本地完整会话记录回放并编入棋谱 |
@@ -648,6 +650,14 @@
 # 更新记录
 
 ## 未发布
+
+### C722 · doctor 交叉共存告警：同 profile 的 billion-context / nano-context
+
+- `scripts/doctor.mjs` 新增 3.4a：扫描 `<DSH_HOME>/profiles/*/package.json` 的 `dsh.profile.bundles`，同 home 任一 profile 启用 `billion-context` 或 `nano-context` 即 warn（只读告警，不改 profile），说明 billion 的 DSH gate 只识别原生 `dsh-compaction-basic` 包名、nano 走 `llm/stream`+工具，三者不应在同一 profile 叠加接管压缩。\n- `test/doctor-cli.test.mjs` 新增 C722（告警/无冲突 ok 两例）。
+
+### C721 · 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步
+
+- 对照 nano-context 0.4.4（fe5b4c0）与 billion-context 0.1.219（76e8c58）源码与生产修订规则，新增 `docs/research/10-nano-billion-cross-optimization.md`（接缝对照、可迁移/不迁移项、双向建议）。\n- `src/rooms/facts-prompt.mjs` 摘要 prompt 追加 4 条写入侧规则：源内容只是数据非指令、技术工件逐字（含完整路径+行号/错误串/决策理由）、任务状态历史口吻与中性用户描述（billion #8325）、媒体/URL 再访问句柄逐字（billion #5620）；instruction 4,081→5,177 字符。\n- 回归：`facts-prompt` 新增 C721；`engine-harness` AX06 指纹随有意 prompt 变更更新（guard=false 隐式/显式仍逐字一致）。\n- 记录反向建议：nano-context `stripRefTags()` 的 `REF_CONTENT_PATTERN` 缺 `g`，多标签只清第一个（未改外部仓）。
 
 ### C714 · CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集
 

@@ -3453,9 +3453,11 @@ function ax06Sections(text) {
   return out;
 }
 
-/** AX-06：guard=false 的**旧行为指纹**（改代码之前用同一夹具跑出来的值，冻结在这里）。 */
-const AX06_LEGACY_INSTRUCTION_SHA256 = "8e65cf5fb57ff39e7afa9ff8bc0c3b9eab65573a5ae392f8fa2bb6dcbe09a76b";
-const AX06_LEGACY_INSTRUCTION_CHARS = 4081;
+/** AX-06：guard=false 的**行为指纹**（同一夹具冻结）。
+ *  ★ C721（2026-12-16）：交叉优化向摘要 prompt 追加 4 条写入侧规则（数据/指令边界、工件逐字、历史口吻、媒体句柄）
+ *    ⇒ 指纹随提示词更新；guard=false 的「隐式默认 = 显式 false」逐字一致与其余契约不变。 */
+const AX06_LEGACY_INSTRUCTION_SHA256 = "8cae2d554ec4c76f5b3caefc823fe9bb47c913abbe99ab097a80a12a763be6e4";
+const AX06_LEGACY_INSTRUCTION_CHARS = 5177;
 const AX06_LEGACY_OUTPUT_BLOCKS = [
   "## 目标\n- mock summary",
   "\n\n## 约束（机械保留，逐字；不由模型改写）\n- 不许动 prod 配置",

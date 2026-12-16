@@ -1001,6 +1001,50 @@ mark('节点文档一致');
   }
 }
 
+/* ── 3.4a 压缩后端共存（C722，交叉优化）──
+   billion-context 与 nano-context 都自己接管/改写上下文：
+     · billion-context：DSH gate 只按包名禁 @deepseek-ai/dsh-compaction-basic，不识别 GOkifu 的引擎行；
+     · nano-context：走 llm/stream + 5 个压缩工具，默认与原生 compaction 互补，不是第三个 compaction 后端。
+   同一 profile 同时启用多个接管方会叠加压缩/改写，doctor 只登记告警、不替用户改 profile。 */
+{
+  const profilesRoot = nodePath.join(home, "profiles");
+  const hits = [];
+  const COMPETING = [
+    { match: /(^|[/@])billion-context$/i, label: "billion-context" },
+    { match: /(^|[/@])nano-context$/i, label: "nano-context" },
+  ];
+  try {
+    if (nodeFs.existsSync(profilesRoot)) {
+      for (const entry of nodeFs.readdirSync(profilesRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const pkgFile = nodePath.join(profilesRoot, entry.name, "package.json");
+        if (!nodeFs.existsSync(pkgFile)) continue;
+        let pkg;
+        try { pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8")); } catch { continue; }
+        const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
+        for (const name of bundles) {
+          for (const known of COMPETING) {
+            if (!known.match.test(name)) continue;
+            hits.push(`${entry.name}:${name}`);
+            break;
+          }
+        }
+      }
+    }
+  } catch {
+    /* 读不出 profile 清单时不影响其它检查 */
+  }
+  if (hits.length > 0) {
+    add(
+      "压缩后端共存（billion / nano）",
+      "warn",
+      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 docs/research/10-nano-billion-cross-optimization.md`,
+    );
+  } else {
+    add("压缩后端共存（billion / nano）", "ok", "未发现同 profile 安装 billion-context / nano-context");
+  }
+}
+
 mark('第三方 preset');
 /* ── 3.4b insert id 唯一性（C96）──
    bundle patch 的 `insert` 行靠 id 建索引：两个插件插同一个 id，后写的会**替换**先写的 ——
