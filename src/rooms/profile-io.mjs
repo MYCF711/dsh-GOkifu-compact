@@ -16,16 +16,27 @@ import nodePath from "node:path";
  * @param {string} profileDir
  * @returns {string[]} 读不到就是空数组
  */
-export function readProfileBundles(profileDir) {
+export function readProfileBundlesState(profileDir) {
   const file = nodePath.join(profileDir, "package.json");
   try {
-    if (!nodeFs.existsSync(file)) return [];
-    const pkg = JSON.parse(nodeFs.readFileSync(file, "utf8"));
-    const bundles = pkg?.dsh?.profile?.bundles;
-    return Array.isArray(bundles) ? bundles.filter((b) => typeof b === "string" && b.trim() !== "") : [];
-  } catch {
-    return [];
+    if (!nodeFs.existsSync(file)) return { ok: false, bundles: [], reason: `缺少 ${file}` };
+    let pkg;
+    try {
+      pkg = JSON.parse(nodeFs.readFileSync(file, "utf8"));
+    } catch (error) {
+      return { ok: false, bundles: [], reason: `package.json 不是合法 JSON：${String(error?.message ?? error)}` };
+    }
+    const raw = pkg?.dsh?.profile?.bundles;
+    if (raw === undefined) return { ok: true, bundles: [] };
+    if (!Array.isArray(raw)) return { ok: false, bundles: [], reason: "dsh.profile.bundles 不是数组" };
+    return { ok: true, bundles: raw.filter((b) => typeof b === "string" && b.trim() !== "") };
+  } catch (error) {
+    return { ok: false, bundles: [], reason: String(error?.message ?? error) };
   }
+}
+
+export function readProfileBundles(profileDir) {
+  return readProfileBundlesState(profileDir).bundles;
 }
 
 /**

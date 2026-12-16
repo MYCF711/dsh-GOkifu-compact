@@ -352,6 +352,7 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 | 残留 | 位置 | 里面有什么 | 要不要删 |
 |---|---|---|---|
 | 棋谱与树 | `<DSH_HOME>/chess-context/` | `sessions/<sid>/graph.json`、`graph.json.delta.jsonl`、`index.md`、`nodes/*.md`、`build.json` | 想保留历史就留着；重新装回来还能接着用 |
+| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | 卸插件或回滚旧版本前，从第一个 `# gokifu-compact:` 段头删到文件末尾；保留前面的自有行 |
 | 迁移 / 修复备份 | `<DSH_HOME>/chess-context/migrate-backups/` | 迁移与修复脚本写的 `.bak-<ts>` + sidecar | 确认不需要回滚后删 |
 | profile 备份 | `profiles/<name>/*.bak-before-chess-context-<ts>` | 安装器改 `cordis.patch.yml` / `package.json` 前的原样副本 | 确认新版稳定后删 |
 | 隔离实例 | `test/.harness/`（仅开发） | 测试用的假 home 与假图 | 可删（下次跑测试会重建） |
@@ -359,11 +360,21 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 **回滚到旧版本**：
 
 ```bash
-dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6   # 换成你要的版本
+# ① 换回旧版本
+dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
+
+# ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
+#    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
+#    - `# gokifu-compact: 自动登记…`
+#    - `# gokifu-compact: 第三方 preset 覆盖…`
+#    保留文件前面的自有行；保存后确认文件中已搜不到 `# gokifu-compact:`
+
+# ③ 重启宿主，确认旧版本加载的是用户层原配置
 ```
 
 回滚**不会**回滚 `graph.json` —— 新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手。
+机器级覆盖是退出时写、下次启动生效；回滚后必须按上面第 ② 步直接检查 `<DSH_HOME>/cordis.patch.yml` 确认旧覆盖行已移除，不能只看面板保存值或插件版本。
 
 仓库侧**一刀一 commit**，所以 `git revert <sha>` 是安全的；数据侧**只认 `.bak-<ts>` + sidecar**，
 不手改。完整回滚路径见 [UPDATING.md](UPDATING.md)。

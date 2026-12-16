@@ -779,16 +779,45 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * 都不同 —— 不靠路径集合判状态等价（同一文件被两轮修改时路径集合相同，会错误合并节点、丢掉
    * 第二个状态节点的 seq/goal）。历史回放期间保守禁用状态置换，代价只是多保留几个节点。
    */
-  #replayHistoryIntoGraph(g, st, cutoff, feed) {
+  #replayHistoryIntoGraph(g, st, cutoff, feed, { preserveCursor = false } = {}) {
     let replayed = 0;
     let changed = 0;
     let replayedStates = 0;
     const realWorldHashOf = st.worldHashOf;
+    const savedCursor = preserveCursor
+      ? {
+          lastNodeId: st.lastNodeId,
+          lastUserNodeId: st.lastUserNodeId,
+          constraintDirty: st.constraintDirty,
+          pendingEdges: st.pendingEdges === undefined ? undefined : new Map(st.pendingEdges),
+          callInfo: st.callInfo === undefined ? undefined : new Map(st.callInfo),
+          stepEdges: st.stepEdges === undefined ? undefined : [...st.stepEdges],
+          touched: Array.isArray(st.touched) ? [...st.touched] : st.touched,
+          lastAssistantText: st.lastAssistantText,
+          lastStepSeq: st.lastStepSeq,
+          injected: st.injected,
+          toolNameByCall: st.toolNameByCall === undefined ? undefined : new Map(st.toolNameByCall),
+          touchPath: st.touchPath,
+        }
+      : null;
+    if (savedCursor !== null) st.touchPath = () => {};
     st.worldHashOf = () => {
       replayedStates += 1;
       const touched = Array.isArray(st.touched) ? st.touched : [];
       return hashSet(["replay-state", String(replayedStates), ...touched]);
     };
+    // 部分损坏日志会保留待补标记并多次重试；已有图里出现过的 seq 不重复建节点/边。
+    const appliedSeqs = new Set();
+    for (const id of Array.isArray(g.order) ? g.order : []) {
+      const seq = Number(g.nodes?.[id]?.seq);
+      if (Number.isFinite(seq)) appliedSeqs.add(seq);
+    }
+    for (const edge of Object.values(g.edges ?? {})) {
+      const start = Number(edge?.evidence?.start);
+      const end = Number(edge?.evidence?.end);
+      if (Number.isFinite(start)) appliedSeqs.add(start);
+      if (Number.isFinite(end)) appliedSeqs.add(end);
+    }
     const take = (event) => {
       if (event === null || typeof event !== "object") return undefined;
       // 文件头 `{type:"session",version,id…}` 没有 seq：不是事件，跳过。
@@ -796,6 +825,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (!Number.isFinite(seq)) return undefined;
       // 日志按 seq 追加：碰到当前事件（或更晚）就停，后面的不用再读。
       if (seq >= cutoff) return false;
+      if (appliedSeqs.has(seq)) return undefined;
       replayed += 1;
       try {
         if (observeEvent(g, event, st).changed) changed += 1;
@@ -808,6 +838,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       feed(take);
     } finally {
       st.worldHashOf = realWorldHashOf;
+      if (savedCursor !== null) {
+        const restore = (key) => {
+          if (savedCursor[key] === undefined) delete st[key];
+          else st[key] = savedCursor[key];
+        };
+        for (const key of [
+          "lastNodeId",
+          "lastUserNodeId",
+          "constraintDirty",
+          "pendingEdges",
+          "callInfo",
+          "stepEdges",
+          "touched",
+          "lastAssistantText",
+          "lastStepSeq",
+          "injected",
+          "toolNameByCall",
+          "touchPath",
+        ]) {
+          restore(key);
+        }
+      }
     }
     return { replayed, changed };
   }
@@ -872,38 +924,80 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       let logStream = null;
       let replayed = 0;
       let changed = 0;
+      // 部分损坏的日志保留待补标记后，后续事件若仍触发整份日志扫描会放大 IO。
+      // 每个进程每 5 分钟最多重扫 3 次；日志修复后的下一次事件仍能在额度内立即重试。
+      const RETRY_WINDOW_MS = 5 * 60_000;
+      const RETRY_LIMIT = 3;
+      const nowMs = Date.now();
+      const retryWindowStart = Number(st.rehydrateRetryWindowAt);
+      const retryCount = Number(st.rehydrateRetryCount) || 0;
+      const retryThrottled =
+        Number.isFinite(retryWindowStart) &&
+        retryWindowStart > 0 &&
+        nowMs - retryWindowStart < RETRY_WINDOW_MS &&
+        retryCount >= RETRY_LIMIT;
+      const noteLogRetry = () => {
+        if (Number.isFinite(retryWindowStart) && retryWindowStart > 0 && nowMs - retryWindowStart < RETRY_WINDOW_MS) {
+          st.rehydrateRetryCount = retryCount + 1;
+        } else {
+          st.rehydrateRetryWindowAt = nowMs;
+          st.rehydrateRetryCount = 1;
+        }
+      };
+      const resetLogRetryBudget = () => {
+        delete st.rehydrateRetryWindowAt;
+        delete st.rehydrateRetryCount;
+      };
       // 宿主快照是权威完整历史：能取到事件时优先于磁盘日志，避免日志只有部分可解帧时
       // 把半份历史当成完整接管并关闭闸门。
       const snapshot = this.#historyFromSnapshot(session, cutoff);
       if (snapshot !== null && snapshot.length > 0) {
-        ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-          for (const event of snapshot) {
-            if (take(event) === false) break;
-          }
-        }));
+        ({ replayed, changed } = this.#replayHistoryIntoGraph(
+          g,
+          st,
+          cutoff,
+          (take) => {
+            for (const event of snapshot) {
+              if (take(event) === false) break;
+            }
+          },
+          { preserveCursor: wasPending },
+        ));
         if (replayed > 0) source = "session.snapshotEvents";
       }
-      if (source === null && logFile !== null) {
-        ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-          logStream = streamSessionEvents(logFile, take);
-        }));
+      if (source === null && logFile !== null && !retryThrottled) {
+        ({ replayed, changed } = this.#replayHistoryIntoGraph(
+          g,
+          st,
+          cutoff,
+          (take) => {
+            logStream = streamSessionEvents(logFile, take);
+          },
+          { preserveCursor: wasPending },
+        ));
         // 可解出帧不等于取得历史事件：只有真正回放到事件（replayed > 0）才算日志来源有效。
         if (replayed > 0) source = logFile;
       }
+      const logCorrupt =
+        logStream !== null && ((Number(logStream.badFrames) || 0) > 0 || (Number(logStream.badLines) || 0) > 0);
       if (source === null) {
         const logReadable = logStream !== null && logStream.okFrames > 0;
-        // 确认“真正的空历史”：宿主明确返回空快照、日志可读但无任何 seq 事件、或旧宿主没有历史接口且无日志。
+        // 确认“真正的空历史”：宿主明确返回空快照、干净且可读但无任何 seq 事件的日志、
+        // 或旧宿主没有历史接口且无日志。部分损坏的日志不能当作空历史关闭闸门。
         const confirmedEmpty =
           snapshot !== null && snapshot.length === 0
             ? true
-            : logReadable ||
+            : (logReadable && !logCorrupt) ||
               (logFile === null && typeof session?.snapshotEvents !== "function");
         if (confirmedEmpty) {
           st.rehydrated = true;
           st.rehydratePending = false;
+          resetLogRetryBudget();
           if (g.historyPending !== undefined) delete g.historyPending;
+          if (wasPending) this.#flush(session, { full: true });
         } else {
           // 可重试失败：保留待补标记（写入图后重启也能知道这只是缺历史，不是已完成）。
+          if (logCorrupt) noteLogRetry();
           st.rehydrated = false;
           st.rehydratePending = true;
           st.rehydrateCutoff = cutoff;
@@ -911,9 +1005,19 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         }
         return empty;
       }
-      st.rehydrated = true;
-      st.rehydratePending = false;
-      if (g.historyPending !== undefined) delete g.historyPending;
+      if (logCorrupt) {
+        // 有损坏帧/坏行被跳过：已解出的事件先编入棋谱，但历史并不完整，不能关闭补历史闸门。
+        noteLogRetry();
+        st.rehydrated = false;
+        st.rehydratePending = true;
+        st.rehydrateCutoff = cutoff;
+        g.historyPending = cutoff;
+      } else {
+        st.rehydrated = true;
+        st.rehydratePending = false;
+        resetLogRetryBudget();
+        if (g.historyPending !== undefined) delete g.historyPending;
+      }
       if (wasPending && replayed > 0 && Array.isArray(g.order)) {
         g.order.sort((a, b) => {
           const sa = Number(g.nodes?.[a]?.seq);
@@ -923,16 +1027,26 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (Number.isFinite(sb)) return 1;
           return 0;
         });
+        // 首次按序回放时根引用指向最早的历史用户消息；补入更早历史后同步重建，
+        // 避免早先落账的当前用户消息仍被当成原始根目标。
+        const firstUser = g.order.map((id) => g.nodes?.[id]).find((node) => node?.kind === "user");
+        if (firstUser) g.rootUserNodeIds = [firstUser.id];
       }
 
       if (replayed > 0) {
         st.events = (Number(st.events) || 0) + replayed;
         const nodes = g.order.length - beforeNodes;
         const edges = Object.keys(g.edges ?? {}).length - beforeEdges;
-        const sourceLabel = source === "session.snapshotEvents" ? "宿主 session.snapshotEvents" : "本地会话日志";
-        this.ctx.logger?.info?.(
-          `chess-context: 接管旧会话，从${sourceLabel}回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
-        );
+        if (logCorrupt) {
+          this.ctx.logger?.info?.(
+            `chess-context: 接管旧会话的历史日志部分损坏（跳过 ${Number(logStream?.badFrames) || 0} 帧 / ${Number(logStream?.badLines) || 0} 行），已回放 ${replayed} 条事件（seq < ${cutoff}）并保留待补标记，日志修复后会重试`,
+          );
+        } else {
+          const sourceLabel = source === "session.snapshotEvents" ? "宿主 session.snapshotEvents" : "本地会话日志";
+          this.ctx.logger?.info?.(
+            `chess-context: 接管旧会话，从${sourceLabel}回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
+          );
+        }
         if (changed > 0 || wasPending) this.#flush(session, { full: true });
       }
       return { replayed, changed, source };

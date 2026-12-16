@@ -144,6 +144,27 @@ export function extractForeignRows(homeText) {
  * @param {{foreignRows?: Array<{id:string,text:string}>}} [extra] 可选：第三方 preset 覆盖行
  * @returns {{needed:boolean, next:string, ids:string[]}}
  */
+/**
+ * 安全核对 `<home>/profiles/<name>` 是否存在：用于发现已移除/改名的归属 profile 留下的孤儿覆盖。
+ * 名字含路径穿越时按不存在处理；读到异常时保守认为存在（宁可不删）。
+ */
+export function profileExistsUnderHome(home, name) {
+  if (
+    typeof home !== "string" ||
+    home === "" ||
+    typeof name !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
+    name.includes("..")
+  ) {
+    return false;
+  }
+  try {
+    return nodeFs.existsSync(nodePath.join(home, "profiles", name));
+  } catch {
+    return true;
+  }
+}
+
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
   const profile = typeof extra?.profile === "string" && extra.profile.trim() !== "" ? extra.profile.trim() : "desktop";
@@ -157,10 +178,19 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const requestedForeignRows = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
   const existingForeignRows = extractForeignRows(homePatchText);
   const existingOwner = foreignOwnerOf(homePatchText);
-  const ownedByOtherProfile = existingForeignRows.length > 0 && existingOwner !== null && existingOwner !== profile;
+  // 归属 profile 被移除/改名后，记录里的名字只是孤儿标记：其它 profile 正常退出时可回收旧覆盖段；
+  // 未提供 profileExists 检查（纯函数/旧调用）时默认保守保留。
+  const ownerStillExists =
+    existingOwner === null ||
+    typeof extra?.profileExists !== "function" ||
+    extra.profileExists(existingOwner) !== false;
+  const ownedByOtherProfile =
+    existingForeignRows.length > 0 && existingOwner !== null && existingOwner !== profile && ownerStillExists;
+  const keepExistingForeign = ownedByOtherProfile || (extra?.preserveForeign === true && existingForeignRows.length > 0);
   // 共享 DSH_HOME 的其它 profile 不拥有这个子段：即使它关闭/改了自己的选项，也不许清掉或换掉现有归属。
-  const foreignRows = ownedByOtherProfile ? existingForeignRows : requestedForeignRows;
-  const foreignOwner = foreignRows.length > 0 ? (ownedByOtherProfile ? existingOwner : profile) : null;
+  // 清单读取失败等无法重算授权时也保留已有托管段，由调用方报告原因并等待重试。
+  const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
+  const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
   const foreignConflict = ownedByOtherProfile && requestedForeignRows.length > 0 ? existingOwner : null;
   // 其它 profile 已托管的外来行若与当前用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”
   // 这种后行整值覆盖前行的冲突计划；保留归属段原样不删，直接阻断本次写入并暴露冲突。
@@ -208,90 +238,281 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
  * 真正写盘：备份 → 写临时文件 → 原子替换。返回写入结果（不抛异常，退出钩子里必须静默）。
  * @param {{home:string, profile?:string, now?:number, foreignRows?: Array<{id:string,text:string}>}} options
  */
-export function healHomePatch({ home, profile = "desktop", now = Date.now(), foreignRows = [] } = {}) {
+export function healHomePatch({
+  home,
+  profile = "desktop",
+  now = Date.now(),
+  foreignRows = [],
+  resolveForeignRows = null,
+  preserveForeign = false,
+} = {}) {
   let lockPath = null;
   let lockToken = null;
+  const sleep = (ms) => {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        /* spin */
+      }
+    }
+  };
+  const readLock = (file) => {
+    try {
+      return nodeFs.readFileSync(file, "utf8");
+    } catch {
+      return null;
+    }
+  };
+  const pidAlive = (pid) => {
+    if (!Number.isFinite(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code === "EPERM";
+    }
+  };
   try {
     if (typeof home !== "string" || home === "") return { wrote: false, reason: "no-home" };
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch：用互斥锁 + 乐观版本复核
-    // （锁内重新读文件、规划，并在 rename 前确认磁盘版本仍是规划依据）避免后写者覆盖先写者。
+    // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch。
+    // 锁文件先写完整 token 到临时文件，再以硬链接原子挂到锁路径；可见即完整，不出现半截锁。
+    // 只撤销持有进程已不存在的锁（按 pid 活性，不按文件年龄），活进程暂停多久都不会被抢锁。
     lockPath = `${homePatch}.lock-gokifu`;
-    lockToken = `${process.pid}:${now}:${Math.floor(Math.random() * 1e9)}`;
-    const sleep = (ms) => {
+    const reapPath = `${lockPath}.reap`;
+    const nonce = Math.floor(Math.random() * 1e9);
+    lockToken = `${process.pid}:${now}:${nonce}`;
+    const reapToken = `${lockToken}:reap`;
+    // 回收死亡进程遗留的锁时，先独占 `.reap` 守卫，防止两个等待者互相把对方新拿到的锁删掉。
+    const cleanStaleLock = () => {
+      const owner = readLock(lockPath);
+      if (owner === null) return;
+      const ownerPid = Number(String(owner).split(":")[0]);
+      if (!Number.isFinite(ownerPid) || ownerPid <= 0 || pidAlive(ownerPid)) return;
+      let guard = false;
       try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-      } catch {
-        /* 无 SharedArrayBuffer 时退化为短暂忙等 */
-        const until = Date.now() + ms;
-        while (Date.now() < until) {
-          /* spin */
+        nodeFs.writeFileSync(reapPath, reapToken, { flag: "wx" });
+        guard = readLock(reapPath) === reapToken;
+        if (!guard) {
+          try {
+            nodeFs.unlinkSync(reapPath);
+          } catch {
+            /* 清掉本次初始化不完整的守卫 */
+          }
+          return;
+        }
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          const guardOwner = readLock(reapPath);
+          const guardPid = Number(String(guardOwner ?? "").split(":")[0]);
+          if (guardOwner !== null && Number.isFinite(guardPid) && guardPid > 0 && !pidAlive(guardPid)) {
+            if (readLock(reapPath) === guardOwner) {
+              try {
+                nodeFs.unlinkSync(reapPath);
+              } catch {
+                /* 另一个等待者先清理了 */
+              }
+            }
+          }
+        }
+        return;
+      }
+      try {
+        if (readLock(lockPath) === owner) {
+          const pidNow = Number(String(owner).split(":")[0]);
+          if (Number.isFinite(pidNow) && pidNow > 0 && !pidAlive(pidNow)) {
+            try {
+              nodeFs.unlinkSync(lockPath);
+            } catch {
+              /* 别的等待者已清理 */
+            }
+          }
+        }
+      } finally {
+        if (readLock(reapPath) === reapToken) {
+          try {
+            nodeFs.unlinkSync(reapPath);
+          } catch {
+            /* ignore */
+          }
         }
       }
     };
     let locked = false;
     for (let attempt = 0; attempt < 40; attempt += 1) {
+      const tempLock = `${lockPath}.tmp-${process.pid}-${nonce}`;
       try {
-        const fd = nodeFs.openSync(lockPath, "wx");
+        nodeFs.writeFileSync(tempLock, lockToken, "utf8");
+        if (readLock(tempLock) !== lockToken) throw new Error("lock-init-short-write");
         try {
-          nodeFs.writeSync(fd, lockToken);
-        } finally {
-          nodeFs.closeSync(fd);
+          nodeFs.linkSync(tempLock, lockPath);
+          locked = true;
+        } catch (linkError) {
+          if (linkError?.code === "EEXIST") {
+            cleanStaleLock();
+          } else if (["EPERM", "ENOSYS", "ENOTSUP", "EXDEV"].includes(linkError?.code)) {
+            // 极少数文件系统不支持硬链接：退回 O_EXCL 创建，写入后必须完整读回 token 才算拿到锁。
+            let createdHere = false;
+            try {
+              const fd = nodeFs.openSync(lockPath, "wx");
+              createdHere = true;
+              try {
+                nodeFs.writeFileSync(fd, lockToken, "utf8");
+              } finally {
+                nodeFs.closeSync(fd);
+              }
+              if (readLock(lockPath) !== lockToken) throw new Error("lock-init-short-write");
+              locked = true;
+            } catch (openError) {
+              if (openError?.code === "EEXIST") {
+                cleanStaleLock();
+              } else if (createdHere) {
+                // 本次独占创建的锁写入/校验失败：按“本次新建”清理，不依赖 token 读回一致。
+                try {
+                  nodeFs.unlinkSync(lockPath);
+                } catch {
+                  /* 清理失败也要让上层知道锁未获取 */
+                }
+                throw new Error("lock-init-failed");
+              } else {
+                throw openError;
+              }
+            }
+          } else {
+            throw linkError;
+          }
         }
-        locked = true;
-        break;
-      } catch (lockError) {
-        if (lockError?.code !== "EEXIST") throw lockError;
+      } catch (error) {
+        if (error?.message === "lock-init-short-write" || error?.message === "lock-init-failed") {
+          return { wrote: false, reason: "lock-init-failed" };
+        }
+        if (error?.code !== "EEXIST") throw error;
+      } finally {
         try {
-          const st = nodeFs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 10_000) nodeFs.unlinkSync(lockPath);
+          nodeFs.unlinkSync(tempLock);
         } catch {
-          /* 锁刚被释放/清理：下一轮重试 */
+          /* 临时锁文件可能未创建或已被清理 */
         }
-        sleep(25);
       }
+      if (locked) break;
+      sleep(25);
     }
     if (!locked) return { wrote: false, reason: "lock-timeout" };
+
+    const readProfile = () => (nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "");
+    const readHome = () => (nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "");
+    let resolutionError = null;
+    const resolveAuth = () => {
+      let rows = Array.isArray(foreignRows) ? foreignRows : [];
+      let preserve = preserveForeign === true;
+      resolutionError = null;
+      if (typeof resolveForeignRows === "function") {
+        const resolved = resolveForeignRows();
+        if (Array.isArray(resolved)) {
+          rows = resolved;
+        } else if (resolved !== null && typeof resolved === "object") {
+          rows = Array.isArray(resolved.rows) ? resolved.rows : [];
+          preserve = resolved.preserveForeign === true;
+          if (typeof resolved.error === "string" && resolved.error !== "") resolutionError = resolved.error;
+        } else {
+          rows = [];
+        }
+      }
+      return { rows, preserve };
+    };
+
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      // 缺失用户层 patch 按空文本处理：`foreignPresets` 只配在 bundle 的 cordis.patch.yml 时，
-      // profile 下可能根本没有这个文件；此时仍要允许 home 层托管段写入（否则开关永远不生效）。
-      const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
-      const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-      const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
-      if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
-      // 乐观并发校验：规划后磁盘版本被非协作写者改动则重读重算，不覆盖别人的修改。
-      const latestHome = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-      if (latestHome !== homeText) continue;
+      // 授权读取、用户层与 home 阅读、计划计算全部放在锁内，并在提交前再次核对授权来源。
+      const profileText = readProfile();
+      const homeText = readHome();
+      let auth;
+      let plan;
+      try {
+        auth = resolveAuth();
+        plan = planHomePatch(profileText, homeText, {
+          foreignRows: auth.rows,
+          profile,
+          preserveForeign: auth.preserve,
+          profileExists: (name) => profileExistsUnderHome(home, name),
+        });
+      } catch (error) {
+        return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };
+      }
+      if (!plan.needed) {
+        const result = { wrote: false, reason: "nothing-to-do", ids: plan.ids };
+        if (resolutionError) result.warning = resolutionError;
+        return result;
+      }
+      // 乐观并发校验：规划后文件或授权来源被改动则重读重算，不覆盖别人的修改。
+      const latestProfile = readProfile();
+      const latestHome = readHome();
+      if (latestProfile !== profileText || latestHome !== homeText) continue;
+      let latestAuth;
+      let finalPlan;
+      try {
+        latestAuth = resolveAuth();
+        finalPlan = planHomePatch(latestProfile, latestHome, {
+          foreignRows: latestAuth.rows,
+          profile,
+          preserveForeign: latestAuth.preserve,
+          profileExists: (name) => profileExistsUnderHome(home, name),
+        });
+      } catch (error) {
+        return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };
+      }
+      if (!finalPlan.needed) {
+        const result = { wrote: false, reason: "nothing-to-do", ids: finalPlan.ids };
+        if (resolutionError) result.warning = resolutionError;
+        return result;
+      }
+      if (finalPlan.next !== plan.next) continue;
       if (homeText.trim() !== "") {
         try {
-          const backupPath = attempt === 0 ? `${homePatch}.bak-before-gokifu-${now}` : `${homePatch}.bak-before-gokifu-${now}-${attempt}`;
+          const backupPath =
+            attempt === 0 ? `${homePatch}.bak-before-gokifu-${now}` : `${homePatch}.bak-before-gokifu-${now}-${attempt}`;
           nodeFs.copyFileSync(homePatch, backupPath);
         } catch {
           /* 备份失败不阻断（写入本身是幂等的：托管段可重算） */
         }
       }
       const temp = `${homePatch}.tmp-gokifu-${process.pid}-${attempt}`;
-      nodeFs.writeFileSync(temp, plan.next, "utf8");
-      const verifiedHome = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-      if (verifiedHome !== homeText) {
+      nodeFs.writeFileSync(temp, finalPlan.next, "utf8");
+      const ownerNow = readLock(lockPath);
+      const verifyHome = readHome();
+      const verifyProfile = readProfile();
+      if (ownerNow !== lockToken) {
         try {
           nodeFs.unlinkSync(temp);
         } catch {
-          /* 清理临时文件失败不阻断重试 */
+          /* ignore */
+        }
+        return { wrote: false, reason: "lock-lost" };
+      }
+      if (verifyHome !== homeText || verifyProfile !== profileText) {
+        try {
+          nodeFs.unlinkSync(temp);
+        } catch {
+          /* ignore */
         }
         continue;
       }
       nodeFs.renameSync(temp, homePatch);
-      return { wrote: true, ids: plan.ids, path: homePatch };
+      const result = { wrote: true, ids: finalPlan.ids, path: homePatch };
+      if (resolutionError) result.warning = resolutionError;
+      return result;
     }
-    return { wrote: false, reason: "concurrent-update" };
+    const result = { wrote: false, reason: "concurrent-update" };
+    if (resolutionError) result.warning = resolutionError;
+    return result;
   } catch (error) {
     return { wrote: false, reason: String(error?.message ?? error) };
   } finally {
-    if (lockPath !== null && lockToken !== null) {
+    if (lockPath !== null && lockToken !== null && readLock(lockPath) === lockToken) {
       try {
-        if (nodeFs.existsSync(lockPath) && nodeFs.readFileSync(lockPath, "utf8") === lockToken) nodeFs.unlinkSync(lockPath);
+        nodeFs.unlinkSync(lockPath);
       } catch {
         /* 清理自己的锁失败不改变写入结果 */
       }

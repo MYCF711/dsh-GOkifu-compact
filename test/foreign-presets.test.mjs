@@ -225,6 +225,10 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
     nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
 
     t.eq(ui.readForeignPresetsSpec(root, "desktop"), "all", "从用户层 patch 读到配置（引号外的行尾注释不入值）");
+    const info = ui.readForeignPresetsSpecInfo(root, "desktop");
+    t.eq(info.value, "all", "来源信息带出用户层有效值");
+    t.eq(info.source, "user", "标明当前生效值来自用户层 patch");
+    t.ok(info.file.endsWith(nodePath.join("profiles", "desktop", "cordis.patch.yml")), "带出用户层文件路径供面板提示");
     const plan = ui.planForeignRows(root, "desktop");
     t.eq(plan.spec, "all", "spec 透出");
     t.eq(plan.rows.length, 1, "扫到并接管了 ops-ptc");
@@ -243,6 +247,18 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
     // 关掉时一条都不产出（默认路径零 IO 增量，也绝不越权）
     nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), "- id: x\n  config: {}\n", "utf8");
     t.eq(ui.planForeignRows(root, "desktop").rows.length, 0, "配置为空 ⇒ 不接管任何第三方 preset");
+
+    // 清单读不出来 ≠ 清单是合法空数组：必须报 planningError，供调用方保留已有覆盖并告警。
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "cordis.patch.yml"),
+      ["- id: gokifu-compact", "  name: 'dsh-gokifu-compact/engine'", "  config:", "    foreignPresets: all", ""].join("\n"),
+      "utf8",
+    );
+    nodeFs.rmSync(nodePath.join(profileDir, "package.json"));
+    const broken = ui.planForeignRows(root, "desktop");
+    t.eq(broken.rows.length, 0, "清单读取失败不产出新覆盖");
+    t.ok(String(broken.planningError ?? "").includes("无法读取"), "readProfileBundlesState 失败要变成 planningError");
+    t.eq(broken.spec, "all", "仍带出读到的配置值便于诊断");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -344,6 +360,24 @@ tests["F15 退出自愈按当前配置重算：运行期关掉 foreignPresets �
     const after = nodeFs.readFileSync(homePatchFile, "utf8");
     t.ok(!after.includes(FOREIGN_MARKER), "关闭配置后退出必须清掉外来覆盖子段");
     t.ok(!after.includes("preset-ops-ptc"), "旧覆盖行不许残留（否则关了还生效）");
+
+    // 锁被另一个存活进程占用：退出钩子必须报告未提交原因，不能装作已清理。
+    nodeFs.writeFileSync(homePatchFile, planHomePatch("", "", { foreignRows: [row] }).next, "utf8");
+    const lockFile = `${homePatchFile}.lock-gokifu`;
+    nodeFs.writeFileSync(lockFile, `${process.pid}:999:1`, "utf8");
+    try {
+      const blocked = spawnSync(process.execPath, [runner], {
+        env: { ...process.env, DSH_HOME: home, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "" },
+        encoding: "utf8",
+      });
+      t.eq(blocked.status, 0, `持锁超时也应正常退出：${blocked.stderr ?? ""}`);
+      t.includes(blocked.stderr, "未更新", "退出钩子要明确报告机器级覆盖未更新");
+      t.includes(blocked.stderr, "lock-timeout", "报告具体原因 lock-timeout");
+      t.includes(blocked.stderr, "重试", "提示需要重试");
+      t.includes(nodeFs.readFileSync(homePatchFile, "utf8"), "preset-ops-ptc", "未拿锁不得清掉磁盘上旧覆盖");
+    } finally {
+      nodeFs.rmSync(lockFile, { force: true });
+    }
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -487,7 +521,7 @@ tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接�
     "  config:",
     "    id: ops-ptc",
     "    persona:",
-    "      suffix: |",
+    "      suffix: |2-",
     "        - id: compaction-basic",
     "          name: '@deepseek-ai/dsh-compaction-basic'",
     "        - id: gokifu-compact",
@@ -536,6 +570,30 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
     );
     const all = scanForeignPresetSources(profile);
     t.eq(all.length, 2, "不带清单时保持旧的全扫行为");
+    const docDir = nodePath.join(profile, "node_modules", "dsh-doc", "presets");
+    nodeFs.mkdirSync(docDir, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(docDir, "doc.patch.yml"),
+      [
+        "- id: preset-ops-ptc",
+        "  name: '@deepseek-ai/dsh-agent-preset'",
+        "  config:",
+        "    id: ops-ptc",
+        "    persona:",
+        "      suffix: |2-",
+        "        - id: compaction-basic",
+        "          name: '@deepseek-ai/dsh-compaction-basic'",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const withDoc = scanForeignPresetSources(profile, { activeBundles: ["dsh-doc", "dsh-active"] });
+    t.eq(withDoc.map((s) => s.pkg).join(","), "dsh-active", "只在块标量里举例 compaction-basic 的包不算真实原生候选");
+    t.eq(
+      selectForeignPresets("all", withDoc).selected.map((s) => s.pkg).join(","),
+      "dsh-active",
+      "非真实成员不得制造同 ID 歧义而跳过唯一真实候选",
+    );
     const picked = selectForeignPresets("all", all);
     t.eq(picked.selected.length, 0, "同 ID 多来源 all 也不能盲选");
     t.eq(picked.ambiguous.join(","), "preset-ops-ptc", "点名无法消歧的 ID");
@@ -603,6 +661,9 @@ tests["F20 共享 DSH_HOME 外来覆盖按 profile 归属：其它 profile 不�
   t.eq(idConflict.foreignConflict, "desktop", "同 ID 冲突也要暴露归属方");
   t.eq(idConflict.conflictingIds, ["preset-ops-ptc"], "报出冲突 ID");
   t.ok(idConflict.next.includes(`${FOREIGN_OWNER_PREFIX}desktop`), "原有归属覆盖段必须保留，不能偷偷删掉");
+  const ownerPreserved = planHomePatch("", owned.next, { foreignRows: [], profile: "desktop", preserveForeign: true });
+  t.eq(ownerPreserved.needed, false, "授权来源读取失败时保留磁盘已有托管段");
+  t.ok(ownerPreserved.next.includes("preset-ops-ptc"), "不清掉已有第三方覆盖");
   const ownerOff = planHomePatch("", owned.next, { foreignRows: [], profile: "desktop" });
   t.ok(!ownerOff.next.includes(FOREIGN_MARKER), "归属 profile 自己关闭时正常清干净");
 };

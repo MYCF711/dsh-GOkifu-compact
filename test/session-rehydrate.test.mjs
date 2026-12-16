@@ -422,6 +422,284 @@ tests["R14 首次恢复失败后新事件写图，重试仍补回缺失历史且
   });
 };
 
+tests["R15 重试回放保留当前事件流游标与未结算工具步骤"] = async (t) => {
+  await withHome("r15", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "retry-preserve-cursor";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 20);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题一"));
+    await ctx.emitRaw("session/event", session, {
+      type: "assistant/message",
+      seq: 11,
+      data: {
+        message: {
+          id: "a-current-c3",
+          role: "assistant",
+          content: [
+            { type: "text", text: "处理当前文件" },
+            {
+              type: "tool-call",
+              id: "c3",
+              name: "write",
+              arguments: JSON.stringify({ file_path: "/tmp/current-only.js", content: "current" }),
+            },
+          ],
+          source: { kind: "model", provider: "p", model: "m" },
+        },
+      },
+    });
+    let g = engine.graphs.get(sid);
+    const st = engine.runtime.get(sid);
+    t.eq(st.lastNodeId, nodeList(g).find((n) => n.kind === "user" && n.seq === 10)?.id, "失败后当前用户消息是当前游标");
+    const pendingEdgeId = st.pendingEdges.get("c3");
+    t.ok(pendingEdgeId !== undefined, "当前未结算工具调用已挂在待结算表");
+    const beforeCursor = st.lastNodeId;
+    const beforeTouched = [...st.touched];
+    const beforeStepEdges = [...(st.stepEdges ?? [])];
+    t.ok(beforeTouched.includes("/tmp/current-only.js"), "当前步骤的触碰路径在运行时状态里");
+
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx.emitRaw("session/event", session, {
+      type: "tool/result",
+      seq: 12,
+      data: {
+        message: {
+          id: "r-current-c3",
+          role: "tool",
+          toolCallId: "c3",
+          source: { kind: "tool", callId: "c3" },
+          content: [{ type: "text", text: "ok\n[exit code: 0]" }],
+          isError: false,
+        },
+      },
+    });
+    g = engine.graphs.get(sid);
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "重试补回旧历史且不重复当前用户消息");
+    t.eq(st.pendingEdges.has("c3"), false, "重试回放不能清掉当前未结算步骤，结果事件应正常结算");
+    t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前工具调用的边由结果事件结算");
+    t.eq(st.lastNodeId, beforeCursor, "重试回放不得把当前事件流游标退回历史节点");
+    t.eq(st.lastAssistantText, "处理当前文件", "当前步骤的意图文本保留");
+    t.eq(st.lastStepSeq, 11, "当前步骤边界 seq 保留");
+    t.eq((st.stepEdges ?? []).join(","), beforeStepEdges.join(","), "未结算步骤边集保留");
+    t.eq(st.touched.join("|"), beforeTouched.join("|"), "当前触碰集合不被历史回放污染或覆盖");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R16 historyPending 随增量 delta 落盘并在进程重载后继续指导补历史"] = async (t) => {
+  await withHome("r16", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "delta-history-pending";
+    const root = nodePath.join(home, "chess-context");
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    // 已有空基线：之后的节点变化只写 delta（不会重新写 full baseline）。
+    const store = createPersistStore({ root });
+    const g0 = createGraph({ sessionId: sid, cwd: home });
+    t.eq(store.flush({ id: sid, cwd: home }, g0, { full: true }).ok, true, "前置：空基线落盘成功");
+
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    const session = sessionStub(sid, 10);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "新事件一"));
+    let g = engine.graphs.get(sid);
+    t.eq(g.historyPending, 10, "首次恢复失败标记待补 cutoff");
+    const flushed = engine.persist.flush({ id: sid, cwd: home }, g, {});
+    t.eq(flushed.ok, true, `增量落盘应成功：${JSON.stringify(flushed)}`);
+    const paths = sessionPaths(root, sid);
+    t.eq(nodeFs.existsSync(paths.deltaFile), true, "确认写了 delta 文件");
+    t.includes(nodeFs.readFileSync(paths.deltaFile, "utf8"), "\"historyPending\":10", "delta 标量必须带待补标记");
+    clearFlushTimers(engine);
+
+    // 模拟进程退出后重新加载：仍是同一条损坏日志，标记还在 ⇒ 失败时继续保留。
+    const ctx2 = makeCtx();
+    const engine2 = new Engine(ctx2, { graphDir: root, auto: false });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(11, "新事件二"));
+    let g2 = engine2.graphs.get(sid);
+    t.eq(g2.historyPending, 10, "重载后从 delta 恢复待补标记");
+    t.eq(nodeList(g2).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "10,11", "失败期间新增节点都保留");
+
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 12), userMessageEvent(12, "新事件三"));
+    g2 = engine2.graphs.get(sid);
+    t.eq(nodeList(g2).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10,11,12", "日志恢复后补齐旧历史，当前事件顺序不乱");
+    t.eq(g2.historyPending, undefined, "成功后清除待补标记");
+    const disk = JSON.parse(nodeFs.readFileSync(paths.graphFile, "utf8"));
+    t.eq(disk.historyPending, undefined, "full baseline 落地后磁盘也不再带待补标记");
+    clearFlushTimers(engine2);
+  });
+};
+
+tests["R17 重试补入更早历史后根用户引用按历史顺序重建，与首次按序回放一致"] = async (t) => {
+  await withHome("r17", async (home) => {
+    const { Engine } = await loadEngine();
+    const root = nodePath.join(home, "chess-context");
+    const freshSid = "root-fresh";
+    writeLog(home, freshSid, oldEvents());
+    const ctx1 = makeCtx();
+    const engine1 = new Engine(ctx1, { graphDir: root, auto: false });
+    await ctx1.emitRaw("session/event", sessionStub(freshSid, 10), userMessageEvent(10, "当前问题"));
+    const freshG = engine1.graphs.get(freshSid);
+    const freshRoot = freshG.nodes[freshG.rootUserNodeIds?.[0]];
+    t.eq(freshRoot?.seq, 2, "首次按序回放的根引用指向最早历史用户消息");
+
+    const sid = "root-retry";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx2 = makeCtx();
+    const engine2 = new Engine(ctx2, { graphDir: root, auto: false });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 10), userMessageEvent(10, "当前问题"));
+    let g = engine2.graphs.get(sid);
+    t.eq(g.nodes[g.rootUserNodeIds?.[0]]?.seq, 10, "失败先落账时根引用暂时指向当前用户消息");
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(11, "后续问题"));
+    g = engine2.graphs.get(sid);
+    t.eq(g.rootUserNodeIds.length, 1, "根引用只指向一个起始用户节点");
+    t.eq(g.nodes[g.rootUserNodeIds[0]]?.seq, freshRoot.seq, "补入更早历史后根引用与首次按序回放一致");
+    const retryFirstThree = nodeList(g).filter((n) => n.kind === "user").slice(0, 3).map((n) => n.seq).join(",");
+    t.eq(retryFirstThree, "2,6,10", "恢复后的节点顺序仍按 seq 排序");
+    clearFlushTimers(engine1);
+    clearFlushTimers(engine2);
+  });
+};
+
+tests["R18 部分损坏日志保留待补标记、不重复回放，修复后补齐并限流重试"] = async (t) => {
+  await withHome("r18", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "partial-corrupt-log";
+    const dir = nodePath.join(home, "sessions", "--proj--", `session-${sid}`);
+    nodeFs.mkdirSync(dir, { recursive: true });
+    const logFile = nodePath.join(dir, "session.v4.jsonl.zstd");
+    const old = oldEvents();
+    const header = Buffer.from(`${JSON.stringify({ type: "session", version: 4, id: `session-${sid}`, cwd: "/tmp/fixture" })}\n`);
+    const frameOf = (event) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(event)}\n`));
+    const badFrame = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4, 5]);
+    // seq2 与 seq3..5、seq7..9 可解，seq6（第二条历史用户消息）所在帧损坏。
+    nodeFs.writeFileSync(
+      logFile,
+      Buffer.concat([
+        zlib.zstdCompressSync(header),
+        frameOf(old[2]),
+        frameOf(old[3]),
+        frameOf(old[4]),
+        frameOf(old[5]),
+        badFrame,
+        frameOf(old[7]),
+        frameOf(old[8]),
+        frameOf(old[9]),
+      ]),
+    );
+    const ctx = makeCtx();
+    const infos = [];
+    ctx.logger.info = (m) => infos.push(String(m));
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 10);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    let g = engine.graphs.get(sid);
+    const st = engine.runtime.get(sid);
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,10", "可解帧先收编，当前事件正常落账");
+    t.eq(g.historyPending, 10, "有坏帧时不得关闭补历史闸门");
+    t.eq(st.rehydratePending, true, "运行时也保持待补");
+    t.eq(st.rehydrateRetryCount, 1, "记录一次损坏日志扫描");
+    t.ok(infos.some((m) => m.includes("部分损坏")), "日志说明部分损坏与保留待补");
+
+    // 在下一次完整基线前继续来事件：仍重复扫描损坏日志时已有 seq2 不得重复建用户节点。
+    await ctx.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(11, "当前问题二"));
+    g = engine.graphs.get(sid);
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,10,11", "重试回放不重复建已有历史节点");
+    t.eq(st.rehydrateRetryCount, 2, "损坏日志再次扫描计数");
+
+    // 达到窗口内 3 次后，下一个事件不再整扫日志，待补标记仍在。
+    await ctx.emitRaw("session/event", sessionStub(sid, 12), userMessageEvent(12, "当前问题三"));
+    const usersAfterThird = nodeList(engine.graphs.get(sid)).filter((n) => n.kind === "user").map((n) => n.seq).join(",");
+    t.eq(st.rehydrateRetryCount, 3, "第三次损坏扫描计数到上限");
+    await ctx.emitRaw("session/event", sessionStub(sid, 13), userMessageEvent(13, "当前问题四"));
+    t.eq(st.rehydrateRetryCount, 3, "窗口内达到上限后不再重复整扫");
+    t.eq(engine.graphs.get(sid).historyPending, 10, "限流期间仍保留待补标记");
+    t.eq(
+      nodeList(engine.graphs.get(sid)).filter((n) => n.kind === "user").map((n) => n.seq).join(","),
+      `${usersAfterThird},13`,
+      "限流不影响当前事件正常落账",
+    );
+
+    // 修复日志并让重试窗口滚动后，下一次事件补齐完整历史且清掉待补标记。
+    writeLog(home, sid, oldEvents());
+    st.rehydrateRetryWindowAt = Date.now() - 6 * 60_000;
+    await ctx.emitRaw("session/event", sessionStub(sid, 14), userMessageEvent(14, "当前问题五"));
+    g = engine.graphs.get(sid);
+    t.eq(
+      nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","),
+      "2,6,10,11,12,13,14",
+      "日志修复后补齐缺失历史，已有节点不重复且顺序正确",
+    );
+    t.eq(g.historyPending, undefined, "完整解码后才清除待补标记");
+    t.eq(st.rehydratePending, false, "运行时闸门关闭");
+    t.eq(st.rehydrateRetryCount, undefined, "成功后清空重试预算");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R19 快照回放重试同样保留当前事件流游标与未结算步骤"] = async (t) => {
+  await withHome("r19", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "snapshot-retry-cursor";
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 20);
+    let snapshotReady = false;
+    session.snapshotEvents = () => {
+      if (!snapshotReady) throw new Error("transient snapshot error");
+      return oldEvents();
+    };
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题一"));
+    await ctx.emitRaw("session/event", session, {
+      type: "assistant/message",
+      seq: 11,
+      data: {
+        message: {
+          id: "a-snap-c3",
+          role: "assistant",
+          content: [
+            { type: "text", text: "快照重试前步骤" },
+            { type: "tool-call", id: "c3", name: "write", arguments: JSON.stringify({ file_path: "/tmp/snapshot-current.js", content: "x" }) },
+          ],
+          source: { kind: "model", provider: "p", model: "m" },
+        },
+      },
+    });
+    const g = engine.graphs.get(sid);
+    const st = engine.runtime.get(sid);
+    const pendingEdgeId = st.pendingEdges.get("c3");
+    const beforeCursor = st.lastNodeId;
+    const beforeTouched = [...st.touched];
+    t.ok(pendingEdgeId !== undefined, "当前步骤待结算边存在");
+    snapshotReady = true;
+    await ctx.emitRaw("session/event", session, {
+      type: "tool/result",
+      seq: 12,
+      data: {
+        message: {
+          id: "r-snap-c3",
+          role: "tool",
+          toolCallId: "c3",
+          source: { kind: "tool", callId: "c3" },
+          content: [{ type: "text", text: "ok\n[exit code: 0]" }],
+          isError: false,
+        },
+      },
+    });
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "2,6,10", "快照重试补回旧历史且不重复当前事件");
+    t.eq(g.edges[pendingEdgeId]?.evidence?.end, 12, "当前待结算边由结果事件正常结算");
+    t.eq(st.lastNodeId, beforeCursor, "快照回放重试同样不得覆盖当前游标");
+    t.eq(st.touched.join("|"), beforeTouched.join("|"), "快照回放重试不污染当前触碰集合");
+    clearFlushTimers(engine);
+  });
+};
+
 tests["R10 日志索引：按会话目录名精确建表，候选名去重且前缀不撞车"] = async (t) => {
   const { buildSessionLogIndex, sessionDirNameKeys } = await import("../src/rooms/zstd-log.mjs");
   await withHome("r10", async (home) => {

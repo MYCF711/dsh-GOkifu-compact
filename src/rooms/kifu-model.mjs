@@ -1442,6 +1442,9 @@ export function deltaFromDirty(g, dirty = peekDirty(g)) {
       checkpointSeq: g.checkpointSeq,
       lastFoldUsage: g.lastFoldUsage ?? null,
       foldMarks: g.foldMarks ?? [],
+      ...(Number.isFinite(Number(g.historyPending)) && Number(g.historyPending) > 0
+        ? { historyPending: Number(g.historyPending) }
+        : {}),
     },
   };
 }
@@ -1462,6 +1465,10 @@ export function applyDelta(g, delta, { heal = false } = {}) {
   }
   if (s.lastFoldUsage !== undefined) g.lastFoldUsage = s.lastFoldUsage;
   if (Array.isArray(s.foldMarks)) g.foldMarks = s.foldMarks;
+  if (Object.prototype.hasOwnProperty.call(s, "historyPending")) {
+    if (s.historyPending === null) delete g.historyPending;
+    else if (Number.isFinite(Number(s.historyPending)) && Number(s.historyPending) > 0) g.historyPending = Number(s.historyPending);
+  }
   for (const id of delta.orderDrop ?? []) {
     const at = g.order.indexOf(id);
     if (at >= 0) g.order.splice(at, 1);

@@ -148,7 +148,7 @@ export const tests = {
       writeProfile(home, "desktop");
       return await withHome(home, async () => {
         const handler = await mount();
-        const { status, json } = await call(handler, { action: "health" });
+        const { status, json } = await withProfileEnv(undefined, () => call(handler, { action: "health" }));
         t.eq(status, 200, "健康自检必须 200");
         t.eq(json?.ok, true, "ok 应为 true");
         t.eq(json?.health?.installed, true, `装好了必须报 installed:true：${JSON.stringify(json?.health)}`);
@@ -222,9 +222,9 @@ export const tests = {
         );
         t.eq(web.json?.profile, "web", "health 响应顶层必须带 profile");
         t.eq(web.json?.health?.profile, "web", "health 对象里也要带 profile");
-        const dflt = await call(handler, { action: "health" });
+        const dflt = await withProfileEnv(undefined, () => call(handler, { action: "health" }));
         t.eq(dflt.json?.profile, "desktop", "不传 profile 时缺省 desktop（向后兼容）");
-        const evil = await call(handler, { action: "health", profile: "../../../etc" });
+        const evil = await withProfileEnv(undefined, () => call(handler, { action: "health", profile: "../../../etc" }));
         t.eq(evil.json?.profile, "desktop", "含路径分隔符的非法 profile 名必须回落 desktop（防路径穿越）");
         t.eq(evil.status, 200, "非法 profile 名不抛错，按 desktop 兜底");
       });
@@ -237,16 +237,32 @@ export const tests = {
     const home = mkHome("state");
     try {
       writeProfile(home, "web");
+      write(
+        nodePath.join(home, "profiles", "web", "cordis.patch.yml"),
+        [
+          "- id: gokifu-compact",
+          "  name: 'dsh-gokifu-compact/engine'",
+          "  config:",
+          "    foreignPresets: all",
+          "",
+        ].join("\n"),
+      );
       return await withHome(home, async () => {
         const handler = await mount();
         const web = await withProfileEnv("web", () =>
           call(handler, { action: "state", profile: "web" }),
         );
         t.eq(web.status, 200, "state 必须 200");
+        t.eq(web.json?.config?.foreignPresets, "all", "面板 config 显示用户层实际生效的 foreignPresets，而非 bundle 的空默认");
+        t.eq(web.json?.foreignPresetsSource?.source, "user", "state 带出 foreignPresets 生效来源");
+        t.eq(web.json?.foreignPresetsSource?.value, "all", "来源值一致");
+        const foreignField = web.json?.fields?.find((field) => field.key === "foreignPresets");
+        t.eq(foreignField?.readOnly, true, "用户层已声明时字段只读，避免编辑后保存无效");
+        t.ok(String(foreignField?.hint ?? "").includes("cordis.patch.yml"), "提示改为直接修改用户层 patch 文件");
         t.eq(web.json?.profile, "web", "state 响应也应带出 profile");
         t.eq(web.json?.health?.installed, true, `state 的 health 也必须用 web 口径：${JSON.stringify(web.json?.health)}`);
         t.eq(web.json?.health?.notInBundles, false, "state 的 health 也要认 web 的 bundles");
-        const dflt = await call(handler, { action: "state" });
+        const dflt = await withProfileEnv(undefined, () => call(handler, { action: "state" }));
         t.eq(dflt.json?.profile, "desktop", "state 不传 profile 时缺省 desktop（旧行为不变）");
         const savedProfile = process.env.DSH_PROFILE;
         process.env.DSH_PROFILE = "web";

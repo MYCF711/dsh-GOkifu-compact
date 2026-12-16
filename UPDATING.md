@@ -104,15 +104,24 @@ dsh plugin --profile <p> add dsh-gokifu-compact@latest
 # ① 装回旧版本（最快、最常用）
 dsh plugin --profile <p> add dsh-gokifu-compact@<旧版本>
 
-# ② 仓库侧：一刀一 commit，所以 git revert 是安全的
+# ② 清理机器级 patch 托管段（不随降级/卸载自动撤销）
+#    编辑 <DSH_HOME>/cordis.patch.yml：从第一个 `# gokifu-compact:` 段头删到文件末尾，
+#    包括 `# gokifu-compact: 自动登记…` 与 `# gokifu-compact: 第三方 preset 覆盖…` 两段；
+#    保留文件前面的自有行。保存后确认 `grep -n "# gokifu-compact:" <DSH_HOME>/cordis.patch.yml` 无托管段残留。
+#    注意：面板里保存空值、切换 profile 或只降级插件都不等同于撤销，必须核对机器级文件。
+
+# ③ 仓库侧：一刀一 commit，所以 git revert 是安全的
 git revert <sha>
 
-# ③ 数据侧：只认 .bak-<ts> + sidecar，不手改
+# ④ 数据侧：只认 .bak-<ts> + sidecar，不手改
 ls <DSH_HOME>/chess-context/migrate-backups/    # 迁移/修复脚本的备份都在这里
+
+# ⑤ 重启宿主，确认旧版本加载的是用户层原配置
 ```
 
 > **回滚不会回滚 `graph.json`**：新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
 > 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手 —— 那是唯一的现场。
+> 机器级托管段由插件退出钩子写入、下次启动生效；如果退出时锁超时等导致未更新，日志会说明需要重试，回滚前按第 ② 步直接检查磁盘文件。
 
 ## 兼容性
 

@@ -153,7 +153,15 @@ export function findSessionLog(home, sessionId) {
  * @returns {{events: number, frames: number, okFrames: number, stopped: boolean}}
  */
 export function streamSessionEvents(logFile, onEvent) {
-  const out = { events: 0, frames: 0, okFrames: 0, stopped: false };
+  const out = {
+    events: 0,
+    frames: 0,
+    processedFrames: 0,
+    okFrames: 0,
+    badFrames: 0,
+    badLines: 0,
+    stopped: false,
+  };
   let buf;
   try {
     buf = fs.readFileSync(logFile);
@@ -171,7 +179,8 @@ export function streamSessionEvents(logFile, onEvent) {
     try {
       event = JSON.parse(raw);
     } catch {
-      return; /* 坏行跳过 */
+      out.badLines += 1;
+      return; /* 坏行跳过（统计留给调用方判断历史是否完整） */
     }
     out.events += 1;
     let keep;
@@ -183,13 +192,15 @@ export function streamSessionEvents(logFile, onEvent) {
     if (keep === false) out.stopped = true;
   };
   for (let k = 0; k < starts.length && !out.stopped; k += 1) {
+    out.processedFrames += 1;
     const end = starts[k + 1] ?? buf.length;
     let text;
     try {
       text = zlib.zstdDecompressSync(buf.subarray(starts[k], end)).toString("utf8");
       out.okFrames += 1;
     } catch {
-      continue; /* 误切的 magic：跳过这一帧 */
+      out.badFrames += 1;
+      continue; /* 误切的 magic 或损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
     }
     const joined = carry + text;
     let idx = 0;

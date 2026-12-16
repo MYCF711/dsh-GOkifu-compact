@@ -96,15 +96,33 @@ export function extractPresetBlocks(text) {
   return out;
 }
 
-/** 块里有没有声明原生压缩后端。 */
+/** 块里有没有声明原生压缩后端（跳过注释与块标量里的示例）。 */
 export function hasNativeCompaction(blockText) {
-  return /^\s*- id:\s*compaction-basic\s*$/m.test(String(blockText ?? ""));
+  const lines = splitLines(blockText);
+  let skipScalarIndent = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    const lead = trimStartLength(line);
+    if (skipScalarIndent >= 0) {
+      if (lead > skipScalarIndent) continue;
+      skipScalarIndent = -1;
+    }
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (isBlockScalarHeader(content)) {
+      skipScalarIndent = lead;
+      continue;
+    }
+    if (/^(?:-\s+)?id:\s*compaction-basic\s*(?:#.*)?$/.test(content)) return true;
+  }
+  return false;
 }
 
-/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 其后的更深缩进行是文本，不是真实字段。 */
-function isBlockScalarHeader(content) {
-  if (/^-\s+[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content)) return true;
-  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content);
+/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 支持 `|2-` / `|-2` 两种指示符顺序。 */
+export function isBlockScalarHeader(content) {
+  if (/^-\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/.test(content)) return true;
+  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/.test(content);
 }
 
 /** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */

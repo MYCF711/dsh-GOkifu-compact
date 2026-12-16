@@ -166,3 +166,112 @@ tests["H-9 真实用户层样本：本仓 scripts 生成的 swap 与 preset-form
   const rows = presetRowsNeedingHomeLayer(text);
   t.eq(findShadowedUserPresets(rows[0].text), [], "复制行换成引擎后检测器应认为干净");
 };
+
+tests["H-12 锁只按持有进程活性清理：存活进程的旧锁不删，死亡进程锁可回收"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-lock-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const lockPath = `${homePatch}.lock-gokifu`;
+    nodeFs.writeFileSync(lockPath, `${process.pid}:1:1`, "utf8");
+    const old = new Date(Date.now() - 3600 * 1000);
+    nodeFs.utimesSync(lockPath, old, old);
+    const blocked = healHomePatch({ home, profile: "desktop", now: 333 });
+    t.eq(blocked.wrote, false, "存活持有者的锁即使文件很旧也不能被删");
+    t.eq(blocked.reason, "lock-timeout", `超时应如实报告：${JSON.stringify(blocked)}`);
+    t.eq(nodeFs.existsSync(lockPath), true, "锁文件原样保留");
+    t.eq(nodeFs.existsSync(homePatch), false, "未拿锁不得写 home patch");
+
+    nodeFs.writeFileSync(lockPath, "2147483646:1:1", "utf8");
+    const healed = healHomePatch({ home, profile: "desktop", now: 444 });
+    t.eq(healed.wrote, true, `死亡持有者的旧锁应被回收并完成写入：${JSON.stringify(healed)}`);
+    t.eq(nodeFs.existsSync(lockPath), false, "完成后释放自己的锁");
+    t.includes(nodeFs.readFileSync(homePatch, "utf8"), "dsh-gokifu-compact/engine", "正常写入引擎");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-13 锁内重读第三方授权：等锁期间关闭开关后不得按旧授权写回"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-auth-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const opsRow = {
+      id: "preset-ops-ptc",
+      text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc\n    plugins:\n      - id: gokifu-compact\n        name: dsh-gokifu-compact/engine",
+    };
+    let calls = 0;
+    const result = healHomePatch({
+      home,
+      profile: "desktop",
+      now: 555,
+      resolveForeignRows: () => {
+        calls += 1;
+        return calls === 1 ? [opsRow] : [];
+      },
+    });
+    t.eq(result.wrote, true, `常规自动登记仍应完成：${JSON.stringify(result)}`);
+    t.ok(calls >= 3, `规划与提交前都必须重新读取授权（calls=${calls}）`);
+    const text = nodeFs.readFileSync(nodePath.join(home, "cordis.patch.yml"), "utf8");
+    t.eq(text.includes("preset-ops-ptc"), false, "旧授权算出的覆盖行不能落盘");
+    t.includes(text, "dsh-gokifu-compact/engine", "自动登记仍在");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["H-14 授权来源读取失败：保留磁盘已有覆盖并带出 warning 供退出钩子报告"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-authfail-"));
+  try {
+    const home = nodePath.join(root, "home");
+    nodeFs.mkdirSync(home, { recursive: true });
+    const opsRow = { id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" };
+    const initial = planHomePatch("", "", { foreignRows: [opsRow], profile: "desktop" }).next;
+    nodeFs.writeFileSync(nodePath.join(home, "cordis.patch.yml"), initial, "utf8");
+    const result = healHomePatch({
+      home,
+      profile: "desktop",
+      now: 666,
+      resolveForeignRows: () => ({ rows: [], preserveForeign: true, error: "无法读取当前 profile 的活动 bundle 清单" }),
+    });
+    t.eq(result.wrote, false, "清单读不出时不产生新写入");
+    t.eq(result.reason, "nothing-to-do", "已有覆盖继续有效，不是写入失败");
+    t.includes(result.warning ?? "", "无法读取", "reason 之外带出保留原因");
+    t.includes(nodeFs.readFileSync(nodePath.join(home, "cordis.patch.yml"), "utf8"), "preset-ops-ptc", "磁盘已有覆盖必须保留");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+
+tests["H-15 归属 profile 被移除后，其它 profile 正常退出可回收孤儿覆盖段"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-orphan-"));
+  try {
+    const home = nodePath.join(root, "home");
+    nodeFs.mkdirSync(nodePath.join(home, "profiles", "desktop"), { recursive: true });
+    nodeFs.mkdirSync(nodePath.join(home, "profiles", "web"), { recursive: true });
+    const opsRow = { id: "preset-ops-ptc", text: "- id: preset-ops-ptc\n  config:\n    id: ops-ptc" };
+    const initial = planHomePatch("", "", { foreignRows: [opsRow], profile: "desktop" }).next;
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatch, initial, "utf8");
+
+    const keep = healHomePatch({ home, profile: "web", now: 701 });
+    t.eq(keep.wrote, false, "归属 profile 仍存在时其它 profile 不清除");
+    t.includes(nodeFs.readFileSync(homePatch, "utf8"), "preset-ops-ptc", "覆盖行保留");
+
+    nodeFs.rmSync(nodePath.join(home, "profiles", "desktop"), { recursive: true, force: true });
+    const cleaned = healHomePatch({ home, profile: "web", now: 702 });
+    t.eq(cleaned.wrote, true, `归属 profile 被移除后应回收孤儿段：${JSON.stringify(cleaned)}`);
+    const text = nodeFs.readFileSync(homePatch, "utf8");
+    t.eq(text.includes("preset-ops-ptc"), false, "孤儿覆盖行被清除");
+    t.eq(text.includes("第三方 preset 覆盖"), false, "孤儿段标记被清除");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

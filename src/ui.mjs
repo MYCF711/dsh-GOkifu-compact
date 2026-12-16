@@ -58,7 +58,7 @@ import { fileURLToPath } from "node:url";
 // ★ A2-1（2026-10-30）：preset 块格式的唯一定义在 R13 的 preset-format 子房间（src/rooms/）。
 //   旧写法 import "../scripts/install.mjs" 是本仓库唯一的反向依赖（R-A 红点）。
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
-import { readProfileBundles, readTextOrNull } from "./rooms/profile-io.mjs";
+import { readProfileBundles, readProfileBundlesState, readTextOrNull } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
 import { parseEngineBlock, renderEngineBlock, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
@@ -92,8 +92,8 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime, FOREIGN_MARKER } from "./rooms/user-patch.mjs";
-import { scanForeignPresetSources, selectForeignPresets, buildOverrideRows } from "./rooms/foreign-presets.mjs";
+import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome, FOREIGN_MARKER } from "./rooms/user-patch.mjs";
+import { scanForeignPresetSources, selectForeignPresets, buildOverrideRows, isBlockScalarHeader } from "./rooms/foreign-presets.mjs";
 
 /** 与 engine.mjs 的 Config 保持一致的默认值（页面用来显示「默认」）。 */
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
@@ -1539,12 +1539,6 @@ function parseForeignPresetScalar(rawRest) {
   return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
 }
 
-/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 其后的更深缩进行是文本，不是真实 preset。 */
-function isBlockScalarHeader(content) {
-  if (/^-\s+[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content)) return true;
-  return /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:\s*[|>][+-]?[0-9]?[0-9]?\s*(?:#.*)?$/.test(content);
-}
-
 /** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets` 标量（抓不到返回 null）。 */
 function matchForeignPresetsSpec(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -1606,31 +1600,36 @@ function matchForeignPresetsSpec(text) {
   return null;
 }
 
-export function readForeignPresetsSpec(home, profile = "desktop") {
+export function readForeignPresetsSpecInfo(home, profile = "desktop", options = {}) {
   // ① 用户层 patch 优先：手写配置最常落在这里（doctor 的「用户层 patch 遮蔽」说的就是它）。
   //    ★ 命中就不再看 preset —— 之前先把 findPresetFiles 全读进数组，等于每次启动都白扫一遍
   //    bundle 里的 preset 文本（小文件但几十个），而用户层有配置时根本用不上。
   // ② 用户层没写才扫 bundle 里的 preset（安装器 / make-preset 生成的那份）。
   //    **不读机器级 `$DSH_HOME/cordis.patch.yml`**：那是本插件自己写的产物（覆盖行是从别人的
   //    preset 整块抄来的），拿它当配置源会自举污染。
+  const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
   try {
-    const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     if (nodeFs.existsSync(userPatch)) {
       const hit = matchForeignPresetsSpec(nodeFs.readFileSync(userPatch, "utf8"));
-      if (hit !== null) return hit;
+      if (hit !== null) return { value: hit, source: "user", file: userPatch };
     }
   } catch {
     /* 读不到就当没有：开关保持关闭比炸掉启动好 */
   }
   try {
-    for (const file of findPresetFiles(home, profile)) {
+    const presetFiles = Array.isArray(options?.presetFiles) ? options.presetFiles : findPresetFiles(home, profile);
+    for (const file of presetFiles) {
       const hit = matchForeignPresetsSpec(file?.text);
-      if (hit !== null) return hit;
+      if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null };
     }
   } catch {
     /* 同上 */
   }
-  return "";
+  return { value: "", source: "default", file: null };
+}
+
+export function readForeignPresetsSpec(home, profile = "desktop") {
+  return readForeignPresetsSpecInfo(home, profile).value;
 }
 
 /**
@@ -1641,8 +1640,18 @@ export function planForeignRows(home, profile = "desktop") {
   const spec = readForeignPresetsSpec(home, profile);
   if (spec === "") return { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
   const profileDir = nodePath.join(home, "profiles", profile);
-  const activeBundles = readProfileBundles(profileDir);
-  const sources = scanForeignPresetSources(profileDir, { activeBundles });
+  const manifest = readProfileBundlesState(profileDir);
+  if (!manifest.ok) {
+    return {
+      spec,
+      rows: [],
+      unknown: [],
+      ambiguous: [],
+      skipped: [],
+      planningError: `无法读取当前 profile 的活动 bundle 清单（${manifest.reason}）；保留已有覆盖不变`,
+    };
+  }
+  const sources = scanForeignPresetSources(profileDir, { activeBundles: manifest.bundles });
   const { selected, unknown, ambiguous } = selectForeignPresets(spec, sources);
   const { rows, skipped } = buildOverrideRows(selected);
   return { spec, rows, unknown, ambiguous, skipped };
@@ -1666,15 +1675,23 @@ export function scheduleHomePatchHeal(ctx) {
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
     const foreign = planForeignRows(home, profile);
     foreignRows = foreign.rows;
-    const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
+    const plan = planHomePatch(profileText, homeText, {
+      foreignRows,
+      profile,
+      preserveForeign: typeof foreign.planningError === "string" && foreign.planningError !== "",
+      profileExists: (name) => profileExistsUnderHome(home, name),
+    });
     pending = plan.needed;
+    if (foreign.planningError) {
+      ctx?.logger?.warn?.(`[gokifu-compact] ${foreign.planningError}`);
+    }
     if (plan.foreignConflict) {
       ctx?.logger?.warn?.(`[gokifu-compact] 机器级第三方覆盖归属 profile=${plan.foreignConflict}，当前 profile=${profile} 不会覆盖/清除；共享 DSH_HOME 下请只在归属 profile 管理该开关`);
     }
     if (pending) {
       ctx?.logger?.info?.(`[gokifu-compact] 待写入机器级 patch（${plan.ids.join(", ")}）；退出后写入，下次启动生效`);
     }
-    if (foreign.spec !== "") {
+    if (foreign.spec !== "" && !foreign.planningError) {
       const parts = [`配置 foreignPresets=${foreign.spec}`, `接管 ${foreign.rows.length} 个第三方 preset`];
       if (foreign.unknown.length > 0) parts.push(`找不到 ${foreign.unknown.join(", ")}`);
       if (foreign.ambiguous.length > 0) parts.push(`同 ID 多来源无法消歧 ${foreign.ambiguous.join(", ")}`);
@@ -1685,22 +1702,34 @@ export function scheduleHomePatchHeal(ctx) {
     pending = false;
   }
   process.once("exit", () => {
-    // 运行期用户可能改过 `foreignPresets`：退出写盘前按**当前**配置重算覆盖行，
-    // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净。
-    let exitForeignRows = foreignRows;
+    // 运行期用户可能改过 `foreignPresets`：退出写盘前在锁内按**当前**配置重算覆盖行，
+    // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净；
+    // 清单读取失败时保留磁盘上的已有覆盖，并明确报告未更新原因。
+    const resolveExitForeign = () => {
+      const current = planForeignRows(home, profile);
+      if (current.planningError) return { rows: [], preserveForeign: true, error: current.planningError };
+      return { rows: current.rows };
+    };
+    let result;
     try {
-      exitForeignRows = planForeignRows(home, profile).rows;
-    } catch {
-      /* 读不到当前配置时退回启动时计划，至少不丢已有覆盖 */
+      result = healHomePatch({ home, profile, resolveForeignRows: resolveExitForeign });
+    } catch (error) {
+      result = { wrote: false, reason: String(error?.message ?? error) };
     }
-    const result = healHomePatch({ home, profile, foreignRows: exitForeignRows });
-    if (result.wrote) {
-      try {
+    try {
+      if (result.wrote) {
         process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）
 `);
-      } catch {
-        /* 退出钩子里绝不再抛 */
+      } else if (result.reason !== "nothing-to-do" && result.reason !== "no-home") {
+        process.stderr.write(`[gokifu-compact] 机器级第三方覆盖未更新（原因：${result.reason}${result.detail ? `：${result.detail}` : ""}）；可关闭 DSH 后重试
+`);
       }
+      if (result.warning) {
+        process.stderr.write(`[gokifu-compact] 本次保留了磁盘上的既有第三方覆盖：${result.warning}
+`);
+      }
+    } catch {
+      /* 退出钩子里绝不再抛 */
     }
   });
 }
@@ -1825,6 +1854,20 @@ function applyInner(ctx) {
           const parsed = presets.length > 0 ? parseEngineBlock(presets[0].text) : null;
           const presetConfig = parsed?.config ?? {};
           const described = describeConfig(presetConfig);
+          const foreignInfo = readForeignPresetsSpecInfo(home, profileName, { presetFiles: allPresets });
+          const effectiveConfig =
+            foreignInfo.source === "user"
+              ? { ...described.effective, foreignPresets: foreignInfo.value }
+              : described.effective;
+          const fields = describeFields().map((field) =>
+            field.key === "foreignPresets" && foreignInfo.source === "user"
+              ? {
+                  ...field,
+                  readOnly: true,
+                  hint: `当前值来自用户层 patch（${foreignInfo.file}）；该层优先于 bundle preset，请直接修改该文件`,
+                }
+              : field,
+          );
           // ★ P4：两个聚合共用一次目录扫描；解析结果按 (path, mtime, size) 命中缓存。
           const scan = scanGraphs(home);
           return sendJson(res, 200, {
@@ -1832,7 +1875,8 @@ function applyInner(ctx) {
             // ★ C675：配置布局版本（键序即 preset 行序）—— 浏览器半据此判断怎么解释 config。
             configSchemaVersion: CONFIG_SCHEMA_VERSION,
             // ★ C677：面板要用的**完整字段声明**（唯一来源 = SCHEMA）。client 不许再手写一份。
-            fields: describeFields(),
+            fields,
+            foreignPresetsSource: foreignInfo,
             // ★ W-D：带出实际用的 profile，排障时一眼看出读的是哪个（不传 = desktop，旧行为不变）。
             profile: profileName,
             version: readVersion(),
@@ -1841,10 +1885,13 @@ function applyInner(ctx) {
             update: cachedUpdate(profileName),
             // ★ B4：`config` 给的是**引擎生效值**（缺失键补默认、非法值按引擎规则净化）。
             //   页面直接渲染它就不会再把 true/semantic 显示成「未配置/空」。
-            config: described.effective,
+            config: effectiveConfig,
             // 文件里实际写了哪些键（诊断用；也是「哪些是用户显式设过」的事实来源）
             presetConfig,
-            configOrigins: described.origins,
+            configOrigins:
+              foreignInfo.source === "user"
+                ? { ...described.origins, foreignPresets: "user" }
+                : described.origins,
             unconfiguredKeys: described.unconfiguredKeys,
             defaults: uiDefaults(),
             fieldLabels: uiFieldLabels(),
