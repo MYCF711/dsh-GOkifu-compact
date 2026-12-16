@@ -151,8 +151,22 @@ export function hasEngineCompaction(blockText) {
 export function swapCompaction(blockText) {
   const lines = splitLines(blockText);
   let swapped = false;
+  let skipScalarIndent = -1;
   for (let i = 0; i < lines.length - 1; i += 1) {
-    const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(lines[i]);
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    const lead = trimStartLength(line);
+    if (skipScalarIndent >= 0) {
+      if (lead > skipScalarIndent) continue;
+      skipScalarIndent = -1;
+    }
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (isBlockScalarHeader(content)) {
+      skipScalarIndent = lead;
+      continue;
+    }
+    const idLine = /^(\s*)- id:\s*compaction-basic\s*$/.exec(line);
     const nameLine = /^(\s*)name:\s*['"]?@deepseek-ai\/dsh-compaction-basic['"]?\s*$/.exec(lines[i + 1]);
     if (idLine === null || nameLine === null) continue;
     lines[i] = `${idLine[1]}- id: gokifu-compact`;
@@ -221,11 +235,11 @@ export function listBundlePatchFiles(pkgDir) {
 export function scanForeignPresetSources(profileDir, options = {}) {
   const skip = new Set([SELF_PACKAGE, ...(options.skipPackages ?? [])]);
   const official = new Set(OFFICIAL_PRESET_IDS);
-  const activeBundles = Array.isArray(options.activeBundles) && options.activeBundles.length > 0
-    ? new Set(options.activeBundles)
-    : null;
+  // 未提供 activeBundles 才全盘扫描；显式空数组表示没有任何活动 bundle，不能退化成全扫。
+  const activeBundles = Array.isArray(options.activeBundles) ? new Set(options.activeBundles) : null;
   const nm = nodePath.join(String(profileDir ?? ""), "node_modules");
   const out = [];
+  const blocksSeen = [];
   let pkgs = [];
   try {
     pkgs = nodeFs.readdirSync(nm, { withFileTypes: true });
@@ -243,8 +257,13 @@ export function scanForeignPresetSources(profileDir, options = {}) {
       }
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
-        if (!hasNativeCompaction(block.text)) continue;
-        out.push({ pkg: name, file, id: block.id, indent: block.indent, text: block.text });
+        const native = hasNativeCompaction(block.text);
+        let source = null;
+        if (native) {
+          source = { pkg: name, file, id: block.id, indent: block.indent, text: block.text };
+          out.push(source);
+        }
+        blocksSeen.push({ id: block.id, native, source });
       }
     }
   };
@@ -259,34 +278,56 @@ export function scanForeignPresetSources(profileDir, options = {}) {
     }
   };
 
-  for (const entry of pkgs) {
-    const fullPath = nodePath.join(nm, entry.name);
-    if (!isDirectoryEntry(fullPath, entry)) continue;
-    const name = entry.name;
-    if (name.startsWith(".")) continue;
-    // scoped 包：`node_modules/@scope/name` —— 必须再下一层。漏了这一层就等于
-    // 「所有 @scope 的第三方插件都不被接管」，而且是静默的（目录读不到就当没有）。
-    if (name.startsWith("@")) {
-      const scopeDir = fullPath;
-      let children = [];
+  if (activeBundles !== null) {
+    // 按活动 bundle 清单顺序扫描（与宿主合并顺序一致），不读 node_modules 里未挂载的包。
+    for (const name of activeBundles) {
+      if (typeof name !== "string" || name.trim() === "") continue;
+      if (skip.has(name) || (name.startsWith("@") && skip.has(name.split("/")[1]))) continue;
+      const pkgDir = nodePath.join(nm, name);
       try {
-        children = nodeFs.readdirSync(scopeDir, { withFileTypes: true });
+        if (!nodeFs.statSync(pkgDir).isDirectory()) continue;
       } catch {
         continue;
       }
-      for (const child of children) {
-        const childPath = nodePath.join(scopeDir, child.name);
-        if (!isDirectoryEntry(childPath, child)) continue;
-        const full = `${name}/${child.name}`;
-        if (skip.has(full) || skip.has(child.name)) continue;
-        if (activeBundles !== null && !activeBundles.has(full)) continue;
-        scanPackage(full, childPath);
-      }
-      continue;
+      scanPackage(name, pkgDir);
     }
-    if (skip.has(name)) continue;
-    if (activeBundles !== null && !activeBundles.has(name)) continue;
-    scanPackage(name, fullPath);
+  } else {
+    for (const entry of pkgs) {
+      const fullPath = nodePath.join(nm, entry.name);
+      if (!isDirectoryEntry(fullPath, entry)) continue;
+      const name = entry.name;
+      if (name.startsWith(".")) continue;
+      // scoped 包：`node_modules/@scope/name` —— 必须再下一层。漏了这一层就等于
+      // 「所有 @scope 的第三方插件都不被接管」，而且是静默的（目录读不到就当没有）。
+      if (name.startsWith("@")) {
+        const scopeDir = fullPath;
+        let children = [];
+        try {
+          children = nodeFs.readdirSync(scopeDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const child of children) {
+          const childPath = nodePath.join(scopeDir, child.name);
+          if (!isDirectoryEntry(childPath, child)) continue;
+          const full = `${name}/${child.name}`;
+          if (skip.has(full) || skip.has(child.name)) continue;
+          scanPackage(full, childPath);
+        }
+        continue;
+      }
+      if (skip.has(name)) continue;
+      scanPackage(name, fullPath);
+    }
+  }
+  // 宿主同 ID 后应用者胜出：后面还有同 ID 的非原生压缩块时，较早的原生候选不能算“唯一来源”。
+  const lastById = new Map();
+  for (const seen of blocksSeen) lastById.set(seen.id, seen);
+  for (const seen of blocksSeen) {
+    const last = lastById.get(seen.id);
+    if (seen.native && seen.source !== null && last !== undefined && last.native !== true) {
+      seen.source.shadowedByLater = true;
+    }
   }
   return out;
 }
@@ -302,7 +343,7 @@ export function scanForeignPresetSources(profileDir, options = {}) {
  * @returns {{selected:Array, unknown:string[], ambiguous:string[]}} unknown = 用户点名但没找到的 id（给 doctor 用）
  */
 export function selectForeignPresets(spec, sources) {
-  const list = Array.isArray(sources) ? sources : [];
+  const list = (Array.isArray(sources) ? sources : []).filter((source) => source?.shadowedByLater !== true);
   const raw = String(spec ?? "").trim();
   if (raw === "") return { selected: [], unknown: [], ambiguous: [] };
   const byId = new Map();

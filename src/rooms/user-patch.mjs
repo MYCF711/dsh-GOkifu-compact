@@ -162,6 +162,20 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const foreignRows = ownedByOtherProfile ? existingForeignRows : requestedForeignRows;
   const foreignOwner = foreignRows.length > 0 ? (ownedByOtherProfile ? existingOwner : profile) : null;
   const foreignConflict = ownedByOtherProfile && requestedForeignRows.length > 0 ? existingOwner : null;
+  // 其它 profile 已托管的外来行若与当前用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”
+  // 这种后行整值覆盖前行的冲突计划；保留归属段原样不删，直接阻断本次写入并暴露冲突。
+  const conflictingIds = ownedByOtherProfile
+    ? existingForeignRows.filter((row) => userIds.has(row.id)).map((row) => row.id)
+    : [];
+  if (conflictingIds.length > 0) {
+    return {
+      needed: false,
+      next: homePatchText ?? "",
+      ids: [],
+      foreignConflict: existingOwner ?? profile,
+      conflictingIds,
+    };
+  }
   const base = stripManagedSection(homePatchText);
   if (rows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
@@ -195,28 +209,92 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
  * @param {{home:string, profile?:string, now?:number, foreignRows?: Array<{id:string,text:string}>}} options
  */
 export function healHomePatch({ home, profile = "desktop", now = Date.now(), foreignRows = [] } = {}) {
+  let lockPath = null;
+  let lockToken = null;
   try {
     if (typeof home !== "string" || home === "") return { wrote: false, reason: "no-home" };
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    // 缺失用户层 patch 按空文本处理：`foreignPresets` 只配在 bundle 的 cordis.patch.yml 时，
-    // profile 下可能根本没有这个文件；此时仍要允许 home 层托管段写入（否则开关永远不生效）。
-    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
-    const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
-    if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
-    if (homeText.trim() !== "") {
+    // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch：用互斥锁 + 乐观版本复核
+    // （锁内重新读文件、规划，并在 rename 前确认磁盘版本仍是规划依据）避免后写者覆盖先写者。
+    lockPath = `${homePatch}.lock-gokifu`;
+    lockToken = `${process.pid}:${now}:${Math.floor(Math.random() * 1e9)}`;
+    const sleep = (ms) => {
       try {
-        nodeFs.copyFileSync(homePatch, `${homePatch}.bak-before-gokifu-${now}`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
       } catch {
-        /* 备份失败不阻断（写入本身是幂等的：托管段可重算） */
+        /* 无 SharedArrayBuffer 时退化为短暂忙等 */
+        const until = Date.now() + ms;
+        while (Date.now() < until) {
+          /* spin */
+        }
+      }
+    };
+    let locked = false;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        const fd = nodeFs.openSync(lockPath, "wx");
+        try {
+          nodeFs.writeSync(fd, lockToken);
+        } finally {
+          nodeFs.closeSync(fd);
+        }
+        locked = true;
+        break;
+      } catch (lockError) {
+        if (lockError?.code !== "EEXIST") throw lockError;
+        try {
+          const st = nodeFs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 10_000) nodeFs.unlinkSync(lockPath);
+        } catch {
+          /* 锁刚被释放/清理：下一轮重试 */
+        }
+        sleep(25);
       }
     }
-    const temp = `${homePatch}.tmp-gokifu-${process.pid}`;
-    nodeFs.writeFileSync(temp, plan.next, "utf8");
-    nodeFs.renameSync(temp, homePatch);
-    return { wrote: true, ids: plan.ids, path: homePatch };
+    if (!locked) return { wrote: false, reason: "lock-timeout" };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      // 缺失用户层 patch 按空文本处理：`foreignPresets` 只配在 bundle 的 cordis.patch.yml 时，
+      // profile 下可能根本没有这个文件；此时仍要允许 home 层托管段写入（否则开关永远不生效）。
+      const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
+      const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
+      const plan = planHomePatch(profileText, homeText, { foreignRows, profile });
+      if (!plan.needed) return { wrote: false, reason: "nothing-to-do", ids: plan.ids };
+      // 乐观并发校验：规划后磁盘版本被非协作写者改动则重读重算，不覆盖别人的修改。
+      const latestHome = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
+      if (latestHome !== homeText) continue;
+      if (homeText.trim() !== "") {
+        try {
+          const backupPath = attempt === 0 ? `${homePatch}.bak-before-gokifu-${now}` : `${homePatch}.bak-before-gokifu-${now}-${attempt}`;
+          nodeFs.copyFileSync(homePatch, backupPath);
+        } catch {
+          /* 备份失败不阻断（写入本身是幂等的：托管段可重算） */
+        }
+      }
+      const temp = `${homePatch}.tmp-gokifu-${process.pid}-${attempt}`;
+      nodeFs.writeFileSync(temp, plan.next, "utf8");
+      const verifiedHome = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
+      if (verifiedHome !== homeText) {
+        try {
+          nodeFs.unlinkSync(temp);
+        } catch {
+          /* 清理临时文件失败不阻断重试 */
+        }
+        continue;
+      }
+      nodeFs.renameSync(temp, homePatch);
+      return { wrote: true, ids: plan.ids, path: homePatch };
+    }
+    return { wrote: false, reason: "concurrent-update" };
   } catch (error) {
     return { wrote: false, reason: String(error?.message ?? error) };
+  } finally {
+    if (lockPath !== null && lockToken !== null) {
+      try {
+        if (nodeFs.existsSync(lockPath) && nodeFs.readFileSync(lockPath, "utf8") === lockToken) nodeFs.unlinkSync(lockPath);
+      } catch {
+        /* 清理自己的锁失败不改变写入结果 */
+      }
+    }
   }
 }

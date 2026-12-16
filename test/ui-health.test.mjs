@@ -129,6 +129,18 @@ async function withHome(home, fn) {
   }
 }
 
+async function withProfileEnv(profile, fn) {
+  const saved = process.env.DSH_PROFILE;
+  if (profile === undefined) delete process.env.DSH_PROFILE;
+  else process.env.DSH_PROFILE = profile;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = saved;
+  }
+}
+
 export const tests = {
   async "① 默认 profile=desktop：依赖 + bundles 都装好 ⇒ installed:true、notInBundles:false"(t) {
     const home = mkHome("desktop");
@@ -155,7 +167,9 @@ export const tests = {
       writeProfile(home, "web");
       return await withHome(home, async () => {
         const handler = await mount();
-        const { status, json } = await call(handler, { action: "health", profile: "web" });
+        const { status, json } = await withProfileEnv("web", () =>
+          call(handler, { action: "health", profile: "web" }),
+        );
         t.eq(status, 200, "非默认 profile 的健康自检也必须 200");
         t.eq(
           json?.health?.installed,
@@ -177,12 +191,16 @@ export const tests = {
       writeProfile(brokenHome, "web", { badJson: true });
       return await (async () => {
         const handler = await mount();
-        const missing = await withHome(missingHome, () => call(handler, { action: "health", profile: "ghost" }));
+        const missing = await withProfileEnv("ghost", () =>
+          withHome(missingHome, () => call(handler, { action: "health", profile: "ghost" })),
+        );
         t.eq(missing.status, 200, "profile 不存在也要 200（自检不许抛）");
         t.eq(missing.json?.ok, true, "ok 仍为 true");
         t.eq(missing.json?.health?.installed, false, "profile 不存在 ⇒ installed:false（不是抛错）");
         t.eq(missing.json?.health?.notInBundles, true, "读不到 bundles ⇒ notInBundles:true");
-        const broken = await withHome(brokenHome, () => call(handler, { action: "health", profile: "web" }));
+        const broken = await withProfileEnv("web", () =>
+          withHome(brokenHome, () => call(handler, { action: "health", profile: "web" })),
+        );
         t.eq(broken.status, 200, "package.json 坏 JSON 也要 200");
         t.eq(broken.json?.health?.installed, false, "坏 JSON ⇒ installed:false（不抛）");
         t.eq(broken.json?.health?.notInBundles, true, "坏 JSON ⇒ notInBundles:true");
@@ -199,7 +217,9 @@ export const tests = {
       writeProfile(home, "web");
       return await withHome(home, async () => {
         const handler = await mount();
-        const web = await call(handler, { action: "health", profile: "web" });
+        const web = await withProfileEnv("web", () =>
+          call(handler, { action: "health", profile: "web" }),
+        );
         t.eq(web.json?.profile, "web", "health 响应顶层必须带 profile");
         t.eq(web.json?.health?.profile, "web", "health 对象里也要带 profile");
         const dflt = await call(handler, { action: "health" });
@@ -219,13 +239,32 @@ export const tests = {
       writeProfile(home, "web");
       return await withHome(home, async () => {
         const handler = await mount();
-        const web = await call(handler, { action: "state", profile: "web" });
+        const web = await withProfileEnv("web", () =>
+          call(handler, { action: "state", profile: "web" }),
+        );
         t.eq(web.status, 200, "state 必须 200");
         t.eq(web.json?.profile, "web", "state 响应也应带出 profile");
         t.eq(web.json?.health?.installed, true, `state 的 health 也必须用 web 口径：${JSON.stringify(web.json?.health)}`);
         t.eq(web.json?.health?.notInBundles, false, "state 的 health 也要认 web 的 bundles");
         const dflt = await call(handler, { action: "state" });
         t.eq(dflt.json?.profile, "desktop", "state 不传 profile 时缺省 desktop（旧行为不变）");
+        const savedProfile = process.env.DSH_PROFILE;
+        process.env.DSH_PROFILE = "web";
+        try {
+          const bound = await call(handler, { action: "state" });
+          t.eq(bound.status, 200, "绑定实例后的 state 仍 200");
+          t.eq(bound.json?.profile, "web", "state 不传 profile 时绑定运行实例 DSH_PROFILE");
+          const crossState = await call(handler, { action: "state", profile: "desktop" });
+          t.eq(crossState.status, 403, "显式请求其它 profile 的状态必须拒绝");
+          t.eq(crossState.json?.code, "profile-bound", "拒绝码为 profile-bound");
+          const crossSave = await call(handler, { action: "save", profile: "desktop", patch: {} });
+          t.eq(crossSave.status, 403, "保存请求不能改其它 profile 的暂存配置");
+          const ownSave = await call(handler, { action: "save", profile: "web", patch: {} });
+          t.ok(ownSave.status !== 403 && ownSave.json?.code !== "profile-bound", "当前实例自己的保存不被绑定校验拒绝");
+        } finally {
+          if (savedProfile === undefined) delete process.env.DSH_PROFILE;
+          else process.env.DSH_PROFILE = savedProfile;
+        }
       });
     } finally {
       cleanup(home);

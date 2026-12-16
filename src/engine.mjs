@@ -840,13 +840,25 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const empty = { replayed: 0, changed: 0, source: null };
     try {
       if (session === null || typeof session !== "object" || !g || !st) return empty;
-      if (st.rehydrated === true) return empty;
-      // 已有棋谱（正常重启、冷图回收后重载）⇒ 不重放。
-      if (Array.isArray(g.order) && g.order.length > 0) {
+      if (st.rehydrated === true && st.rehydratePending !== true) return empty;
+      const persistedPending = Math.floor(Number(g.historyPending));
+      const pending = Number.isFinite(persistedPending) && persistedPending > 0;
+      const wasPending = pending || st.rehydratePending === true;
+      // 已有棋谱（正常重启、冷图回收后重载）⇒ 不重放；但恢复失败后由新事件写出的图带着
+      // historyPending 标记，必须继续补 seq < 原 cutff 的缺失历史（新事件本身不重复）。
+      if (!wasPending && Array.isArray(g.order) && g.order.length > 0) {
         st.rehydrated = true;
         return empty;
       }
-      const cutoff = Math.floor(Number(beforeSeq));
+      const rawCutoff = wasPending
+        ? Math.min(
+            pending ? persistedPending : Number.POSITIVE_INFINITY,
+            st.rehydratePending === true && Number.isFinite(Number(st.rehydrateCutoff))
+              ? Math.floor(Number(st.rehydrateCutoff))
+              : Number.POSITIVE_INFINITY,
+          )
+        : Math.floor(Number(beforeSeq));
+      const cutoff = Number.isFinite(rawCutoff) ? rawCutoff : Math.floor(Number(beforeSeq));
       if (!Number.isFinite(cutoff) || cutoff <= 0) {
         st.rehydrated = true;
         return empty;
@@ -858,38 +870,60 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const beforeEdges = Object.keys(g.edges ?? {}).length;
       let source = null;
       let logStream = null;
-      let { replayed, changed } =
-        logFile !== null
-          ? this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-              logStream = streamSessionEvents(logFile, take);
-            })
-          : { replayed: 0, changed: 0 };
-      if (logFile !== null && (replayed > 0 || (logStream !== null && logStream.okFrames > 0))) {
-        source = logFile;
+      let replayed = 0;
+      let changed = 0;
+      // 宿主快照是权威完整历史：能取到事件时优先于磁盘日志，避免日志只有部分可解帧时
+      // 把半份历史当成完整接管并关闭闸门。
+      const snapshot = this.#historyFromSnapshot(session, cutoff);
+      if (snapshot !== null && snapshot.length > 0) {
+        ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
+          for (const event of snapshot) {
+            if (take(event) === false) break;
+          }
+        }));
+        if (replayed > 0) source = "session.snapshotEvents";
       }
-      // 日志路径存在但读不出（权限/临时错误/空帧）时，0.3 宿主快照仍可用就必须切换；
-      // 不能因为路径在索引里就放弃更可靠的来源。
-      let snapshot = null;
+      if (source === null && logFile !== null) {
+        ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
+          logStream = streamSessionEvents(logFile, take);
+        }));
+        // 可解出帧不等于取得历史事件：只有真正回放到事件（replayed > 0）才算日志来源有效。
+        if (replayed > 0) source = logFile;
+      }
       if (source === null) {
-        snapshot = this.#historyFromSnapshot(session, cutoff);
-        if (snapshot !== null && snapshot.length > 0) {
-          ({ replayed, changed } = this.#replayHistoryIntoGraph(g, st, cutoff, (take) => {
-            for (const event of snapshot) {
-              if (take(event) === false) break;
-            }
-          }));
-          if (replayed > 0 || changed > 0) source = "session.snapshotEvents";
+        const logReadable = logStream !== null && logStream.okFrames > 0;
+        // 确认“真正的空历史”：宿主明确返回空快照、日志可读但无任何 seq 事件、或旧宿主没有历史接口且无日志。
+        const confirmedEmpty =
+          snapshot !== null && snapshot.length === 0
+            ? true
+            : logReadable ||
+              (logFile === null && typeof session?.snapshotEvents !== "function");
+        if (confirmedEmpty) {
+          st.rehydrated = true;
+          st.rehydratePending = false;
+          if (g.historyPending !== undefined) delete g.historyPending;
+        } else {
+          // 可重试失败：保留待补标记（写入图后重启也能知道这只是缺历史，不是已完成）。
+          st.rehydrated = false;
+          st.rehydratePending = true;
+          st.rehydrateCutoff = cutoff;
+          g.historyPending = cutoff;
         }
-      }
-      if (source === null) {
-        // 没有可回放来源：0.3 空快照/0.2 新会话确认无需回放；日志临时不可读则保持闸门未过，
-        // 不把“没有棋谱节点”伪装成“历史已完整接手”。
-        const confirmedEmpty = snapshot !== null && snapshot.length === 0;
-        const noHistoryApi = logFile === null && typeof session?.snapshotEvents !== "function";
-        if (confirmedEmpty || noHistoryApi) st.rehydrated = true;
         return empty;
       }
       st.rehydrated = true;
+      st.rehydratePending = false;
+      if (g.historyPending !== undefined) delete g.historyPending;
+      if (wasPending && replayed > 0 && Array.isArray(g.order)) {
+        g.order.sort((a, b) => {
+          const sa = Number(g.nodes?.[a]?.seq);
+          const sb = Number(g.nodes?.[b]?.seq);
+          if (Number.isFinite(sa) && Number.isFinite(sb)) return sa - sb;
+          if (Number.isFinite(sa)) return -1;
+          if (Number.isFinite(sb)) return 1;
+          return 0;
+        });
+      }
 
       if (replayed > 0) {
         st.events = (Number(st.events) || 0) + replayed;
@@ -899,7 +933,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         this.ctx.logger?.info?.(
           `chess-context: 接管旧会话，从${sourceLabel}回放 ${replayed} 条事件（seq < ${cutoff}）编入棋谱：+${nodes} 节点 / +${edges} 边（${Date.now() - t0}ms）`,
         );
-        if (changed > 0) this.#flush(session, { full: true });
+        if (changed > 0 || wasPending) this.#flush(session, { full: true });
       }
       return { replayed, changed, source };
     } catch (error) {

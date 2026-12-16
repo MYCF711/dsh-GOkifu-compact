@@ -626,9 +626,9 @@ function todayAggregate(home = resolveHome()) {
  * 从请求体里取 profile 名（W-D）。只允许安全字符（挡住 `../` 之类的路径穿越）；
  * 缺省 / 非法一律回落 `desktop` —— **保持向后兼容**（老的调用方根本不带这个字段）。
  */
-function profileFromRequest(body) {
+function profileFromRequest(body, fallback = "desktop") {
   const raw = typeof body?.profile === "string" ? body.profile.trim() : "";
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw) ? raw : "desktop";
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw) ? raw : fallback;
 }
 
 /**
@@ -1799,9 +1799,25 @@ function applyInner(ctx) {
         }
         const body = await readBody(req);
         const action = String(body.action ?? "state");
-        // ★ W-D：profile 由请求体可选传入（缺省 desktop，向后兼容）。preset 发现与 health 自检
-        //   必须用**同一个** profile，否则非默认 profile 的实例会报「装好了却未装」。
-        const profileName = profileFromRequest(body);
+        // ★ W-D：profile 由请求体可选传入；缺省绑定当前运行实例的 DSH_PROFILE（手写环境默认
+        // desktop，向后兼容）。若宿主显式给出了 DSH_PROFILE，则面板/保存只允许操作该实例 profile，
+        // 防止一个实例的页面去改另一个 profile 的暂存配置。
+        const envProfile = String(process.env.DSH_PROFILE ?? "").trim();
+        const boundProfile = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(envProfile) ? envProfile : "desktop";
+        const rawRequested = typeof body?.profile === "string" ? body.profile.trim() : "";
+        const requestedValid = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawRequested);
+        const profileName = profileFromRequest(body, boundProfile);
+        if (
+          requestedValid &&
+          (action === "state" || action === "save" || action === "health") &&
+          rawRequested !== boundProfile
+        ) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "profile-bound",
+            error: `当前面板绑定运行实例 profile=${boundProfile}，不能操作 ${rawRequested}`,
+          });
+        }
         if (action === "state") {
           const home = resolveHome();
           const allPresets = findPresetFiles(home, profileName);

@@ -208,6 +208,11 @@ tests["F12 接线端到端：配置写在用户层 patch 里也能读到，并�
   try {
     const profileDir = nodePath.join(root, "profiles", "desktop");
     nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "package.json"),
+      JSON.stringify({ dsh: { profile: { bundles: ["dsh-ops"] } } }),
+      "utf8",
+    );
     // 用户层 patch：这就是用户手写 foreignPresets 最常落的位置（doctor 的「用户层遮蔽」说的就是它）
     nodeFs.writeFileSync(
       nodePath.join(profileDir, "cordis.patch.yml"),
@@ -255,6 +260,8 @@ tests["F13 scoped 包也要扫到（@scope/name）：漏这一层等于所有 @s
     mk("@someone/dsh-design-studio", "cordis.patch.yml", OPS_PATCH);
     const found = scanForeignPresetSources(profile);
     t.eq(found.length, 1, "scoped 包里的 preset 也要被扫到");
+    const activeScoped = scanForeignPresetSources(profile, { activeBundles: ["@someone/dsh-design-studio"] });
+    t.eq(activeScoped.map((s) => s.pkg).join(","), "@someone/dsh-design-studio", "活动清单按完整 scoped 名扫描");
     t.eq(found[0].pkg, "@someone/dsh-design-studio", "pkg 要带 scope 前缀（doctor 展示用）");
     t.eq(found[0].id, "preset-ops-ptc", "id 正常抽出来");
   } finally {
@@ -302,6 +309,11 @@ tests["F15 退出自愈按当前配置重算：运行期关掉 foreignPresets �
     const opsDir = nodePath.join(profileDir, "node_modules", "dsh-ops", "presets");
     nodeFs.mkdirSync(opsDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(opsDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    nodeFs.writeFileSync(
+      nodePath.join(profileDir, "package.json"),
+      JSON.stringify({ dsh: { profile: { bundles: ["dsh-ops"] } } }),
+      "utf8",
+    );
     const profilePatchFile = nodePath.join(profileDir, "cordis.patch.yml");
     nodeFs.writeFileSync(
       profilePatchFile,
@@ -476,6 +488,8 @@ tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接�
     "    id: ops-ptc",
     "    persona:",
     "      suffix: |",
+    "        - id: compaction-basic",
+    "          name: '@deepseek-ai/dsh-compaction-basic'",
     "        - id: gokifu-compact",
     "          name: 'dsh-gokifu-compact/engine'",
     "    plugins:",
@@ -488,6 +502,14 @@ tests["F18 hasEngineCompaction 排除块标量：示例里有 name 不算已接�
   const row = buildOverrideRow(block);
   t.ok(row !== null, "真实 compaction-basic 仍必须生成覆盖行（不能被示例误判跳过）");
   t.ok(row.text.includes("- id: gokifu-compact"), "覆盖行真的换了压缩成员");
+  t.ok(
+    row.text.includes("        - id: compaction-basic\n          name: '@deepseek-ai/dsh-compaction-basic'"),
+    "块标量里的原生压缩示例原文必须保留（不能被替换改坏）",
+  );
+  t.ok(
+    row.text.includes("        - id: gokifu-compact\n          name: 'dsh-gokifu-compact/engine'"),
+    "块标量里的引擎示例原文也必须保留",
+  );
 
   const already = OPS_PATCH.replace("- id: compaction-basic", "- id: gokifu-compact")
     .replace("name: '@deepseek-ai/dsh-compaction-basic'", "name: 'dsh-gokifu-compact/engine'");
@@ -507,6 +529,11 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
     mk("dsh-inactive");
     const active = scanForeignPresetSources(profile, { activeBundles: ["dsh-active"] });
     t.eq(active.map((s) => s.pkg).join(","), "dsh-active", "只扫活动 bundle 包");
+    t.eq(
+      scanForeignPresetSources(profile, { activeBundles: [] }).length,
+      0,
+      "显式空活动清单不扫描任何包（不能退化成全盘扫描）",
+    );
     const all = scanForeignPresetSources(profile);
     t.eq(all.length, 2, "不带清单时保持旧的全扫行为");
     const picked = selectForeignPresets("all", all);
@@ -519,6 +546,30 @@ tests["F19 接管来源绑定活动 bundle 清单；同 ID 多来源拒绝消歧
     t.eq(built.rows.length, 1, "即使调用方给重复源，也只落一条覆盖行");
     t.eq(built.skipped.length, 1, "重复来源记入 skipped");
     t.includes(built.skipped[0].reason, "无法消歧");
+
+    const scopedDir = nodePath.join(profile, "node_modules", "@scope", "dsh-active", "presets");
+    nodeFs.mkdirSync(scopedDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(scopedDir, "ops-ptc.patch.yml"), OPS_PATCH, "utf8");
+    t.eq(
+      scanForeignPresetSources(profile, { activeBundles: ["@scope/dsh-active"] }).map((s) => s.pkg).join(","),
+      "@scope/dsh-active",
+      "活动清单里的 scoped 包同样只扫命中的包",
+    );
+    const shadowDir = nodePath.join(profile, "node_modules", "dsh-shadow", "presets");
+    nodeFs.mkdirSync(shadowDir, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(shadowDir, "ops-ptc.patch.yml"),
+      "- id: preset-ops-ptc\n  config:\n    id: ops-ptc\n    persona:\n      instruction: later-non-native\n",
+      "utf8",
+    );
+    const shadowed = scanForeignPresetSources(profile, { activeBundles: ["dsh-active", "dsh-shadow"] });
+    t.eq(shadowed.length, 1, "较早的原生候选仍会列出");
+    t.eq(shadowed[0].shadowedByLater, true, "后应用同 ID 非原生块时，较早候选必须标记为被遮蔽");
+    t.eq(
+      selectForeignPresets("all", shadowed).selected.length,
+      0,
+      "被后应用非原生块遮蔽的候选不能当成唯一来源接管",
+    );
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -538,6 +589,20 @@ tests["F20 共享 DSH_HOME 外来覆盖按 profile 归属：其它 profile 不�
   t.eq(otherOn.foreignConflict, "desktop", "冲突要暴露归属");
   t.ok(otherOn.next.includes("preset-ops-ptc"), "保留原归属行的内容");
   t.ok(!otherOn.next.includes("preset-hub"), "不能把别人的覆盖换成自己的整块配置");
+  const webProfile = [
+    "- id: preset-ops-ptc",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    id: ops-ptc",
+    "    persona:",
+    "      instruction: web-custom",
+    "",
+  ].join("\n");
+  const idConflict = planHomePatch(webProfile, owned.next, { foreignRows: [], profile: "web" });
+  t.eq(idConflict.needed, false, "保留行与当前用户层同 ID 冲突时不得写出冲突计划");
+  t.eq(idConflict.foreignConflict, "desktop", "同 ID 冲突也要暴露归属方");
+  t.eq(idConflict.conflictingIds, ["preset-ops-ptc"], "报出冲突 ID");
+  t.ok(idConflict.next.includes(`${FOREIGN_OWNER_PREFIX}desktop`), "原有归属覆盖段必须保留，不能偷偷删掉");
   const ownerOff = planHomePatch("", owned.next, { foreignRows: [], profile: "desktop" });
   t.ok(!ownerOff.next.includes(FOREIGN_MARKER), "归属 profile 自己关闭时正常清干净");
 };

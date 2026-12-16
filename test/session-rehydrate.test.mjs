@@ -377,6 +377,51 @@ tests["R12 日志路径存在但读不出事件时，仍切换到宿主 snapshot
   });
 };
 
+tests["R13 日志只有文件头帧（okFrames>0 但无 seq 事件）时仍切 snapshotEvents，不误判历史已回放"] = async (t) => {
+  await withHome("r13", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "header-only-snapshot";
+    writeLog(home, sid, []); // 只有 zstd 文件头帧，没有任何 seq 事件
+    const ctx = makeCtx();
+    const infos = [];
+    ctx.logger.info = (m) => infos.push(String(m));
+    const session = sessionStub(sid, 11);
+    session.snapshotEvents = () => oldEvents();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    const g = engine.graphs.get(sid);
+    const users = nodeList(g).filter((n) => n.kind === "user");
+    t.eq(users.map((n) => n.seq).join(","), "2,6,10", "文件头帧不能压过可用快照；旧历史与当前事件都要在");
+    t.eq(infos.some((m) => m.includes("snapshotEvents") && m.includes("10 条")), true, "必须记录实际按快照来源回放");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R14 首次恢复失败后新事件写图，重试仍补回缺失历史且不重复新事件"] = async (t) => {
+  await withHome("r14", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "retry-after-new-event";
+    const logFile = writeLog(home, sid, oldEvents(), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 12);
+    // 首次：日志不可读、宿主也无快照接口 ⇒ 暂不能确认历史，但当前事件仍正常落账。
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "新事件一"));
+    let g = engine.graphs.get(sid);
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "10", "当前新事件先落账");
+    t.ok(Number(g.historyPending) > 0, "失败后写出的图必须保留待补标记");
+    // 日志恢复可读：下一条事件触发重试，只补 seq < 原 cutoff 的旧历史，不重放 seq 10。
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx.emitRaw("session/event", sessionStub(sid, 13), userMessageEvent(11, "新事件二"));
+    g = engine.graphs.get(sid);
+    const users = nodeList(g).filter((n) => n.kind === "user");
+    t.eq(users.map((n) => n.seq).join(","), "2,6,10,11", "缺失旧历史补回且新事件保持顺序、不重复");
+    t.eq(g.historyPending, undefined, "恢复成功后清除待补标记");
+    clearFlushTimers(engine);
+  });
+};
+
 tests["R10 日志索引：按会话目录名精确建表，候选名去重且前缀不撞车"] = async (t) => {
   const { buildSessionLogIndex, sessionDirNameKeys } = await import("../src/rooms/zstd-log.mjs");
   await withHome("r10", async (home) => {
