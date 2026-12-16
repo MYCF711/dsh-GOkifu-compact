@@ -2,31 +2,29 @@
  * backfill-route.mjs —— 补账子代理的**路由与结果判定**（C684 · P1 归位第六次搬迁）
  *
  * 两个纯函数，原来在 `src/engine.mjs` 的引擎类前面：
- *   · `backfillSubagentRoute` —— 按钮的一次性路由：**两个值都给了**才覆盖，否则完整继承父 agent 的当前路由
- *     （只给一个就覆盖 = 拿 provider 配另一个 model，是踩过的坑）；
+ *   · `backfillSubagentRoute` —— 按钮的一次性路由：**两个值都给了**才采用面板显式覆盖，否则使用
+ *     传入的受信回落目标（已保存摘要设置 / DSH 默认模型）；**不继承活跃父代理自己的路由**，
+ *     因为父代理是按最近活跃/根代理挑的，与欠账队列里选中的归档历史无归属关系；
  *   · `backfillSubagentOutcome` —— 子代理只负责生成摘要；**没正常完成 / 产出空摘要都算失败**，
  *     是否补折成功由离线折叠写回结果另行判定（别在这里提前宣布成功）。
  *
  * 不 import 任何宿主包、不读盘、不发网络。**搬迁纪律**：逐字复制，逻辑零改动。
  */
 
-/** 按钮的一次性路由：两个值都给了才覆盖；否则完整继承父 agent 的当前路由。 */
-export function backfillSubagentRoute(options = {}, parent = null) {
+/**
+ * 按钮的一次性路由：两个值都给了才采用面板显式覆盖；否则使用已保存摘要设置 / DSH 默认模型等
+ * 受信回落目标。父代理只负责派发子代理，它的当前路由不因“自己正在用”就成为归档历史的授权路由。
+ */
+export function backfillSubagentRoute(options = {}, fallback = null) {
   const requestedProvider = String(options.summarizationProvider ?? options.provider ?? "").trim();
   const requestedModel = String(options.summarizationModel ?? options.model ?? "").trim();
   const explicit = requestedProvider !== "" && requestedModel !== "";
-  const header = (() => {
-    try {
-      return parent?.session?.requestHeader?.()?.config ?? null;
-    } catch {
-      return null;
-    }
-  })();
-  const currentProvider = String(header?.provider ?? parent?.options?.provider ?? "").trim();
-  const currentModel = String(header?.model ?? parent?.options?.model ?? "").trim();
+  const fallbackProvider = String(fallback?.provider ?? "").trim();
+  const fallbackModel = String(fallback?.model ?? "").trim();
+  const useFallback = !explicit && fallbackProvider !== "" && fallbackModel !== "";
   return {
-    provider: explicit ? requestedProvider : currentProvider,
-    model: explicit ? requestedModel : currentModel,
+    provider: explicit ? requestedProvider : useFallback ? fallbackProvider : "",
+    model: explicit ? requestedModel : useFallback ? fallbackModel : "",
     explicit,
   };
 }

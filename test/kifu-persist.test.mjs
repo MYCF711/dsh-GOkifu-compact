@@ -865,5 +865,21 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     t.includes(String(loaded.deltaDropped ?? ""), "读取 delta 失败", "报告 delta 读取失败原因");
     t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), deltaText, "delta 文件内容原样保留");
     t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), false, "读取失败不得把 delta 挪成坏文件");
+    t.eq(loaded.incomplete, true, "delta 未完整加载必须标记 incomplete");
+
+    // 两个 pruneStaleNodeDocs 入口（首次写树 / 稳态 tree 写）都不得按不完整图删除节点文档。
+    const nodesDir = nodePath.join(p.dir, "nodes");
+    nodeFs.mkdirSync(nodesDir, { recursive: true });
+    const keep1 = nodePath.join(nodesDir, "n2.md");
+    nodeFs.writeFileSync(keep1, "来自未加载 delta 的节点文档\n", "utf8");
+    const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
+    t.eq(first.ok, true, "首次 tree 写成功");
+    t.eq(nodeFs.existsSync(keep1), true, "首次 tree 写不得删除不完整图之外的文档");
+
+    const keep2 = nodePath.join(nodesDir, "n3.md");
+    nodeFs.writeFileSync(keep2, "稳态 tree 写前新增的旧节点文档\n", "utf8");
+    const second = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
+    t.eq(second.ok, true, "稳态 tree 写成功");
+    t.eq(nodeFs.existsSync(keep2), true, "稳态 tree 写也不得按不完整图清理文档");
   });
 };

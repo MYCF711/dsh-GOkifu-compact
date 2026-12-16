@@ -118,18 +118,57 @@ export function hasNativeCompaction(blockText) {
  *   · 序列项裸标量 `- |`（返回 0）
  * 支持 `|2-` / `|-2` 两种指示符顺序与行尾注释。不是块标量头返回 null。
  */
+const BLOCK_SCALAR_VALUE_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
+const BLOCK_SCALAR_KEY_RE = /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:/;
+
+/**
+ * 线性识别节点属性 token（`!tag` / `&anchor`，必须空白分隔），返回剩余正文起点。
+ * 旧正则 `(?:[!&]\S*\s*)+` 允许 `\S*` 吞掉下一组且不要求空白，半匹配失败会指数回溯。
+ */
+function skipNodePropertyTokens(text) {
+  let pos = 0;
+  let count = 0;
+  while (pos < text.length) {
+    if (count > 0) {
+      const beforeWs = pos;
+      while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+      if (pos >= text.length) break;
+      if (pos === beforeWs) break;
+    }
+    const ch = text[pos];
+    if (ch !== "!" && ch !== "&") break;
+    pos += 1;
+    while (pos < text.length && !/\s/.test(text[pos])) pos += 1;
+    count += 1;
+  }
+  return { pos, count, end: pos >= text.length };
+}
+
+/** 去掉可选的节点属性前缀后，整段是否正好是一个 YAML 块标量头。 */
+function isBlockScalarValueAfterProps(text) {
+  const parsed = skipNodePropertyTokens(text);
+  if (parsed.end) return false;
+  return BLOCK_SCALAR_VALUE_RE.test(text.slice(parsed.pos));
+}
+
+/** 整段是否只由节点属性 token 与可选行尾注释组成（换行后再写 `|`/`>` 的父键行）。 */
+function isNodePropertiesOnly(text) {
+  const parsed = skipNodePropertyTokens(text);
+  if (parsed.count === 0) return false;
+  if (parsed.end) return true;
+  return text[parsed.pos] === "#";
+}
+
 export function blockScalarHeaderIndent(content) {
   const text = String(content ?? "");
   if (text === "") return null;
   const { rest, pos } = splitSeqPrefix(text);
   // YAML 块标量头允许节点属性前缀（tag/anchor）：`suffix: !!str |-`、`- !!str |`、`&a !!str |`。
-  const props = "(?:[!&]\\S*\\s+)*";
-  const scalar = "[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$";
-  const indicator = new RegExp(`^${props}${scalar}`);
-  if (indicator.test(rest)) return 0;
-  const key = "(?:[A-Za-z0-9_.-]+|'[^']*'|\"[^\"]*\")";
-  const keyWithScalar = new RegExp(`^${key}\\s*:\\s*${props}${scalar}`);
-  return keyWithScalar.test(rest) ? pos : null;
+  if (isBlockScalarValueAfterProps(rest)) return 0;
+  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
+  if (keyMatch === null) return null;
+  const afterKey = rest.slice(keyMatch[0].length).replace(/^\s*/, "");
+  return isBlockScalarValueAfterProps(afterKey) ? pos : null;
 }
 
 function splitSeqPrefix(content) {
@@ -147,11 +186,10 @@ function blockScalarPropertyParentIndent(content) {
   const text = String(content ?? "");
   if (text === "" || text.startsWith("#")) return null;
   const { pos, rest } = splitSeqPrefix(text);
-  const key = "(?:[A-Za-z0-9_.-]+|'[^']*'|\"[^\"]*\")";
-  const propsOnly = "(?:[!&]\\S*\\s*)+(?:#.*)?$";
-  if (new RegExp(`^${propsOnly}`).test(rest)) return pos === 0 ? 0 : 0;
-  if (new RegExp(`^${key}\\s*:\\s*${propsOnly}`).test(rest)) return pos;
-  return null;
+  if (isNodePropertiesOnly(rest)) return 0;
+  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
+  if (keyMatch === null) return null;
+  return isNodePropertiesOnly(rest.slice(keyMatch[0].length).replace(/^\s*/, "")) ? pos : null;
 }
 
 /**
@@ -161,9 +199,6 @@ function blockScalarPropertyParentIndent(content) {
 export function createBlockScalarTracker() {
   let skipIndent = -1;
   let pendingBoundary = null;
-  const props = "(?:[!&]\\S*\\s+)*";
-  const scalar = "[|>](?:[+-][1-9]?|[1-9][+-]?)?\\s*(?:#.*)?$";
-  const indicatorOnly = new RegExp(`^${props}${scalar}`);
   return {
     skipLine(line) {
       if (line.trim() === "") return true;
@@ -175,7 +210,7 @@ export function createBlockScalarTracker() {
       }
       if (content.startsWith("#")) return true;
       if (pendingBoundary !== null) {
-        if (indicatorOnly.test(content)) {
+        if (isBlockScalarValueAfterProps(content)) {
           skipIndent = pendingBoundary;
           pendingBoundary = null;
           return true;

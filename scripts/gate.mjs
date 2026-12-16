@@ -212,8 +212,10 @@ export function main(argv = process.argv.slice(2)) {
   const results = [];
   for (const gate of gates) {
     const r = runOne(gate);
-    // ★ C485：全量测试跑完，把实测通过数回写基线（文档里的数字才有闭环可对）
-    if (gate.id === "test" && r.ok === true) {
+    // ★ C485：全量测试跑完，把同一次运行汇总行的 passed/skipped/failed 与实测时间回写基线
+    // （文档里的数字才有闭环可对）。即使存在失败用例导致退出码非零，也记录完整结果；
+    // 门禁仍按 r.ok 判红，不改变失败时的非零退出语义。
+    if (gate.id === "test") {
       const n = recordPassedFromOutput(r.out);
       if (n !== null) r.passedRecorded = n;
     }

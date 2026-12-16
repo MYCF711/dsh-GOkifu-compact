@@ -133,10 +133,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     }
   };
   const base16 = (text) => sha(text).slice(0, 16);
+  const incompleteGraphs = new Set();
 
   /**
    * 读回一个会话的图（基线 + delta 重放 + 坏尾截断）。
-   * @returns {{graph: object, baseHash: string|undefined, repaired: boolean, repairedReason: string|null, truncatedFrames: number}}
+   * @returns {{graph: object, baseHash: string|undefined, repaired: boolean, repairedReason: string|null, truncatedFrames: number, incomplete: boolean}}
    */
   function load({ id, cwd } = {}) {
     const key = String(id ?? "session");
@@ -202,7 +203,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           }
         }
       }
-      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, deltaDropped };
+      const incomplete = truncatedFrames > 0;
+      if (incomplete) incompleteGraphs.add(key);
+      else incompleteGraphs.delete(key);
+      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped };
     } catch (error) {
       // ★ C703（AB 甲组实测）：**文件不存在 ≠ 图损坏**。
       //   旧行为把新会话也标成 `repaired` ⇒ 引擎给它打一行「棋谱读不出或版本不符」，并把会话永久放进
@@ -215,6 +219,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           repaired: false,
           repairedReason: null,
           truncatedFrames,
+          incomplete: truncatedFrames > 0,
           deltaDropped,
           fresh: true,
         };
@@ -256,6 +261,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         graph,
         baseHash: undefined,
         repaired: true,
+        incomplete: true,
         repairedReason: backupPath === null ? reason : `${reason}（原文件已备份到 ${nodePath.basename(backupPath)}）`,
         repairedBackup: backupPath,
         repairedBackupError: backupError,
@@ -310,7 +316,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 落盘（三层树 + 增量帧）。写序见 `_ORDER`。
    * @returns {{ok:true, baseHash, wroteBaseline:boolean, wroteDelta:boolean} | {ok:false, error:string, dirtyKept:true}}
    */
-  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false } = {}) {
+  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false } = {}) {
     const key = String(id ?? "session");
     const p = sessionPaths(root, key);
     let wroteBaseline = false;
@@ -318,6 +324,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let baselineReplaced = false;
     let deltaCleared = false;
     const mustFull = full === true || needsFullRewrite.has(key);
+    // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
+    // repaired 护栏，确保两个 pruneStaleNodeDocs 调用点都跳过按图清理节点文档。
+    repaired = repaired === true || incomplete === true || incompleteGraphs.has(key);
     try {
       port.mkdirSync(p.dir, { recursive: true });
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。

@@ -279,17 +279,17 @@ tests["② 子代理直接生成真实离线 prompt；免费路由与落盘 fold
   });
 };
 
-tests["③ 留空固定父 agent 当前路由到本次子代理，不改全局 summarization 配置"] = async (t) => {
-  await withFixture("gokifu-backfill-inherit-", async ({ home, engine }) => {
+tests["③ 留空使用已保存摘要路由，不继承无关父 agent 当前路由且不改全局配置"] = async (t) => {
+  await withFixture("gokifu-backfill-route-saved-", async ({ home, engine }) => {
     const calls = [];
     const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
     t.eq(report.ok, true, report.error);
     t.eq(report.inheritedRoute, true);
-    t.eq(report.provider, "current-provider");
-    t.eq(report.model, "current-model");
-    t.eq(calls[0].agentOptions.provider, "current-provider");
-    t.eq(calls[0].agentOptions.model, "current-model");
-    t.eq(diskMarks(home, "debt")[0].route, { provider: "current-provider", model: "current-model" });
+    t.eq(report.provider, "saved-provider");
+    t.eq(report.model, "saved-model");
+    t.eq(calls[0].agentOptions.provider, "saved-provider");
+    t.eq(calls[0].agentOptions.model, "saved-model");
+    t.eq(diskMarks(home, "debt")[0].route, { provider: "saved-provider", model: "saved-model" });
     t.eq(engine.chess.summarizationProvider, "saved-provider", "按钮不得改写已保存 provider");
     t.eq(engine.chess.summarizationModel, "saved-model", "按钮不得改写已保存 model");
     t.eq(engine._autoBackfill, undefined);
@@ -545,9 +545,9 @@ tests["⑪ 生产服务发现优先使用 registry 中同一个最近活跃 pare
     t.eq(report.ok, true, report.error);
     t.eq(calls.length, 1);
     t.eq(calls[0].parent === parent, true, "startActivation 必须收到 registry 中的同一个对象");
-    t.eq(calls[0].parent === other, false, "不得退回其它 root 的路由");
-    t.eq(calls[0].agentOptions.provider, "current-provider");
-    t.eq(calls[0].agentOptions.model, "current-model");
+    t.eq(calls[0].parent === other, false, "不得退回其它 root");
+    t.eq(calls[0].agentOptions.provider, "fixture-provider", "路由取 DSH 默认模型，不取父 agent 当前路由");
+    t.eq(calls[0].agentOptions.model, "fixture-model");
   });
 };
 
@@ -591,7 +591,7 @@ tests["⑬ 派发 spec 必须是扁平的：宿主从顶层取 parent/prompt/out
     t.eq(spec.parent === undefined, false, "parent 在顶层");
     t.eq(Array.isArray(spec.prompt), true, "prompt 在顶层");
     t.eq(spec.outputSchema?.type, "object", "outputSchema 在顶层（宿主用它校验 structured 回传）");
-    t.eq(spec.agentOptions?.provider, "current-provider", "agentOptions 在顶层");
+    t.eq(spec.agentOptions?.provider, "fixture-provider", "agentOptions 在顶层");
     // 串联：runtimeFixture 的 startActivation 已按写死宿主的方式查过注册表，
     // 走到这里说明「枚举出的名字」与「派发用的名字」是同一个。
     t.eq(spec.provider, "spawn", "首选 spawn，且必须是注册表里真有的名字（不是包名 subagent-spawn-in-process）");

@@ -907,6 +907,21 @@ tests["F22b 多行节点属性后另起一块标量头：正文按父键列跳�
   t.eq((swapped.match(/- id: gokifu-compact/g) ?? []).length, 1, "只替换真实 plugins 成员");
 };
 
+tests["F22c 节点属性匹配线性：恶意连续 & 不触发指数回溯"] = (t) => {
+  const evil = `suffix: !${"&".repeat(26)} x`;
+  const block = [
+    "plugins:",
+    `  ${evil}`,
+    "  - id: compaction-basic",
+    "    name: '@deepseek-ai/dsh-compaction-basic'",
+  ].join("\n");
+  const started = Date.now();
+  t.eq(blockScalarHeaderIndent(evil), null, "恶意属性串不是块标量头");
+  t.eq(hasNativeCompaction(block), true, "后续真实压缩成员仍应被扫描到");
+  const elapsed = Date.now() - started;
+  t.ok(elapsed < 200, `属性解析必须线性完成，实际耗时 ${elapsed}ms`);
+};
+
 tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时文件不读 .pending"] = async (t) => {
   const ui = await import("../src/ui.mjs");
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-foreign-ui-source-"));
