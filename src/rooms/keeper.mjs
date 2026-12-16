@@ -10,7 +10,7 @@
  */
 
 import { addUserNode, addEdge, addAgentNode, settleEdge, extractConstraints, norm, sha } from "./kifu-model.mjs";
-import { classify } from "./verify.mjs";
+import { classify, toolClass } from "./verify.mjs";
 // ★ AX-04（2026-11-07）：成功工具结果的**短值**落边（K-2 已证实的退化，见 tool-value-facts.mjs 头注释）。
 //   依赖面新增 R03 → AX-02 房间；`test/rooms.test.mjs` 的 keeper.allowed 需同步登记
 //   `./tool-value-facts.mjs`，否则 C3 方向门禁会红（本任务可写路径不含该文件，见 REPORT「未验项」）。
@@ -333,6 +333,75 @@ export function isHumanMessage(message) {
 export function injectionKind(message) {
   const kind = String(message?.source?.kind ?? "unknown");
   return HUMAN_SOURCES.has(kind) ? null : kind;
+}
+
+/**
+ * 把工具结果压成可安全落盘的**最小结算证据**：只保留按工具类别预计算的验证结论/摘要，
+ * 不保存原始事件、输出正文或消息结构（避免凭据/私有文件内容进入 graph.json 与备份）。
+ */
+export function extractToolResultEvidence(event) {
+  const message = event?.data?.message;
+  if (!message || typeof message !== "object") return null;
+  const callId = message.source?.callId ?? message.toolCallId;
+  const seq = Number(event?.seq);
+  if (typeof callId !== "string" || callId === "" || !Number.isFinite(seq)) return null;
+  const text = messageText(message);
+  const isError = message.isError === true;
+  const verdictFor = (tool) => {
+    const verdict = classify({ tool, text, isError });
+    return {
+      result: verdict.result,
+      verify: { kind: verdict.verify?.kind ?? "none", summary: String(verdict.verify?.summary ?? "").slice(0, 200) },
+      errorSnippet: String(verdict.errorSnippet ?? "").slice(0, 400),
+      ...(verdict.weak ? { weak: verdict.weak } : {}),
+    };
+  };
+  return {
+    callId,
+    seq,
+    verdicts: {
+      shell: verdictFor("bash"),
+      write: verdictFor("write"),
+      read: verdictFor("read"),
+      local: verdictFor("todo_write"),
+      other: verdictFor("x"),
+    },
+  };
+}
+
+function evidenceBucket(toolName) {
+  const cls = toolClass(toolName);
+  if (cls === "shell") return "shell";
+  if (cls === "write") return "write";
+  if (cls === "read" || cls === "mcp-read") return "read";
+  if (cls === "local-mutate") return "local";
+  return "other";
+}
+
+/** 用最小结算证据结算历史 pending 调用（重启后从 historyOrphans 恢复时使用）。 */
+export function settleToolResultFromEvidence(g, state, evidence) {
+  const callId = typeof evidence?.callId === "string" ? evidence.callId : "";
+  if (!callId || !state?.pendingEdges?.has(callId)) return { changed: false };
+  const edgeId = state.pendingEdges.get(callId);
+  const verdicts = evidence?.verdicts && typeof evidence.verdicts === "object" ? evidence.verdicts : null;
+  if (verdicts === null || g.edges?.[edgeId] === undefined) return { changed: false };
+  const call = state.callInfo?.get(callId);
+  const toolName = state.toolNameByCall?.get(callId) ?? call?.name ?? guessToolFromEdge(g, edgeId) ?? "";
+  const verdict = verdicts[evidenceBucket(toolName)] ?? verdicts.other;
+  if (!verdict || typeof verdict !== "object" || typeof verdict.result !== "string") return { changed: false };
+  state.pendingEdges.delete(callId);
+  state.callInfo?.delete(callId);
+  const edge = settleEdge(g, edgeId, {
+    result: verdict.result,
+    verify: verdict.verify && typeof verdict.verify === "object" ? verdict.verify : { kind: "none", summary: "" },
+    errorSnippet: typeof verdict.errorSnippet === "string" ? verdict.errorSnippet : "",
+    weak: verdict.weak ?? null,
+  });
+  const seq = Number(evidence.seq);
+  if (edge.evidence && typeof edge.evidence === "object" && Number.isFinite(seq)) edge.evidence.end = seq;
+  // 未持久化原始输出，无法重新抽取结果值事实；清掉陈旧字段以免误导。
+  delete edge.valueFacts;
+  return { changed: true, note: `${edgeId} → ${verdict.result}` };
 }
 
 /**

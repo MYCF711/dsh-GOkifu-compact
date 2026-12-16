@@ -102,7 +102,9 @@ function writeProfile(home, bundles = []) {
 
 /** 新形态：profile 声明 bundle + 包根 cordis.patch.yml。 */
 function writeNewPreset(home, name, opts) {
-  write(nodePath.join(home, "profiles", "desktop", "node_modules", ...name.split("/"), "cordis.patch.yml"), newPresetYml(opts));
+  const pkgDir = nodePath.join(home, "profiles", "desktop", "node_modules", ...name.split("/"));
+  write(nodePath.join(pkgDir, "package.json"), JSON.stringify({ name, dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n");
+  write(nodePath.join(pkgDir, "cordis.patch.yml"), newPresetYml(opts));
   write(
     nodePath.join(home, "profiles", "desktop", "package.json"),
     JSON.stringify({ name: "dsh-profile-desktop", private: true, dsh: { profile: { bundles: [name] } } }, null, 2) + "\n",

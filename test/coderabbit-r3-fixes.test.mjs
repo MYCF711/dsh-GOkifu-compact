@@ -159,9 +159,45 @@ tests["CR3F-04 foreign-presets：引号 config/disabled 键正确识别，块标
     "  plugins: []",
   ].join("\n");
   t.eq(hasDirectConfigField(block2, 0), false, "plugins 不是 config");
-  t.eq(src.includes("disabled"), true);
-  const detailed = scanForeignPresetSourcesDetailed;
-  t.eq(typeof detailed, "function", "扫描入口仍导出");
+  const root = tmpDir("gokifu-cr3fix-shadow-");
+  try {
+    const profileDir = nodePath.join(root, "profiles", "desktop");
+    const writeBundle = (name, text) => {
+      const pkgDir = nodePath.join(profileDir, "node_modules", name);
+      nodeFs.mkdirSync(pkgDir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(pkgDir, "package.json"), JSON.stringify({ name, dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
+      nodeFs.writeFileSync(nodePath.join(pkgDir, "cordis.patch.yml"), text);
+    };
+    const native = [
+      "- id: preset-demo",
+      "  name: '@deepseek-ai/dsh-agent-preset'",
+      "  config:",
+      "    id: demo",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join("\n");
+    const later = (disabledLiteral) => [
+      "- id: preset-demo",
+      `  "disabled": ${disabledLiteral}`,
+      "  name: '@deepseek-ai/dsh-agent-preset'",
+      "",
+    ].join("\n");
+    writeBundle("early", native);
+    writeBundle("later-true", later("true"));
+    writeBundle("later-false", later("false"));
+    const hidden = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: ["early", "later-true"] });
+    t.eq(hidden.complete, true, "真实扫描后置 disabled:true 应完整");
+    t.eq(hidden.sources.length, 1, "早候选仍可诊断");
+    t.eq(hidden.sources[0]?.shadowedByLater, true, "带引号 disabled:true 的 non-native 同 ID 后置块必须遮蔽早候选");
+    const visible = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: ["early", "later-false"] });
+    t.eq(visible.complete, true, "真实扫描后置 disabled:false 应完整");
+    t.eq(visible.sources.length, 1, "早候选保留");
+    t.eq(visible.sources[0]?.shadowedByLater === true, false, "带引号 disabled:false 未给 config，DSH 0.3 保留旧原生压缩，不能遮蔽早候选");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
 };
 
 tests["CR3F-05 offline-fold：整体缩进两空格的列表在下一个同级项结束默认模型解析"] = (t) => {
@@ -213,7 +249,7 @@ tests["CR3F-05 offline-fold：整体缩进两空格的列表在下一个同级�
   }
 };
 
-tests["CR3F-06 offline-tool-guard：PTC 根暴露 run_code 时用 allow:[]，native 保持 deny 名单"] = async (t) => {
+tests["CR3F-06 offline-tool-guard：PTC/native 统一 allow:[] 遮蔽所有当前与晚注册继承工具"] = async (t) => {
   const guard = await import("../src/rooms/offline-tool-guard.mjs");
   const seen = [];
   const tools = (defs) => ({
@@ -221,12 +257,11 @@ tests["CR3F-06 offline-tool-guard：PTC 根暴露 run_code 时用 allow:[]，nat
     restrict: (arg) => seen.push(arg),
   });
   guard.apply({ tools: tools([{ name: "run_code" }, { name: "structured_output" }]) });
-  t.eq(JSON.stringify(seen.pop()), JSON.stringify({ allow: [] }), "PTC/code 模式禁止把 run_code 放进 deny，改用 allow:[] 遮蔽全部继承工具");
+  t.eq(JSON.stringify(seen.pop()), JSON.stringify({ allow: [] }), "PTC/code 模式改用 allow:[] 遮蔽全部继承工具");
   guard.apply({ tools: tools([{ name: "read" }, { name: "bash" }, { name: "structured_output" }]) });
-  t.eq(JSON.stringify(seen.pop()), JSON.stringify({ deny: ["read", "bash"] }), "native 模式按枚举名单 deny，并排除 structured_output");
-  seen.length = 0;
+  t.eq(JSON.stringify(seen.pop()), JSON.stringify({ allow: [] }), "native 模式也用 allow:[]，不能漏掉晚注册工具");
   guard.apply({ tools: tools([{ name: "structured_output" }]) });
-  t.eq(seen.length, 0, "只有子代理自带 structured_output 时无需 restrict");
+  t.eq(JSON.stringify(seen.pop()), JSON.stringify({ allow: [] }), "即使当前只枚举到子代理自带工具，仍要遮蔽未来新增继承工具");
 };
 
 tests["CR3F-07 preset-format：非 foreignPresets 的 YAML 集合值拒绝暂存，foreignPresets 空集合保持历史兼容"] = (t) => {
@@ -347,11 +382,12 @@ tests["CR3F-09 UI：bundle 只声明 presets/live.yml 时读取声明文件，�
     nodeFs.writeFileSync(live, mk(""));
     const closed = readForeignPresetsSpecInfo(home, "desktop");
     t.eq(closed.value, "", "声明的 live.yml 留空时不得被残留根 cordis.patch.yml 的 all 覆盖");
-    // 没有声明 dsh.bundle.patch 的旧布局才回退根文件
+    // 有效活动 bundle 的 manifest 未声明 dsh.bundle.patch ⇒ 零份补丁，不能偷读包根残留文件
     nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "dsh-gokifu-compact" }));
     nodeFs.writeFileSync(rootPatch, mk("[all]"));
-    const legacy = readForeignPresetsSpecInfo(home, "desktop");
-    t.eq(legacy.value, "[all]", "无声明回退旧布局包根，且引号值仍为字面 [all]");
+    const noDeclared = readForeignPresetsSpecInfo(home, "desktop");
+    t.eq(noDeclared.value, "", "未声明 dsh.bundle.patch 的活动 bundle 必须视为零份补丁，不读包根残留 cordis.patch.yml");
+    t.eq(noDeclared.file, null, "不得把包根残留文件当成配置来源");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
@@ -362,6 +398,7 @@ function writeUiProfile(home, profile, bundle = "b", value = 8192) {
   const pkgDir = nodePath.join(dir, "node_modules", bundle);
   nodeFs.mkdirSync(pkgDir, { recursive: true });
   nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [bundle] } } }));
+  nodeFs.writeFileSync(nodePath.join(pkgDir, "package.json"), JSON.stringify({ name: bundle, dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
   const file = nodePath.join(pkgDir, "cordis.patch.yml");
   const text = [
     "- insert:",
@@ -424,6 +461,6 @@ tests["CR3F-11 fold-quality：长无冒号字母串的 URI 识别保持线性且
   const elapsed = Date.now() - start;
   t.ok(elapsed < 1500, `32k 字母串不应触发平方级回溯（实际 ${elapsed}ms）`);
   t.includes(out.text, "https://example.com/n123", "URL 内的 n123 仍受保护");
-  t.includes(out.text, "n1", "有效图内 id 保留");
+  t.includes(out.text, "正常 n1 与 URL", "正文中的独立有效 id n1 保留（匹配完整上下文而非 URL 内的 n123）");
   t.notIncludes(out.text, "n9999", "未知 id 仍被清除");
 };

@@ -42,6 +42,7 @@ import {
   markEdgeDirty,
   markNodeDeleted,
   markOrderAppend,
+  invalidateGraphCaches,
 } from "./kifu-model.mjs";
 
 /** 预算指标文件名（键集合冻结，见契约 §2.9）。 */
@@ -102,6 +103,13 @@ export function createFsPort(fs = nodeFs) {
   };
 }
 
+/** 只有真正 ENOENT（或没有 error.code 时明确以 ENOENT 开头）才算文件缺失。 */
+function isMissingFileError(error) {
+  const code = error?.code;
+  if (typeof code === "string" && code !== "") return code === "ENOENT";
+  return /^ENOENT(?::|\s|$)/.test(String(error?.message ?? error ?? "").trim());
+}
+
 /**
  * 创建落盘 store。
  *
@@ -125,9 +133,19 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 另一个对象成功读到 delta 不能解除仍缺增量的旧图的提交保护。
    */
   const graphRecovery = new WeakMap();
+  /** session id → 当前不可读图数量（有限状态，绝不保存图对象强引用）。 */
   const unreadableBySession = new Map();
   /** 磁盘基线上已持久化 historyPending（回滚兼容保护，A1）。 */
   const historyPendingOnDisk = new Set();
+
+  const scalarSnapshot = (graph) => {
+    const snapshot = new Map();
+    for (const k of Object.keys(graph ?? {})) {
+      if (k === "nodes" || k === "edges" || k === "order" || k === "stateIndex") continue;
+      snapshot.set(k, JSON.stringify(graph[k]));
+    }
+    return snapshot;
+  };
 
   const warn = (line) => {
     try {
@@ -154,6 +172,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         reason: null,
         knownNodeIds: new Set(Object.keys(graph?.nodes ?? {})),
         knownEdgeIds: new Set(Object.keys(graph?.edges ?? {})),
+        loadedScalarJson: scalarSnapshot(graph),
       };
       graphRecovery.set(graph, st);
     }
@@ -161,27 +180,26 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   };
   const attachUnreadable = (key, graph, reason) => {
     const st = recoveryState(graph);
-    st.deltaUnreadable = true;
-    st.reason = reason;
-    let set = unreadableBySession.get(key);
-    if (set === undefined) {
-      set = new Set();
-      unreadableBySession.set(key, set);
+    if (st.deltaUnreadable !== true) {
+      st.deltaUnreadable = true;
+      unreadableBySession.set(key, (unreadableBySession.get(key) ?? 0) + 1);
     }
-    set.add(graph);
+    st.reason = reason;
   };
   const clearUnreadable = (key, graph) => {
     const st = graphRecovery.get(graph);
     if (st !== undefined) {
+      const wasUnreadable = st.deltaUnreadable === true;
       st.deltaUnreadable = false;
       st.reason = null;
       st.knownNodeIds = new Set(Object.keys(graph?.nodes ?? {}));
       st.knownEdgeIds = new Set(Object.keys(graph?.edges ?? {}));
-    }
-    const set = unreadableBySession.get(key);
-    if (set !== undefined) {
-      set.delete(graph);
-      if (set.size === 0) unreadableBySession.delete(key);
+      st.loadedScalarJson = scalarSnapshot(graph);
+      if (wasUnreadable) {
+        const count = (unreadableBySession.get(key) ?? 0) - 1;
+        if (count > 0) unreadableBySession.set(key, count);
+        else unreadableBySession.delete(key);
+      }
     }
   };
   const rememberLoadedGraph = (graph, key, { deltaUnreadable = false, reason = null } = {}) => {
@@ -190,6 +208,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     st.reason = null;
     st.knownNodeIds = new Set(Object.keys(graph?.nodes ?? {}));
     st.knownEdgeIds = new Set(Object.keys(graph?.edges ?? {}));
+    st.loadedScalarJson = scalarSnapshot(graph);
     if (deltaUnreadable) attachUnreadable(key, graph, reason);
   };
 
@@ -216,7 +235,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       try {
         dtext = port.readFileSync(p.deltaFile, "utf8");
       } catch (readDeltaError) {
-        if (readDeltaError?.code !== "ENOENT" && !/ENOENT/.test(String(readDeltaError?.message ?? readDeltaError))) {
+        if (!isMissingFileError(readDeltaError)) {
           // delta 读取失败（EIO/EACCES 等）不代表 delta 或基线损坏：保留有效基线，也不改名/截断 delta。
           deltaReadFailed = true;
           graphUnreadable = true;
@@ -289,7 +308,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       //   旧行为把新会话也标成 `repaired` ⇒ 引擎给它打一行「棋谱读不出或版本不符」，并把会话永久放进
       //   `repairedGraphs` ⇒ 该进程里 C111/C142/C145 的陈旧 md 自愈一次都不跑。
       //   新建会话走"正常空图"语义：`repaired:false`、但**不写备份**（没有文件可备份）。
-      if (error?.code === "ENOENT" || /ENOENT/.test(String(error?.message ?? ""))) {
+      if (isMissingFileError(error)) {
         historyPendingOnDisk.delete(key);
         const freshGraph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
         rememberLoadedGraph(freshGraph, key, { deltaUnreadable: false });
@@ -418,14 +437,16 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       try {
         deltaText = port.readFileSync(p.deltaFile, "utf8");
       } catch (error) {
-        if (error?.code !== "ENOENT" && !/ENOENT/.test(String(error?.message ?? error))) {
+        if (!isMissingFileError(error)) {
           return { ok: false, error: `delta 尚未成功读取：${String(error?.message ?? error)}` };
         }
       }
       let frames = [];
+      let incomplete = false;
       try {
         const decoded = decodeDeltaFrames(deltaText, base16(baseText));
         frames = decoded.frames ?? [];
+        incomplete = decoded.badTail === true || decoded.staleBase === true;
       } catch (error) {
         return { ok: false, error: `delta 尚未成功读取：${String(error?.message ?? error)}` };
       }
@@ -537,27 +558,35 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         else merged.edges[eid] = disk.edges[eid];
       }
       let order = Array.isArray(disk.order) ? [...disk.order] : [];
-      for (const id of mappedOrderDrop) order = order.filter((x) => x !== id);
-      for (const id of mappedDelNodes) order = order.filter((x) => x !== id);
+      const droppedOrderIds = new Set([...mappedOrderDrop, ...mappedDelNodes]);
+      order = order.filter((id) => !droppedOrderIds.has(id));
+      const orderSet = new Set(order);
       for (const id of mappedOrderAppend) {
-        if (merged.nodes[id] !== undefined && !order.includes(id)) order.push(id);
+        if (merged.nodes[id] !== undefined && !orderSet.has(id)) {
+          order.push(id);
+          orderSet.add(id);
+        }
       }
       for (const id of Object.keys(merged.nodes ?? {})) {
-        if (!order.includes(id)) order.push(id);
+        if (!orderSet.has(id)) {
+          order.push(id);
+          orderSet.add(id);
+        }
       }
       merged.order = order.filter((id) => merged.nodes[id] !== undefined);
-      // 标量/未知顶层字段：本地相对加载基线有变化则保留本地，否则采用磁盘恢复值。
+      // 标量/未知顶层字段：本地相对**首次加载快照**有变化则保留本地，否则采用磁盘最新基线；
+      // 不能拿会随其它进程变更的当前 diskBase 当「本地是否改过」的判据。
       // foldMarks / foldCount / rootUserNodeIds 是历史账本：本地漏读 delta 期间只看到旧基线，
       // 不能拿「本地变化后的整个值」覆盖未读到的磁盘历史，必须按语义合并。
+      const localScalarChanged = (k) => JSON.stringify(local[k]) !== gst.loadedScalarJson.get(k);
       const skip = new Set(["nodes", "edges", "order", "stateIndex", "foldMarks", "foldCount", "rootUserNodeIds"]);
       for (const k of new Set([...Object.keys(diskBase), ...Object.keys(disk)])) {
         if (skip.has(k)) continue;
-        const localChanged = JSON.stringify(local[k]) !== JSON.stringify(diskBase[k]);
-        if (localChanged) continue;
+        if (localScalarChanged(k)) continue;
         if (disk[k] === undefined) delete merged[k];
         else merged[k] = disk[k];
       }
-      if (JSON.stringify(local.foldMarks) !== JSON.stringify(diskBase.foldMarks)) {
+      if (localScalarChanged("foldMarks")) {
         const diskMarks = Array.isArray(disk.foldMarks) ? disk.foldMarks : [];
         const localMarks = Array.isArray(local.foldMarks) ? local.foldMarks : [];
         const markKey = (mark) =>
@@ -590,7 +619,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       } else {
         delete merged.foldMarks;
       }
-      if (JSON.stringify(local.foldCount) !== JSON.stringify(diskBase.foldCount)) {
+      if (localScalarChanged("foldCount")) {
         const baseCount = Number(diskBase.foldCount) || 0;
         const diskCount = Number(disk.foldCount);
         const localCount = Number(local.foldCount) || 0;
@@ -604,7 +633,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       } else {
         delete merged.foldCount;
       }
-      if (JSON.stringify(local.rootUserNodeIds) !== JSON.stringify(diskBase.rootUserNodeIds)) {
+      if (localScalarChanged("rootUserNodeIds")) {
         const mergedRoots = [];
         const roots = [
           ...(Array.isArray(disk.rootUserNodeIds) ? disk.rootUserNodeIds : []),
@@ -624,6 +653,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const normalized = fromJSON(toJSON(merged));
       for (const k of Object.keys(graph)) delete graph[k];
       Object.assign(graph, normalized);
+      invalidateGraphCaches(graph);
+      gst.loadedScalarJson = scalarSnapshot(graph);
       clearDirty(graph);
       // 恢复后强制全量提交，dirty 只用于失败时仍保留本地变更的语义。
       for (const id of mappedDirtyNodes) if (graph.nodes?.[id]) markNodeDirty(graph, id);
@@ -634,6 +665,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       else historyPendingOnDisk.delete(key);
       return {
         ok: true,
+        incomplete,
         idRemap: {
           nodeRemap: Object.fromEntries(nodeRemap),
           edgeRemap: Object.fromEntries(edgeRemap),
@@ -646,7 +678,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   function isDeltaUnreadable(id, graph = null) {
     const key = String(id ?? "session");
     if (graph !== null && graph !== undefined) return graphRecovery.get(graph)?.deltaUnreadable === true;
-    return (unreadableBySession.get(key)?.size ?? 0) > 0;
+    return (unreadableBySession.get(key) ?? 0) > 0;
   }
 
   function isIncompleteGraph(graph) {
@@ -664,16 +696,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     const p = sessionPaths(root, key);
     const recovery = recoverUnreadableDelta(key, graph, p);
     if (!recovery.ok) return recovery;
-    st.deltaUnreadable = false;
-    st.reason = null;
-    st.knownNodeIds = new Set(Object.keys(graph?.nodes ?? {}));
-    st.knownEdgeIds = new Set(Object.keys(graph?.edges ?? {}));
-    incompleteGraphs.delete(graph);
-    const set = unreadableBySession.get(key);
-    if (set !== undefined) {
-      set.delete(graph);
-      if (set.size === 0) unreadableBySession.delete(key);
-    }
+    clearUnreadable(key, graph);
+    // 只读到有效前缀/坏尾/旧基线帧的恢复仍是不完整图；完整恢复才清掉不完整保护。
+    if (recovery.incomplete === true) incompleteGraphs.add(graph);
+    else incompleteGraphs.delete(graph);
     needsFullRewrite.add(key);
     return { ...recovery, ok: true, recovered: true };
   }
@@ -698,8 +724,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       idRemap = recovery.idRemap ?? null;
       // 恢复成功：清除本图不可读标记，并强制本次及后续（直到基线替换+delta 清理完成）全量提交，
-      // 不把新帧追加到坏尾/旧基线帧后面。
+      // 不把新帧追加到坏尾/旧基线帧后面。恢复若只读到坏尾/旧基线帧，保留不完整保护。
       clearUnreadable(key, graph);
+      if (recovery.incomplete === true) incompleteGraphs.add(graph);
+      else incompleteGraphs.delete(graph);
       needsFullRewrite.add(key);
     }
     const graphHasPending = Number(graph.historyPending) > 0;

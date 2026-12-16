@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C729 | CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保… |
 | C728 | CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离 |
 | C727 | CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存 |
 | C726 | CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离 |
@@ -656,6 +657,15 @@
 # 更新记录
 
 ## 未发布
+
+### C729 · CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保存隔离
+
+逐项处理 fork PR #2 第四轮整体审查（review `6376367852`，19 条行内意见 + 2 条 Architecture Major + Security / Docs 建议）：
+
+- **隐私与恢复（A1–A4）**：`historyOrphans` 改为只落按工具类别预计算的 verdicts/verify/errorSnippet/weak 最小结算证据，`fromJSON` 清洗旧版含完整 event 的条目（上限 100）；keeper 新增 `extractToolResultEvidence`/`settleToolResultFromEvidence` 恢复结算；`kifu-persist` 用 session→计数 Map 替换强引用图 Set、按 `error.code` 区分 ENOENT、delta 恢复返回 `incomplete` 且恢复合并后调用 `invalidateGraphCaches`、order 合并改 Set；`kifu-model` 增加 `historyPending` 严格类型清洗。
+- **引擎回放/日志（A2 等）**：`#findLocalSessionLog` 返回真实索引完整性；`#maybeRehydrateHistory` 先恢复 delta，不可读时保留 cutoff/historyPending 而不启动快照；日志候选两遍流式读取同一压缩 Buffer，逐条验证后再回放并核对 header/bytes/坏帧/事件数；`zstd-log` 新增 Buffer 流式回放与读取错误统计；回放结束交接 pendingEdges/callInfo/toolNameByCall/stepEdges 与 touched，孤立结果兼容 evidence/raw；离线 closeout 放行刚写入的完整日志但仍只折含可折消息的候选（后台自动补账保留 mtime 防护）。
+- **UI/preset/YAML（A3 等）**：活动 bundle 仅按 package.json 的 `dsh.bundle.patch` 发现补丁（不再回退包根），保存前扫描错误/不完整即拒绝备份与 pending；`UI_API_SCHEMA_VERSION` 升 2；双引号 YAML 解码支持全部 YAML 转义/十六进制/反斜杠续行/换行折叠并拒绝未知转义与保留引号内空白；新增共享 `findCompactionPluginMembers` 按 `config.plugins` 与 group 子序列定位真实成员，跳过 metadata.examples / persona.suffix 块标量示例；支持连续属性行的块标量父键边界、`formatScalar` 控制字符往返；共享 home 自愈段按 profile 归属并保证冲突过滤后的归属标签一致。
+- **CLI/文档/测试**：`scripts/cli.mjs` 新增 `apply-pending-preset` 子命令并同步 README/发布说明/配置总表/client 文案；离线模型解析仅认 `config` 直接子项；URL 保护支持大小写 WWW、IPv6、配对括号并以全角标点切分多 URL；`session-scan` 输出 badFrames/complete；新增 `test/coderabbit-r14-fixes.test.mjs`（9 条）并补强 foreign-presets/F3/F22/F24/F26、coderabbit-r3*、rooms 多行 import、session-log-layout/rehydrate zstd 能力 skip 与夹具；全量测试 **2733 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C728 · CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离
 

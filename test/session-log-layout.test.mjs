@@ -123,7 +123,9 @@ tests["S4 已知缺口：SQLite 后端（.segments/*.jsonl.zst，随机 UUID 名
   // 断言的是「今天的读取面」。变成 1 就意味着宿主切了默认后端 ⇒ 这条红，补支持：
   // 归档首行是 header（含 id），可据此建 id→path 映射；主库形态还得读 sqlite 索引。
   t.eq(listSessionLogs(home).length, 0, "SQLite 冷归档是 .jsonl.zst + UUID 名：后缀与 id 两处都不匹配，当前读不到");
-  t.eq(findSessionLog(home, "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13"), null, "按 id 找也找不到（文件名里没有 id）");
+  t.eq(findSessionLog(home, "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13"), null, "按归档文件名 UUID 找也找不到（扩展名 .jsonl.zst 不在读取面）");
+  t.eq(findSessionLog(home, "11111111-2222-3333-4444-555555555555"), null, "按另一个无关 UUID 查询同样不得误命中该归档");
+  t.eq(findSessionLogExact(home, "8e1c4d2a-1f3b-0a5c-0d7e-2b6a0c8f4e13"), null, "精确索引也不把 SQLite 冷归档归档名当会话目录名");
 };
 
 tests["S5 真帧边界：中间帧 magic 损坏/截断不丢后帧，badFrames 如实计数"] = (t) => {
@@ -291,3 +293,12 @@ tests["S8 跨相邻帧拆开的 UTF-8 字节由增量解码器还原；损坏间
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+// 能力探测：测试自身用 zlib.zstdCompressSync 造帧，读取面依赖 zlib.zstdDecompressSync。
+// 运行时不具备任一能力时按用例显式跳过（而不是在注册后运行到 TypeError）。
+const HAS_ZSTD = typeof nodeZlib.zstdCompressSync === "function" && typeof nodeZlib.zstdDecompressSync === "function";
+if (!HAS_ZSTD) {
+  for (const name of Object.keys(tests)) {
+    tests[name] = (t) => t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过 zstd 日志布局用例");
+  }
+}

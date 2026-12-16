@@ -795,8 +795,7 @@ tests["㉑ 安全：offline-guard 只保留 structured_output；宿主无 restri
   };
   guard.apply({ tools });
   t.eq(restricted.length, 1, "应调用一次 tools.restrict");
-  t.eq(restricted[0].deny, ["bash", "read_file"], "deny 必须覆盖所有不安全工具且排除 structured_output（并去重）");
-  t.eq(restricted[0].allow, undefined, "不使用 allow（0.3 对未注册 allow 会抛错）");
+  t.eq(JSON.stringify(restricted[0]), JSON.stringify({ allow: [] }), "统一用 allow:[] 遮蔽全部继承工具（含晚注册），子代理自带 structured_output 仍可用");
   let threw = false;
   try {
     guard.apply({ tools: { definitions: () => [] } });

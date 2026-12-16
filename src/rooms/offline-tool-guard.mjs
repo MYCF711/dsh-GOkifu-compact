@@ -27,16 +27,11 @@ export function apply(ctx) {
   if (!Array.isArray(defs)) {
     throw new Error("gokifu offline guard: inherited tool enumeration did not return an array");
   }
-  // PTC/code 模式下根注册表只暴露保留名 run_code；底层原生工具仍会进入代码执行器的
-  // 绑定表（PTC 绑定解析走同一份按作用域可见的注册视图）。不能把 run_code 从 deny 名单
-  // 过滤后继续（既不能 deny 保留名，过滤后 names 为空还会直接放行），必须用 allow: []：
-  // 它遮蔽所有继承工具（含未来动态新增的），而子代理自己作用域的 structured_output
-  // 不是继承项、仍然可用。native 模式保持原有按枚举名单 deny 的行为。
-  if (defs.some((tool) => tool?.name === "run_code")) {
-    tools.restrict({ allow: [] });
-    return;
-  }
-  const names = [...new Set(defs.map((tool) => tool?.name).filter((n) => typeof n === "string" && n !== "" && n !== "structured_output"))];
-  if (names.length === 0) return;
-  tools.restrict({ deny: names });
+  // 无论 native 还是 PTC/code 模式都用 allow: [] 白名单遮蔽**全部**继承工具：
+  //   · deny 按当前枚举名单会漏掉子代理运行期间晚注册的全局工具（下一轮即可见）；
+  //   · PTC 根只暴露保留名 run_code，不能把保留名放进 deny；
+  //   · allow: [] 同时遮蔽已有与将来动态新增的继承工具，而子代理自己作用域的
+  //     structured_output 不是继承项、仍然可用。
+  // restrict 调用失败会抛错 → 宿主拒绝加载该 preset，补折子代理不会被派发（fail-closed）。
+  tools.restrict({ allow: [] });
 }

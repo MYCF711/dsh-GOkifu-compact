@@ -137,7 +137,9 @@ function writeProfile(home, { profile = "desktop", bundles = [], packages = {} }
     JSON.stringify({ name: `dsh-profile-${profile}`, private: true, dsh: { profile: { bundles } } }, null, 2) + "\n",
   );
   for (const [name, text] of Object.entries(packages)) {
-    write(nodePath.join(profileDir, "node_modules", ...name.split("/"), "cordis.patch.yml"), text);
+    const pkgDir = nodePath.join(profileDir, "node_modules", ...name.split("/"));
+    write(nodePath.join(pkgDir, "package.json"), JSON.stringify({ name, dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n");
+    write(nodePath.join(pkgDir, "cordis.patch.yml"), text);
   }
   return profileDir;
 }

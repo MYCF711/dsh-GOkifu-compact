@@ -1447,7 +1447,7 @@ tests["C722 交叉优化：同 profile 同时启用 billion-context / nano-conte
     t.eq(row?.status, "warn", `应报 warn：${JSON.stringify(row)}`);
     t.includes(row.detail, "web:billion-context", "要点名发现 billion-context 的 profile");
     t.includes(row.detail, "web:@quekenao/nano-context", "要点名发现 nano-context 的 profile");
-    t.includes(row.detail, "docs/research/10-nano-billion-cross-optimization.md", "要指向交叉优化说明");
+    t.includes(row.detail, "https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md", "要给出 npm 用户可访问的文档完整 URL");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }

@@ -260,7 +260,9 @@ export function readDefaultModel(home, profile = "") {
   }
   let inBlock = false;
   let blockIndent = 0;
-  let fieldIndent = 0;
+  let itemIndent = null;
+  let configIndent = null;
+  let fieldIndent = null;
   let provider = null;
   let model = null;
   const parseScalar = (raw) => {
@@ -298,24 +300,53 @@ export function readDefaultModel(home, profile = "") {
       if (inBlock && lead > blockIndent) continue; // 嵌套子项不是新的顶层默认模型条目
       inBlock = true;
       blockIndent = lead;
-      fieldIndent = lead + 4;
+      itemIndent = null;
+      configIndent = null;
+      fieldIndent = null;
       provider = null;
       model = null;
       continue;
     }
     if (!inBlock) continue;
-    if (trimmed !== "" && !trimmed.startsWith("#")) {
-      // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块。
-      if (lead <= blockIndent) break;
-      // 默认路由字段位于 item 的 config 下（lead+4）；更深的嵌套对象不得覆盖目标条目。
-      if (lead > fieldIndent) continue;
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块。
+    if (lead <= blockIndent) break;
+    if (configIndent !== null) {
+      if (lead <= configIndent) {
+        // 回到 item 映射层：继续按 item 级键解析，可能还有另一个 config 或无关同级键。
+        configIndent = null;
+        fieldIndent = null;
+      } else {
+        if (fieldIndent === null) fieldIndent = lead;
+        // 只认 config 的直接子字段；更深嵌套对象不得覆盖默认模型。
+        if (lead !== fieldIndent) continue;
+        const pm = /^provider\s*:(.*)$/.exec(trimmed);
+        if (pm !== null) {
+          const parsed = parseScalar(pm[1]);
+          if (parsed !== null && parsed !== "") provider = parsed;
+        }
+        const mm = /^model\s*:(.*)$/.exec(trimmed);
+        if (mm !== null) {
+          const parsed = parseScalar(mm[1]);
+          if (parsed !== null && parsed !== "") model = parsed;
+        }
+        continue;
+      }
     }
-    const pm = /^\s*provider\s*:(.*)$/.exec(line);
+    if (itemIndent === null) itemIndent = lead;
+    if (lead !== itemIndent) continue; // 其它字段下的嵌套同名键不算默认路由
+    if (/^config\s*:(.*)$/.test(trimmed)) {
+      configIndent = lead;
+      fieldIndent = null;
+      continue;
+    }
+    // 兼容条目级直接写 provider/model 的旧布局；只认与条目字段同缩进的直接子项。
+    const pm = /^provider\s*:(.*)$/.exec(trimmed);
     if (pm !== null) {
       const parsed = parseScalar(pm[1]);
       if (parsed !== null && parsed !== "") provider = parsed;
     }
-    const mm = /^\s*model\s*:(.*)$/.exec(line);
+    const mm = /^model\s*:(.*)$/.exec(trimmed);
     if (mm !== null) {
       const parsed = parseScalar(mm[1]);
       if (parsed !== null && parsed !== "") model = parsed;

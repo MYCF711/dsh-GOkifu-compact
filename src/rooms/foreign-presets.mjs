@@ -32,7 +32,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 
-import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, findCompactionPluginMembers } from "./yaml-block-scalar.mjs";
 export { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent };
 
 /** 我们自己，永不扫描（否则会把自己的四个 preset 当成「第三方」）。 */
@@ -168,31 +168,46 @@ export function extractPresetBlocks(text) {
   return out;
 }
 
-/** 块里有没有声明原生压缩后端（跳过注释与块标量里的示例）。 */
+const NATIVE_COMPACTION_ID_RE = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
+const NATIVE_COMPACTION_NAME_RE = /^\s*(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)\s*(?:#.*)?$/;
+const ENGINE_COMPACTION_ID_RE = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+const ENGINE_COMPACTION_NAME_RE = /^\s*(?:name|'name'|"name")\s*:\s*(?:'dsh-gokifu-compact\/engine'|"dsh-gokifu-compact\/engine"|dsh-gokifu-compact\/engine)\s*(?:#.*)?$/;
+
+/** 去重：两个带值字段的旧片段模式仍用原扫描（单测直接传成员片段）；结构化 preset 只认 plugins。 */
+function pluginMemberIndexes(lines) {
+  const found = findCompactionPluginMembers(lines);
+  if (found.structured) return { structured: true, members: found.members };
+  return { structured: false, members: null };
+}
+
+/** 块里有没有声明原生压缩后端（跳过注释、块标量与 metadata.examples 等嵌套示例）。 */
 export function hasNativeCompaction(blockText) {
   const lines = splitLines(blockText);
+  const scan = pluginMemberIndexes(lines);
+  if (scan.structured) {
+    return scan.members.some((m) => NATIVE_COMPACTION_ID_RE.test(lines[m.idIndex] ?? ""));
+  }
   const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (scalars.skipLine(line)) continue;
-    const lead = trimStartLength(line);
-    const content = line.slice(lead);
-    if (/^(?:-\s+)?id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/.test(content)) return true;
+    if (NATIVE_COMPACTION_ID_RE.test(line)) return true;
   }
   return false;
 }
 
-/**
- * 行内容若是 YAML 块标量头，返回**映射键相对行首缩进**的列偏移（用于判断标量正文边界）。
- * 支持：
- *   · 普通映射键 `suffix: |2-`（返回 0）
- *   · 序列项里的紧凑映射 `- suffix: |`（返回 2；正文必须比映射键缩进更深）
- *   · 序列项裸标量 `- |`（返回 0）
- * 支持 `|2-` / `|-2` 两种指示符顺序与行尾注释。不是块标量头返回 null。
- */
-/** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */
+/** 块里是否已经是棋谱引擎（只认真实 config.plugins 成员的 `name:` 行，示例不算）。 */
 export function hasEngineCompaction(blockText) {
   const lines = splitLines(blockText);
+  const scan = pluginMemberIndexes(lines);
+  if (scan.structured) {
+    return scan.members.some(
+      (m) =>
+        m.nameIndex !== null &&
+        ENGINE_COMPACTION_ID_RE.test(lines[m.idIndex] ?? "") &&
+        ENGINE_COMPACTION_NAME_RE.test(lines[m.nameIndex] ?? ""),
+    );
+  }
   const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -220,28 +235,47 @@ export function hasEngineCompaction(blockText) {
 
 /**
  * 在块里把 `compaction-basic` 换成棋谱引擎（找不到返回 null）。
- * 只动紧邻的两行：`- id:` 与 `name:` —— 与 `user-patch.mjs` 的 `swapCompactionMember` 同规则。
+ * 只动紧邻的两行：`- id:` 与 `name:`，且只改 config.plugins 下真实成员；metadata.examples 等示例原样保留。
  */
 export function swapCompaction(blockText) {
   const lines = splitLines(blockText);
-  const scalars = createBlockScalarTracker();
+  const scan = pluginMemberIndexes(lines);
   let swapped = false;
-  for (let i = 0; i < lines.length - 1; i += 1) {
-    const line = lines[i];
-    if (scalars.skipLine(line)) continue;
-    const idLine = /^(\s*)- id:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(line);
-    const nameLine = /^(\s*)name:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i + 1]);
-    if (idLine === null || nameLine === null) continue;
-    if (nameLine[1].length !== idLine[1].length + 2) continue;
+  const trySwapPair = (i, j) => {
+    if (j !== i + 1) return;
+    const idLine = /^(\s*)-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i]);
+    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[j]);
+    if (idLine === null || nameLine === null) return;
+    if (nameLine[1].length !== idLine[1].length + 2) return;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
     lines[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
-    lines[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
+    lines[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     swapped = true;
+  };
+  if (scan.structured) {
+    for (const member of scan.members) {
+      if (member.nameIndex === null) continue;
+      trySwapPair(member.idIndex, member.nameIndex);
+    }
+    return swapped ? lines.join(LF) : null;
+  }
+  const scalars = createBlockScalarTracker();
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    if (scalars.skipLine(lines[i]) || scalars.skipLine(lines[i + 1])) continue;
+    trySwapPair(i, i + 1);
   }
   return swapped ? lines.join(LF) : null;
 }
 
+/**
+ * 行内容若是 YAML 块标量头，返回**映射键相对行首缩进**的列偏移（用于判断标量正文边界）。
+ * 支持：
+ *   · 普通映射键 `suffix: |2-`（返回 0）
+ *   · 序列项里的紧凑映射 `- suffix: |`（返回 2；正文必须比映射键缩进更深）
+ *   · 序列项裸标量 `- |`（返回 0）
+ * 支持 `|2-` / `|-2` 两种指示符顺序与行尾注释。不是块标量头返回 null。
+ */
 /** 去掉每行开头的 n 个空格（`insert` 里的块要提升为顶层行才能写进 home 层）。 */
 export function dedentLines(blockText, n) {
   if (n <= 0) return blockText;

@@ -342,7 +342,7 @@ export function findSessionLog(home, sessionId) {
  * @param {(event: object) => (void|boolean)} onEvent 返回 `false` 表示提前停止（日志按 seq 追加，后面的不用再读）
  * @returns {{events: number, frames: number, okFrames: number, stopped: boolean}}
  */
-export function streamSessionEvents(logFile, onEvent) {
+function createStreamStats() {
   const out = {
     events: 0,
     frames: 0,
@@ -364,16 +364,20 @@ export function streamSessionEvents(logFile, onEvent) {
     out.hasZstd = false;
     out.unsupported = true;
     out.error = ZSTD_UNSUPPORTED_MESSAGE;
-    return out;
   }
-  let buf;
-  try {
-    buf = fs.readFileSync(logFile);
-  } catch {
-    out.readError = true;
-    return out;
-  }
+  return out;
+}
+
+/**
+ * 从已读入内存的压缩字节流式解码（两遍读取同一份字节时避免重读文件造成内容漂移）。
+ * 除输入来源外，统计/停止/坏帧计数语义与 streamSessionEvents 完全一致。
+ */
+export function streamSessionEventsFromBuffer(input, onEvent) {
+  const out = createStreamStats();
+  if (out.unsupported) return out;
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input ?? []);
   out.bytes = buf.length;
+
   const scan = scanZstdFrames(buf);
   // I15：损坏区间按实际消费范围计数；提前停止后（截止点/第二会话头）才出现的坏帧不计入实时回放。
   const badPositions = Array.isArray(scan.badPositions) ? scan.badPositions : [];
@@ -474,6 +478,27 @@ export function streamSessionEvents(logFile, onEvent) {
     if (!out.stopped) countBadBefore(Number.POSITIVE_INFINITY);
   }
   return out;
+}
+
+
+export function streamSessionReadErrorStats() {
+  const out = createStreamStats();
+  if (!out.unsupported) out.readError = true;
+  return out;
+}
+
+export function streamSessionEvents(logFile, onEvent) {
+  if (Buffer.isBuffer(logFile)) return streamSessionEventsFromBuffer(logFile, onEvent);
+  const out = createStreamStats();
+  if (out.unsupported) return out;
+  let buf;
+  try {
+    buf = fs.readFileSync(logFile);
+  } catch {
+    out.readError = true;
+    return out;
+  }
+  return streamSessionEventsFromBuffer(buf, onEvent);
 }
 
 /**

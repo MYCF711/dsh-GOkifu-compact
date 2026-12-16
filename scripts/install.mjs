@@ -137,22 +137,20 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
   let ownPreset = null;
   const ownPresets = [];
-  /** 与候选扫描共用 dsh.bundle.patch 声明；未声明/无清单时才回退旧布局包根 cordis.patch.yml。 */
+  /** 活动 bundle 只认 package.json 的 dsh.bundle.patch 声明；未声明即零份补丁，不偷读包根 cordis.patch.yml。 */
   const resolveBundlePatchFiles = (pkgDir) => {
     const manifestPath = nodePath.join(pkgDir, "package.json");
     let manifest;
     try {
       manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
-    } catch (error) {
-      if (error?.code === "ENOENT") return { legacy: true, files: [] };
-      return { legacy: false, files: [] };
+    } catch {
+      return { files: [] };
     }
     const bundle = manifest?.dsh?.bundle;
-    if (bundle === undefined || bundle === null) return { legacy: true, files: [] };
-    if (typeof bundle !== "object" || Array.isArray(bundle)) return { legacy: false, files: [] };
-    if (bundle.patch === undefined) return { legacy: true, files: [] };
+    if (bundle === undefined || bundle === null || typeof bundle !== "object" || Array.isArray(bundle)) return { files: [] };
+    if (bundle.patch === undefined) return { files: [] };
     const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
-    if (!Array.isArray(declared) || !declared.every((item) => typeof item === "string")) return { legacy: false, files: [] };
+    if (!Array.isArray(declared) || !declared.every((item) => typeof item === "string")) return { files: [] };
     const files = [];
     for (const rel of declared) {
       const patch = nodePath.join(pkgDir, rel);
@@ -162,13 +160,12 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
         /* 缺失项跳过（发现函数不抛） */
       }
     }
-    return { legacy: false, files };
+    return { files };
   };
   for (const bundle of readProfileBundles(profileDir)) {
     const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
     const patchState = resolveBundlePatchFiles(pkgDir);
-    const patchFiles = patchState.legacy ? [nodePath.join(pkgDir, "cordis.patch.yml")] : patchState.files;
-    for (const file of patchFiles) {
+    for (const file of patchState.files) {
       const text = readTextOrNull(file);
       if (text === null) continue;
       const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");

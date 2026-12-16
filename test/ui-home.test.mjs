@@ -68,6 +68,10 @@ function writeLiveHome(home) {
   );
   // 本包自己的 bundle patch：声明了 preset ⇒ `findPresetFiles` 会把它当 preset 收进来。
   write(
+    nodePath.join(profileDir, "node_modules", PKG, "package.json"),
+    JSON.stringify({ name: PKG, dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n",
+  );
+  write(
     nodePath.join(profileDir, "node_modules", PKG, "cordis.patch.yml"),
     [
       "plugins:",

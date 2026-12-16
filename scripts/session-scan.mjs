@@ -113,14 +113,14 @@ export function main(argv = process.argv.slice(2)) {
     console.log("需要 --file <session.v4.jsonl.zstd>，或 --session <id 前缀> + DSH_HOME");
     return 2;
   }
-  const { text, frames, okFrames } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
+  const { text, frames, okFrames, badFrames = 0 } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
   const stats = ledgerStats(text);
   if (argv.includes("--json")) {
-    console.log(JSON.stringify({ file, frames, okFrames, bytes: text.length, ...stats }, null, 2));
+    console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: badFrames === 0, bytes: text.length, ...stats }, null, 2));
     return 0;
   }
   console.log(`== 会话扫描 · ${nodePath.basename(nodePath.dirname(file))} ==`);
-  console.log(`  帧 ${frames}（解压成功 ${okFrames}）· 解压后 ${(text.length / 1e6).toFixed(1)} MB`);
+  console.log(`  帧 ${frames}（解压成功 ${okFrames}，坏帧 ${badFrames}${badFrames > 0 ? "，日志不完整" : ""}）· 解压后 ${(text.length / 1e6).toFixed(1)} MB`);
   const img = imageStats(text);
   if (img.images > 0) {
     console.log(`  图片块 **${img.images}** 个 ⇒ 上限 约 **${img.maxImageTokens.toLocaleString()}** token（每张 ≤1024，C392）—— 这部分不进我们的文本估算`);

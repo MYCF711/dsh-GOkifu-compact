@@ -127,6 +127,15 @@ export function createBlockScalarTracker() {
             pendingKeyIndent = null;
             return { skip: true, blockScalar: true };
           }
+          if (lead === pendingKeyIndent && isNodePropertiesOnly(content)) {
+            pendingBoundary = pendingKeyIndent;
+            pendingKeyIndent = null;
+            return { skip: true, blockScalar: true };
+          }
+        } else if (lead === pendingKeyIndent && isNodePropertiesOnly(content)) {
+          pendingBoundary = pendingKeyIndent;
+          pendingKeyIndent = null;
+          return { skip: true, blockScalar: true };
         }
         pendingKeyIndent = null;
       }
@@ -134,6 +143,11 @@ export function createBlockScalarTracker() {
         if (isBlockScalarValueAfterProps(content)) {
           skipIndent = pendingBoundary;
           pendingBoundary = null;
+          return { skip: true, blockScalar: true };
+        }
+        // 连续属性行（&prompt / !!str / ...）仍属于同一块标量的头部：保留父键边界，
+        // 不能在后续属性行把 pendingBoundary 清掉；只有真正识别到标量头或离开该值才清除。
+        if (lead >= pendingBoundary && isNodePropertiesOnly(content)) {
           return { skip: true, blockScalar: true };
         }
         pendingBoundary = null;
@@ -167,3 +181,138 @@ export function isBlockScalarHeader(content) {
   return blockScalarHeaderIndent(content) !== null;
 }
 
+
+/**
+ * 按 YAML 层级定位 preset 块里真正的 `config.plugins` 序列成员（只返回成员里 `- id:` 行及其
+ * 紧邻同级 `name:` 行的行号，不解析值）。`config.metadata.examples`、`persona.suffix` 块标量
+ * 等嵌套示例即使长得一模一样也不会被当成真实插件成员。
+ * 若传入的是独立的成员片段（没有 `preset-*` 顶层条目，例如单测直接调 swapCompaction），
+ * 返回 `structured:false`，调用方可沿用旧的片段模式。
+ * @param {string[]} inputLines
+ */
+export function findCompactionPluginMembers(inputLines) {
+  const lines = Array.isArray(inputLines) ? inputLines.map((l) => String(l ?? "").replace(/\r$/, "")) : [];
+  const tracker = createBlockScalarTracker();
+  const skip = lines.map((line) => tracker.skipLineKind(line).blockScalar === true);
+  const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
+  const contentOf = (line) => line.replace(/^\s+/, "");
+  const parseKey = (content) => {
+    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(content);
+    if (m === null) return null;
+    const key = m[1] ?? (m[2] !== undefined ? m[2].replace(/''/g, "'") : m[3].replace(/\\(["\\])/g, "$1"));
+    return { key, rest: content.slice(m[0].length) };
+  };
+  const nextVisible = (from) => {
+    for (let i = from; i < lines.length; i += 1) {
+      if (skip[i]) continue;
+      const t = lines[i].trim();
+      if (t === "" || t.startsWith("#")) continue;
+      return i;
+    }
+    return -1;
+  };
+  const nextNonBlank = (from) => {
+    for (let i = from; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (t === "" || t.startsWith("#")) continue;
+      return i;
+    }
+    return -1;
+  };
+  const firstIndex = nextVisible(0);
+  if (firstIndex < 0) return { structured: false, members: [] };
+  const firstLine = lines[firstIndex];
+  const rootIndent = leadOf(firstLine);
+  const firstItem = /^-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(contentOf(firstLine));
+  const firstIdRaw = firstItem === null ? "" : firstItem[1].trim();
+  if (!/^['"]?preset-[A-Za-z0-9._-]+/.test(firstIdRaw)) return { structured: false, members: [] };
+
+  const fieldIndent = rootIndent + 2;
+  let configIndex = -1;
+  for (let i = nextVisible(firstIndex + 1); i >= 0; i = nextVisible(i + 1)) {
+    const lead = leadOf(lines[i]);
+    if (lead <= rootIndent) break;
+    if (lead !== fieldIndent) continue;
+    const entry = parseKey(contentOf(lines[i]));
+    if (entry?.key === "config" && !/^\s*[\[{]/.test(entry.rest)) {
+      configIndex = i;
+      break;
+    }
+  }
+  if (configIndex < 0) return { structured: true, members: [] };
+
+  const configIndent = fieldIndent;
+  let configChildIndent = null;
+  let pluginsIndex = -1;
+  for (let i = nextVisible(configIndex + 1); i >= 0; i = nextVisible(i + 1)) {
+    const lead = leadOf(lines[i]);
+    if (lead <= configIndent) break;
+    if (configChildIndent === null) configChildIndent = lead;
+    if (lead !== configChildIndent) continue;
+    const entry = parseKey(contentOf(lines[i]));
+    if (entry?.key === "plugins") {
+      if (/^\s*[\[{]/.test(entry.rest)) return { structured: true, members: [] };
+      pluginsIndex = i;
+      break;
+    }
+  }
+  if (pluginsIndex < 0) return { structured: true, members: [] };
+
+  const members = [];
+  const scalarValue = (rest) => String(rest ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
+  /** 扫描一个 plugins 序列；group 成员的 config 以序列声明时递归其真实子插件。 */
+  const scanSequence = (headerIndex, headerIndent) => {
+    // 序列项本身可以是块标量头（例如 `- suffix: |-2`）：它是结构行而非正文，必须按原始缩进参与
+    // 边界判断；正文里的伪造 `- id:` 缩进更深，不会与 seqIndent 相等。
+    const first = nextNonBlank(headerIndex + 1);
+    if (first < 0 || leadOf(lines[first]) <= headerIndent) return;
+    const seqIndent = leadOf(lines[first]);
+    if (!lines[first].slice(seqIndent).startsWith("-")) return;
+    for (let i = first; i >= 0; ) {
+      const raw = lines[i];
+      const lead = leadOf(raw);
+      if (lead < seqIndent) break;
+      if (lead !== seqIndent || !raw.slice(lead).startsWith("-")) {
+        i = nextNonBlank(i + 1);
+        continue;
+      }
+      const itemContent = raw.slice(lead).replace(/^-[ \t]*/, "");
+      const idEntry = parseKey(itemContent);
+      if (idEntry?.key !== "id") {
+        i = nextNonBlank(i + 1);
+        continue;
+      }
+      const memberFieldIndent = seqIndent + 2;
+      const idIndex = i;
+      let nameIndex = null;
+      let isGroup = false;
+      let configLineIndex = -1;
+      const second = nextVisible(i + 1);
+      for (let j = second; j >= 0; j = nextVisible(j + 1)) {
+        const jLead = leadOf(lines[j]);
+        if (jLead <= seqIndent) break; // 下一个同级成员或退出本序列
+        if (jLead !== memberFieldIndent) continue;
+        const entry = parseKey(contentOf(lines[j]));
+        if (entry === null) continue;
+        if (j === second && entry.key === "name") nameIndex = j;
+        if (entry.key === "group" && /^true(?:\s+#.*)?$/i.test(entry.rest.trim())) isGroup = true;
+        if (entry.key === "name" && scalarValue(entry.rest) === "cordis:group") isGroup = true;
+        if (entry.key === "config" && /^\s*(?:#.*)?$/.test(entry.rest)) configLineIndex = j;
+      }
+      members.push({ idIndex, nameIndex });
+      if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent);
+      i = nextNonBlank(i + 1);
+    }
+  };
+  scanSequence(pluginsIndex, configChildIndent);
+  // 去重并按 id 位置排序（递归扫描可能先加外层 group，再加内层子插件）。
+  const unique = [];
+  const seen = new Set();
+  for (const member of members) {
+    if (seen.has(member.idIndex)) continue;
+    seen.add(member.idIndex);
+    unique.push(member);
+  }
+  unique.sort((a, b) => a.idIndex - b.idIndex);
+  return { structured: true, members: unique };
+}

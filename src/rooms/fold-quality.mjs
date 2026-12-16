@@ -255,11 +255,37 @@ export function sanitizeSummaryIds(text, graph, range) {
   const protectedRanges = [];
   // 方案前必须是非 scheme 字符边界：长无冒号字母串只在起点做一次贪心+回溯，后续位置被
 // lookbehind 直接跳过，避免 `scheme*` 在每个下标重复扫描导致 O(n²)。
-  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`)\]]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`)\]]+|www\.[^\s<>"'`)\]]+)/gi;
+  // 全角标点直接作为 URL 终止符纳入否定类：否则同一行的多个 URL 会被贪心并成一个 token，
+  // 截断只留下第一个，后面 URL 内的 n9999 就失去保护。
+  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9._-])www\.[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
   for (const match of src.matchAll(uriRe)) {
-    const token = match[0];
+    let token = match[0];
+    // 中文括注/句读（如 `https://…/n123（对应节点 n999）`）不属于 URL：遇全角标点立即截断，
+    // 否则括注里的 n999 会被当成 URL 内容而跳过保护检查。
+    const cjkStop = token.search(/[\u3000-\u303f\uff00-\uffef]/);
+    if (cjkStop >= 0) token = token.slice(0, cjkStop);
+    // 保留 URL 内部配对的圆括号/方括号（如 Foo_(bar)、[::1]），只去掉句尾未配对的右括号。
+    while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
+    const trimUnmatchedClose = (text, open, close) => {
+      let opens = 0;
+      let closes = 0;
+      for (let k = 0; k < text.length; k += 1) {
+        if (text[k] === open) opens += 1;
+        else if (text[k] === close) closes += 1;
+      }
+      let end = text.length;
+      while (end > 0 && text[end - 1] === close && closes > opens) {
+        end -= 1;
+        closes -= 1;
+      }
+      return text.slice(0, end);
+    };
+    token = trimUnmatchedClose(token, "(", ")");
+    token = trimUnmatchedClose(token, "[", "]");
+    while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
+    if (token === "") continue;
     // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || token.startsWith("www.")) {
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
       protectedRanges.push([match.index, match.index + token.length]);
     }
   }

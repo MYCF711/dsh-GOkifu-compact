@@ -246,7 +246,17 @@ export const tests = {
           dsh: { profile: { bundles: [PKG, "web-writable-preset"] } },
         }, null, 2) + "\n",
       );
-      const webPresetFile = nodePath.join(webProfileDir, "node_modules", "web-writable-preset", "cordis.patch.yml");
+      const webPresetDir = nodePath.join(webProfileDir, "node_modules", "web-writable-preset");
+      write(
+        nodePath.join(webPresetDir, "package.json"),
+        JSON.stringify({ name: "web-writable-preset", dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n",
+      );
+      write(
+        nodePath.join(webProfileDir, "node_modules", PKG, "package.json"),
+        JSON.stringify({ name: PKG, dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n",
+      );
+      write(nodePath.join(webProfileDir, "node_modules", PKG, "cordis.patch.yml"), "[]\n");
+      const webPresetFile = nodePath.join(webPresetDir, "cordis.patch.yml");
       write(
         webPresetFile,
         [

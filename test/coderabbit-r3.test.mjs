@@ -7,6 +7,7 @@ import nodeOs from "node:os";
 import nodePath from "node:path";
 import { createFsPort, createPersistStore, sessionPaths } from "../src/rooms/kifu-persist.mjs";
 import { addAgentNode, addEdge, addUserNode, createGraph } from "./graph-fixtures.mjs";
+import { markNodeDirty, peekDirty } from "../src/rooms/kifu-model.mjs";
 import { extractPresetBlocks, hasExternalAnchorReference, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { parseEngineBlock, rewriteEngineName } from "../src/rooms/preset-format.mjs";
 import { readForeignPresetsSpecInfo, saveConfig } from "../src/ui.mjs";
@@ -115,6 +116,8 @@ tests["CR3-02 persist：恢复过程中基线读取异常不逸出，原图/dirt
     const g1 = loaded.graph;
     addAgentNode(g1, { seq: 3, text: "local" });
     const localBefore = JSON.stringify(g1, null, 1);
+    const dirtyBefore = JSON.stringify(peekDirty(g1));
+    t.eq(peekDirty(g1).empty, false, "注入基线 EIO 前应记录到非空 dirty 集合");
     failDelta = false;
     failBase = true;
     let result;
@@ -130,6 +133,7 @@ tests["CR3-02 persist：恢复过程中基线读取异常不逸出，原图/dirt
     t.eq(nodeFs.readFileSync(paths.graphFile, "utf8"), baseBefore, "基线磁盘不变");
     t.eq(nodeFs.readFileSync(paths.deltaFile, "utf8"), deltaBefore, "delta 磁盘不变");
     t.eq(store.isDeltaUnreadable(sid, g1), true, "失败后仍标记不可读");
+    t.eq(JSON.stringify(peekDirty(g1)), dirtyBefore, "基线 EIO 失败后 dirty 集合保持原样，重试前不丢待写变更");
 
     failBase = false;
     const retry = store.flush({ id: sid }, g1, {});
@@ -178,6 +182,9 @@ tests["CR3-03 persist：边 ID 冲突恢复重分配，并重写节点 via/foldM
     const localEdge = addEdge(g1, { from: "n2", intent: "local" });
     g1.edges[localEdge].to = "n1";
     t.eq(localEdge, "e1", "本地从基线 nextEdge 分配到冲突边 e1");
+    g1.nodes.n1.via = localEdge;
+    markNodeDirty(g1, "n1");
+    g1.foldMarks.push({ at: 3, seqStart: 1, seqEnd: 2, nodeIds: ["n1"], edgeIds: [localEdge] });
     failDelta = false;
     const retried = store.retryDeltaRecovery({ id: sid }, g1);
     t.eq(retried.ok, true, "retryDeltaRecovery 成功");
@@ -185,6 +192,9 @@ tests["CR3-03 persist：边 ID 冲突恢复重分配，并重写节点 via/foldM
     t.eq(g1.edges.e1?.intent, "disk", "磁盘 e1 保留");
     t.eq(g1.edges.e2?.intent, "local", "本地边重分配为 e2");
     t.eq(g1.edges.e2?.from, "n2", "本地边端点不变");
+    t.eq(g1.nodes.n1.via, "e2", "节点 via 引用从冲突 e1 重映射到 e2");
+    t.eq(g1.foldMarks.at(-1)?.edgeIds?.includes("e2"), true, "折痕 edgeIds 引用从冲突 e1 重映射到 e2");
+    t.eq(g1.foldMarks.at(-1)?.edgeIds?.includes("e1"), false, "折痕不得残留指向磁盘边的旧 e1");
     t.eq(g1.nextEdge >= 3, true, "nextEdge 推进");
     t.eq(store.isDeltaUnreadable(sid, g1), false, "retry 后清除不可读");
     t.eq(store.isDeltaUnreadable(sid), false, "session 级不可读集合清空");
@@ -196,6 +206,10 @@ tests["CR3-03 persist：边 ID 冲突恢复重分配，并重写节点 via/foldM
     t.eq(flushed.wroteBaseline, true, "恢复后首次 flush 必须全量替换基线");
     t.eq(flushed.wroteDelta, false, "不得追加到不可信旧 delta");
     t.eq(nodeFs.readFileSync(paths.deltaFile, "utf8"), "", "delta 已清空");
+    const finalDisk = JSON.parse(nodeFs.readFileSync(paths.graphFile, "utf8"));
+    t.eq(finalDisk.nodes.n1?.via, "e2", "全量写入后磁盘节点 via 仍指向 e2");
+    t.eq(finalDisk.foldMarks.find((m) => m.at === 3)?.edgeIds?.includes("e2"), true, "全量写入后磁盘折痕 edgeIds 仍指向 e2");
+    t.eq(finalDisk.foldMarks.find((m) => m.at === 3)?.edgeIds?.includes("e1"), false, "全量写入后磁盘折痕不得残留旧 e1");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -346,6 +360,8 @@ tests["CR3-08 UI 保存：前一个 preset 合法、后一个非法时两项都�
     const b2 = nodePath.join(desktopDir, "node_modules", "b2");
     nodeFs.mkdirSync(b1, { recursive: true });
     nodeFs.mkdirSync(b2, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(b1, "package.json"), JSON.stringify({ name: "b1", dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
+    nodeFs.writeFileSync(nodePath.join(b2, "package.json"), JSON.stringify({ name: "b2", dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
     const p1 = nodePath.join(b1, "cordis.patch.yml");
     const p2 = nodePath.join(b2, "cordis.patch.yml");
     nodeFs.writeFileSync(p1, mkPreset(["              maxTokens: 8192"]));
@@ -353,10 +369,12 @@ tests["CR3-08 UI 保存：前一个 preset 合法、后一个非法时两项都�
     let error = null;
     try { saveConfig({ maxTokens: "2048" }, { home, profile: "desktop" }); } catch (e) { error = e; }
     t.ok(error !== null, "非法 preset 必须拒绝整个保存");
+    t.includes(String(error?.message ?? ""), p2, "错误必须点名无法解析的第二个 preset p2");
+    t.includes(String(error?.message ?? ""), "无法安全解析", "错误说明无法安全解析");
     t.eq(nodeFs.existsSync(`${p1}.pending`), false, "第一个合法 preset 也不得残留 pending");
     t.eq(nodeFs.existsSync(`${p2}.pending`), false, "非法 preset 不得写 pending");
-    const backups = nodeFs.readdirSync(b1).filter((n) => n.includes(".bak-"));
-    t.eq(backups.length, 0, "校验失败前不得写备份");
+    t.eq(nodeFs.readdirSync(b1).filter((n) => n.includes(".bak-")).length, 0, "校验失败前不得为 b1 写备份");
+    t.eq(nodeFs.readdirSync(b2).filter((n) => n.includes(".bak-")).length, 0, "校验失败前不得为 p2 写备份");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }

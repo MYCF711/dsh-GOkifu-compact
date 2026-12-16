@@ -27,7 +27,7 @@ import {
   swapCompaction,
   blockScalarHeaderIndent,
 } from "../src/rooms/foreign-presets.mjs";
-import { planHomePatch, healHomePatch, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
+import { planHomePatch, healHomePatch, presetRowsNeedingHomeLayer, FOREIGN_MARKER, FOREIGN_OWNER_PREFIX, MANAGED_MARKER } from "../src/rooms/user-patch.mjs";
 
 /** 在包 package.json 的 dsh.bundle.patch 声明一个 patch 路径（DSH 0.2/0.3 真实扫描规则）。 */
 function declareBundlePatch(pkgDir, rel) {
@@ -108,10 +108,11 @@ tests["F3 只换 compaction 的两行，其它一个字节不动（!!js 表达�
   t.ok(row.text.startsWith("- id: preset-ops-ptc"), "提升为顶层行（去掉 4 空格）");
   t.includes(row.text, "- id: gokifu-compact", "压缩 id 已换");
   t.includes(row.text, "name: 'dsh-gokifu-compact/engine'", "引擎名已换");
-  t.ok(!row.text.includes("@deepseek-ai/dsh-compaction-basic"), "原生压缩不再出现");
-  t.includes(row.text, "disabled: !!js process.platform === 'win32'", "!!js 表达式逐字保留（YAML round-trip 会毁掉它）");
-  t.includes(row.text, "id: command-compact", "同组的其它成员一个不动");
-  t.ok(!row.text.includes("thresholdChars"), "没有的键不会被凭空写出来");
+  const expected = OPS_PATCH.slice(OPS_PATCH.indexOf("    - id: preset-ops-ptc"))
+    .split("\n").map((line) => (line.startsWith("    ") ? line.slice(4) : line)).join("\n")
+    .replace("- id: compaction-basic", "- id: gokifu-compact")
+    .replace("name: '@deepseek-ai/dsh-compaction-basic'", "name: 'dsh-gokifu-compact/engine'");
+  t.eq(row.text, expected, "顶层覆盖文本逐行只允许去缩进与 compaction id/name 两行变化，order/isolate/!!js/组成员位置均原样");
 };
 
 tests["F4 已经是引擎的块不重复接管；没有原生压缩的块整条跳过"] = (t) => {
@@ -962,7 +963,42 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     t.eq(ok.spec, "all", "文件可读后恢复真实配置来源");
     t.eq(ok.planningError, undefined, "正常读取无 planningError");
 
-    // 实时配置写 ""，面板保存的 .pending 写 all：面板可展示待应用值，退出规划必须仍按实时 ""。
+    const rawOldRow = buildOverrideRow(extractPresetBlocks(OPS_PATCH)[0]);
+    const oldRow = { ...rawOldRow, text: rawOldRow.text.replace(/\n+$/, "") };
+    const oldHomeText = planHomePatch("", "", { foreignRows: [oldRow], profile: "desktop" }).next;
+    const homePatchFile = nodePath.join(root, "cordis.patch.yml");
+    nodeFs.writeFileSync(homePatchFile, oldHomeText, "utf8");
+
+    // 退出时 bundle preset 读取失败：注入与进程内相同的 EACCES，必须保留机器级旧覆盖原样不动。
+    const uiPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "ui.mjs");
+    const runner = nodePath.join(root, "exit-live.mjs");
+    nodeFs.writeFileSync(
+      runner,
+      [
+        `import nodeFs from "node:fs";`,
+        `const failPath = process.env.GOKIFU_TEST_EACCES_PATH ?? "";`,
+        `if (failPath !== "") {`,
+        `  const originalRead = nodeFs.readFileSync;`,
+        `  nodeFs.readFileSync = function injectedExitRead(file, ...args) {`,
+        `    if (String(file) === failPath) { const error = new Error("injected EACCES exit"); error.code = "EACCES"; throw error; }`,
+        `    return originalRead.call(this, file, ...args);`,
+        `  };`,
+        `}`,
+        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
+        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const failedExit = spawnSync(process.execPath, [runner], {
+      env: { ...process.env, DSH_HOME: root, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "", GOKIFU_TEST_EACCES_PATH: patchFile },
+      encoding: "utf8",
+    });
+    t.eq(failedExit.status, 0, `读取失败时退出钩子也应正常退出：${failedExit.stderr ?? ""}`);
+    t.eq(nodeFs.readFileSync(homePatchFile, "utf8"), oldHomeText, "退出时读取失败必须原样保留已有机器级覆盖");
+    t.includes(nodeFs.readFileSync(homePatchFile, "utf8"), "preset-ops-ptc", "既有第三方覆盖未丢失");
+
+    // 实时配置写 ""，面板保存的 .pending 写 all：面板可展示待应用值，退出规划必须仍按实时 "" 清掉旧覆盖。
     // 夹具里必须有可被 all 接管的第三方活动 preset（含 compaction-basic），否则测不出 pending 是否漏读。
     nodeFs.writeFileSync(patchFile, combinedPatch('""'), "utf8");
     nodeFs.writeFileSync(`${patchFile}.pending`, combinedPatch("all"), "utf8");
@@ -975,27 +1011,15 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
     t.eq(livePlan.rows.length, 0, "尚未应用 all 时不产出机器级覆盖");
     t.eq(livePlan.planningError, undefined, "实时空串是合法关闭");
 
-    // 子进程跑真实退出钩子：确认退出写盘没有拿 .pending 的 all 生成覆盖。
-    const uiPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "ui.mjs");
-    const runner = nodePath.join(root, "exit-live.mjs");
-    nodeFs.writeFileSync(
-      runner,
-      [
-        `const ui = await import(${JSON.stringify(pathToFileURL(uiPath).href)});`,
-        `ui.scheduleHomePatchHeal({ logger: { info() {}, warn() {} } });`,
-        "",
-      ].join("\n"),
-      "utf8",
-    );
+    // 子进程跑真实退出钩子：实时关闭必须清掉同 profile 旧覆盖，且不得用 .pending 的 all 重新生成。
     const child = spawnSync(process.execPath, [runner], {
-      env: { ...process.env, DSH_HOME: root, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "" },
+      env: { ...process.env, DSH_HOME: root, DSH_PROFILE: "desktop", DSH_GOKIFU_NO_HEAL: "", GOKIFU_TEST_EACCES_PATH: "" },
       encoding: "utf8",
     });
     t.eq(child.status, 0, `退出钩子应正常退出：${child.stderr ?? ""}`);
-    const homePatchFile = nodePath.join(root, "cordis.patch.yml");
     const homeText = nodeFs.existsSync(homePatchFile) ? nodeFs.readFileSync(homePatchFile, "utf8") : "";
-    t.eq(homeText.includes("dsh-gokifu-compact/engine"), false, "退出规划不得用 .pending 的 all 写出机器级覆盖");
-    t.eq(homeText.includes("preset-ops-ptc"), false, "退出规划不得写出 pending 中的第三方 preset 覆盖");
+    t.eq(homeText.includes("dsh-gokifu-compact/engine"), false, "退出规划不得用 .pending 的 all 重新生成引擎覆盖");
+    t.eq(homeText.includes("preset-ops-ptc"), false, "实时关闭时子进程必须清除同 profile 的旧第三方覆盖");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -1065,6 +1089,9 @@ tests["F26 归属同 ID 冲突只跳过该 ID：当前 profile 其它 preset 自
       "    id: ops-ptc",
       "    persona:",
       "      instruction: web-custom",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
       "- id: preset-standard",
       "  config:",
       "    plugins:",
@@ -1073,12 +1100,16 @@ tests["F26 归属同 ID 冲突只跳过该 ID：当前 profile 其它 preset 自
       "",
     ].join("\n");
     nodeFs.writeFileSync(nodePath.join(webDir, "cordis.patch.yml"), webPatch, "utf8");
+    const selfRows = presetRowsNeedingHomeLayer(webPatch);
+    t.eq(selfRows.map((row) => row.id).sort().join(","), "preset-ops-ptc,preset-standard", "web 两个含原生压缩的 preset 都必须先生成自愈行");
     const plan = planHomePatch(webPatch, initial, { profile: "web", foreignRows: [] });
     t.eq(plan.needed, true, "无关 ID 的 preset-standard 仍应产生写入计划");
     t.eq(plan.foreignConflict, "desktop", "暴露保留段归属");
     t.eq((plan.conflictingIds ?? []).join(","), "preset-ops-ptc", "只报同 ID 冲突");
     t.eq((plan.next.match(/^- id: preset-ops-ptc$/gm) ?? []).length, 1, "冲突 ID 不重复写自愈行");
     t.includes(plan.next, "dsh-gokifu-compact/engine", "preset-standard 自愈行仍写入");
+    t.eq((plan.next.match(/name: ['"]?dsh-gokifu-compact\/engine/g) ?? []).length, 1, "只写入 preset-standard 一条引擎自愈行，冲突的 preset-ops-ptc 不得被 web 版本替换");
+    t.eq(plan.next.includes("web-custom"), false, "保留 desktop 原 preset-ops-ptc 时不得带入 web 自定义内容");
     t.includes(plan.next, FOREIGN_OWNER_PREFIX + "desktop", "原归属段原样保留");
     const healed = healHomePatch({ home, profile: "web", foreignRows: [], now: Date.now() });
     t.eq(healed.wrote, true, "实际写盘不被单个同 ID 冲突阻断");
@@ -1086,6 +1117,8 @@ tests["F26 归属同 ID 冲突只跳过该 ID：当前 profile 其它 preset 自
     t.includes(healed.foreignNotice ?? "", "preset-ops-ptc", "报告冲突 ID");
     const after = nodeFs.readFileSync(homePatchFile, "utf8");
     t.includes(after, "dsh-gokifu-compact/engine", "磁盘写入了 preset-standard 的引擎覆盖");
+    t.eq((after.match(/name: ['"]?dsh-gokifu-compact\/engine/g) ?? []).length, 1, "磁盘仅新增 web 的 preset-standard 引擎行");
+    t.eq(after.includes("web-custom"), false, "磁盘保留 desktop 原始 preset-ops-ptc 而非 web 版本");
     t.includes(after, FOREIGN_OWNER_PREFIX + "desktop", "归属 desktop 的覆盖段未被替换");
     t.eq((after.match(/^- id: preset-ops-ptc$/gm) ?? []).length, 1, "磁盘上同 ID 仍只有保留的一条");
   } finally {

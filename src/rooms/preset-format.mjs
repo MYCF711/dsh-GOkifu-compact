@@ -27,10 +27,13 @@ export const ENTRY_ID = "gokifu-compact";
  */
 export function replaceCompactionBlock(text, blockLines) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const scalarTracker = createBlockScalarTracker();
+  const inBlockScalar = lines.map((line) => scalarTracker.skipLineKind(line).blockScalar);
   const startPattern = /^(\s*)- id: compaction-basic\s*$/;
   let start = -1;
   let foundIndent = "";
   for (let i = 0; i < lines.length; i += 1) {
+    if (inBlockScalar[i]) continue;
     const m = startPattern.exec(lines[i]);
     if (m) {
       start = i;
@@ -41,6 +44,7 @@ export function replaceCompactionBlock(text, blockLines) {
   if (start < 0) return null;
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
+    if (inBlockScalar[i]) continue;
     const line = lines[i];
     if (line.trim().length === 0) continue;
     if (/^\s*#/.test(line)) continue;
@@ -301,11 +305,25 @@ function parseScalar(raw) {
       }
       if (quote === '"' && ch === "\\" && i + 1 < text.length) {
         const esc = text[i + 1];
-        const map = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", "/": "/" };
+        const map = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "\\": "\\", "/": "/", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+        if (esc === "x" && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 2, i + 4))) {
+          value += String.fromCharCode(parseInt(text.slice(i + 2, i + 4), 16));
+          i += 3;
+          continue;
+        }
         if (esc === "u" && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
           value += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
           i += 5;
           continue;
+        }
+        if (esc === "U" && /^[0-9a-fA-F]{8}$/.test(text.slice(i + 2, i + 10))) {
+          const cp = Number.parseInt(text.slice(i + 2, i + 10), 16);
+          if (cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+            value += String.fromCodePoint(cp);
+            i += 9;
+            continue;
+          }
+          return undefined;
         }
         value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
         i += 1;
@@ -340,6 +358,31 @@ function formatScalar(value) {
   if (typeof value === "object") throw new Error("配置值包含集合/嵌套类型，无法安全写回");
   const text = String(value);
   if (text.length === 0) return "''";
+  // 含换行/控制/行分隔符的字符串若继续用单引号写回，会变成真实换行破坏 YAML 语义；
+  // 改用 YAML 双引号转义，保证“只改阈值”的保存对未编辑字段严格往返。
+  if (/[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(text)) {
+    let out = "";
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (ch === '"') out += '\\"';
+      else if (ch === "\\") out += "\\\\";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (ch === "\b") out += "\\b";
+      else if (ch === "\f") out += "\\f";
+      else if (ch === "\0") out += "\\0";
+      else if (cp === 0x07) out += "\\a";
+      else if (cp === 0x0b) out += "\\v";
+      else if (cp === 0x1b) out += "\\e";
+      else if (cp === 0x85) out += "\\N";
+      else if (cp === 0x2028) out += "\\L";
+      else if (cp === 0x2029) out += "\\P";
+      else if (cp < 0x20 || cp === 0x7f) out += `\\x${cp.toString(16).toUpperCase().padStart(2, "0")}`;
+      else out += ch;
+    }
+    return `"${out}"`;
+  }
   if (/^[A-Za-z0-9._/-]+$/.test(text)) return "'" + text + "'";
   return "'" + text.replace(/'/g, "''") + "'";
 }

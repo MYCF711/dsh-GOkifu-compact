@@ -361,7 +361,7 @@ tests["R9 本地日志缺失时退回宿主 session.snapshotEvents 快照回放�
   });
 };
 
-tests["R12 日志路径存在但读不出事件时，仍切换到宿主 snapshotEvents 快照回放"] = async (t) => {
+tests["R12 快照优先于本地日志；日志损坏仍用快照，快照失败才回退完整日志"] = async (t) => {
   await withHome("r12", async (home) => {
     const { Engine } = await loadEngine();
     const sid = "broken-log-snapshot";
@@ -431,7 +431,7 @@ tests["R12 日志路径存在但读不出事件时，仍切换到宿主 snapshot
   });
 };
 
-tests["R13 日志只有文件头帧（okFrames>0 但无 seq 事件）时仍切 snapshotEvents，不误判历史已回放"] = async (t) => {
+tests["R13 快照非空时优先于仅文件头的日志；无快照时干净文件头日志确认为空历史"] = async (t) => {
   await withHome("r13", async (home) => {
     const { Engine } = await loadEngine();
     const sid = "header-only-snapshot";
@@ -1306,3 +1306,14 @@ tests["R29 首个新事件是工具调用且历史缺失：重试补回历史后
     clearFlushTimers(engine);
   });
 };
+
+// 能力探测：写日志夹具依赖 zlib.zstdCompressSync，回放读取依赖 zlib.zstdDecompressSync。
+// 缺少任一能力时只跳过依赖 zstd 的用例；纯快照/空目录用例（R4/R9/R19/R28）继续运行。
+const HAS_ZSTD = typeof zlib.zstdCompressSync === "function" && typeof zlib.zstdDecompressSync === "function";
+if (!HAS_ZSTD) {
+  const NO_ZSTD_PREFIXES = ["R4 ", "R9 ", "R19 ", "R28 "];
+  for (const name of Object.keys(tests)) {
+    if (NO_ZSTD_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
+    tests[name] = (t) => t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过本地日志回放用例");
+  }
+}

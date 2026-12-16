@@ -204,24 +204,12 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
    * 覆盖已声明子目录里的配置）；只有清单缺失或没有声明时，才回退到独立旧布局的包根文件。
    */
   const resolveBundlePatchFiles = (pkgDir) => {
-    const manifestPath = nodePath.join(pkgDir, "package.json");
-    let manifest;
-    try {
-      manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
-    } catch (error) {
-      if (error?.code === "ENOENT") return { legacy: true, files: [] };
-      return { legacy: false, files: [], error: `无法读取 ${manifestPath}：${String(error?.message ?? error)}` };
-    }
-    const bundle = manifest?.dsh?.bundle;
-    if (bundle === undefined || bundle === null) return { legacy: true, files: [] };
-    if (typeof bundle !== "object" || Array.isArray(bundle)) {
-      return { legacy: false, files: [], error: `${manifestPath} 的 dsh.bundle 必须是对象` };
-    }
-    if (bundle.patch === undefined) return { legacy: true, files: [] };
+    // 活动 bundle 的清单是唯一授权来源：未声明 dsh.bundle.patch（或清单缺失）就是零份补丁，
+    // 绝不能偷读包根 cordis.patch.yml 来接管其它包的 preset。旧一代目录由下方 ② 单独兼容。
     const patchErrors = [];
     const files = listBundlePatchFiles(pkgDir, (message) => patchErrors.push(message));
-    if (patchErrors.length > 0) return { legacy: false, files: [], error: patchErrors[0] };
-    return { legacy: false, files };
+    if (patchErrors.length > 0) return { files: [], error: patchErrors[0] };
+    return { files };
   };
   let bundles = [];
   if (options?.manifestChecked === true && Array.isArray(options?.bundles)) {
@@ -240,8 +228,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       errors.push(patchState.error);
       continue;
     }
-    const patchFiles = patchState.legacy ? [nodePath.join(pkgDir, "cordis.patch.yml")] : patchState.files;
-    for (const file of patchFiles) {
+    for (const file of patchState.files) {
       const state = readTextState(file);
       if (!state.ok) {
         errors.push(state.error);
@@ -1160,7 +1147,7 @@ function readBody(req) {
  *
  * 变更纪律：**只加不改**（新字段随版本号 +1；删/改字段必须先让旧版浏览器半退役）。
  */
-export const UI_API_SCHEMA_VERSION = 1;
+export const UI_API_SCHEMA_VERSION = 2;
 
 function sendJson(res, status, payload) {
   // 所有 JSON 响应统一带 `schemaVersion`；已是对象的才注入（字符串/数组原样发）。
@@ -1571,7 +1558,11 @@ export function saveConfig(patch, options = {}) {
       throw new Error(`当前 profile (${profile}) 的用户层 patch 显式定义了 foreignPresets（优先级高于 bundle preset）：请直接修改 ${userPatch}`);
     }
   }
-  const presets = findPresetFiles(home, profile).filter((p) => p.text.includes(ENTRY_ID));
+  const detail = findPresetFilesDetailed(home, profile);
+  if (!detail.complete || detail.errors.length > 0) {
+    throw new Error(`无法完整发现当前 profile (${profile}) 的 preset 目标：${detail.errors[0] ?? "扫描不完整"}；拒绝暂存整次保存`);
+  }
+  const presets = detail.files.filter((p) => p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
   assertProfilePresetTargetsIndependent(home, profile, presets);
   const changed = [];
@@ -1675,9 +1666,43 @@ function parseForeignPresetScalarInfo(rawRest) {
         i += 1;
         continue;
       }
-      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
-        value += raw[i + 1];
-        i += 1;
+      if (quote === '"' && ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        const esc = raw[i + 1];
+        const simple = {
+          0: "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r",
+          e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029",
+        };
+        if (Object.prototype.hasOwnProperty.call(simple, esc)) {
+          value += simple[esc];
+          i += 1;
+          continue;
+        }
+        const hexLen = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
+        if (hexLen > 0) {
+          const hex = raw.slice(i + 2, i + 2 + hexLen);
+          if (hex.length !== hexLen || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+          const cp = Number.parseInt(hex, 16);
+          if (!Number.isFinite(cp) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+          value += String.fromCodePoint(cp);
+          i += 1 + hexLen;
+          continue;
+        }
+        if (esc === "\n" || esc === "\r") {
+          let j = i + 2;
+          if (esc === "\r" && raw[j] === "\n") j += 1;
+          while (j < raw.length && (raw[j] === " " || raw[j] === "\t")) j += 1;
+          i = j - 1;
+          continue;
+        }
+        // YAML 双引号里未登记的转义不是「去掉反斜杠」：拒绝解析，保留旧覆盖并报配置错误。
+        return null;
+      }
+      if (quote === '"' && (ch === "\n" || ch === "\r")) {
+        // YAML 双引号内未转义换行：折叠成空格，并吞掉下一行缩进。
+        if (ch === "\r" && raw[i + 1] === "\n") i += 1;
+        while (raw[i + 1] === " " || raw[i + 1] === "\t") i += 1;
+        value += " ";
         continue;
       }
       if (ch === quote) {
@@ -1688,7 +1713,8 @@ function parseForeignPresetScalarInfo(rawRest) {
     }
     if (!closed) return null;
     if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
-    return { value: value.trim(), quoted: true };
+    // 引号内空白是 YAML 字符串的一部分，不能 trim（否则 "\tall" 会被误当成全选 all）。
+    return { value, quoted: true };
   }
   // 无引号 YAML 标量中只有空白后的 `#` 才是注释；`all#draft` 是完整字符串。
   const hash = raw.search(/[ \t]#/);
@@ -1703,10 +1729,10 @@ function parseForeignPresetScalar(rawRest) {
 function parseForeignPresetValue(rawRest) {
   const info = parseForeignPresetScalarInfo(rawRest);
   if (info === null) return null;
-  const value = info.value.trim();
-  // 带引号的值始终是 YAML 字符串：`'[all]'` 不是 flow 列表，不能解释成全选 `all`；
+  // 带引号的值始终是 YAML 字符串：保留引号内首尾空白与换行折叠结果，`'[all]'` 不是 flow 列表；
   // 裸 all 与带引号的 "all" 仍按明确的全选值返回。
-  if (info.quoted) return value;
+  if (info.quoted) return info.value;
+  const value = info.value.trim();
   // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
   if (value.startsWith("|") || value.startsWith(">")) return null;
   if (value === "[]" || value === "null" || value === "~") return "";
@@ -1803,6 +1829,29 @@ function splitDirectMappingEntry(content) {
   return null;
 }
 
+/** 双引号标量是否在当前文本里闭合（正确处理反斜杠转义）。 */
+function doubleQuotedClosed(text) {
+  let started = false;
+  let escaped = false;
+  for (const ch of String(text ?? "")) {
+    if (!started) {
+      if (ch === '"') started = true;
+      else if (ch !== " " && ch !== "\t") return true; // 不是双引号标量，交给普通解析
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') return true;
+  }
+  return false;
+}
+
 /** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets`（含引号 ID / 内联 config / 显式关闭）。 */
 function matchForeignPresetsSpecDetailed(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -1863,7 +1912,28 @@ function matchForeignPresetsSpecDetailed(text) {
       if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量正文里的同名字样不算直接配置
       const direct = splitDirectMappingEntry(innerContent);
       if (direct === null || direct.key !== "foreignPresets") continue;
-      const value = parseForeignPresetValue(direct.rest);
+      let fieldRest = direct.rest;
+      // YAML 双引号标量允许跨行：只要还没闭合，就把更深缩进的续行原样并入（保留换行，
+      // 由 parseForeignPresetScalarInfo 处理反斜杠续行或普通换行折叠）。
+      if (/^[ \t]*"/.test(fieldRest) && !doubleQuotedClosed(fieldRest)) {
+        let j = k + 1;
+        while (j < lines.length && !doubleQuotedClosed(fieldRest)) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            fieldRest += "\n";
+            j += 1;
+            continue;
+          }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent) break;
+          fieldRest += "\n" + next;
+          j += 1;
+        }
+        if (!doubleQuotedClosed(fieldRest)) {
+          return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（双引号未闭合）" };
+        }
+      }
+      const value = parseForeignPresetValue(fieldRest);
       if (value === null) return { found: true, value: null, error: "无法解析 config.foreignPresets 标量" };
       return { found: true, value, error: null };
     }

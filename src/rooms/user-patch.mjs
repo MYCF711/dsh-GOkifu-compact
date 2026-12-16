@@ -22,7 +22,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { isSafeProfileName } from "./profile-io.mjs";
-import { createBlockScalarTracker } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, findCompactionPluginMembers } from "./yaml-block-scalar.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -46,12 +46,22 @@ export const MANAGED_MARKER = "# gokifu-compact: 自动登记（下次启动生�
 export const FOREIGN_MARKER = "# gokifu-compact: 第三方 preset 覆盖（配置 foreignPresets 指定；勿手改这一段）";
 /** 外来覆盖子段归属的 profile：共享 DSH_HOME 下其它 profile 退出时不得清掉/改写别人的授权。 */
 export const FOREIGN_OWNER_PREFIX = "# gokifu-compact: 第三方覆盖归属 profile=";
+/** 自愈登记子段归属的 profile：共享 DSH_HOME 下其它 profile 退出时不得清掉/改写别人的自愈行。 */
+export const SELF_OWNER_PREFIX = "# gokifu-compact: 自愈登记归属 profile=";
 
-function foreignOwnerOf(homeText) {
+function ownerLineOf(homeText, prefix) {
   const line = String(homeText ?? "")
     .split(/\r?\n/)
-    .find((l) => l.startsWith(FOREIGN_OWNER_PREFIX));
-  return line === undefined ? null : line.slice(FOREIGN_OWNER_PREFIX.length).trim() || null;
+    .find((l) => l.startsWith(prefix));
+  return line === undefined ? null : line.slice(prefix.length).trim() || null;
+}
+
+function foreignOwnerOf(homeText) {
+  return ownerLineOf(homeText, FOREIGN_OWNER_PREFIX);
+}
+
+function selfOwnerOf(homeText) {
+  return ownerLineOf(homeText, SELF_OWNER_PREFIX);
 }
 
 /** 解析顶层 `- id: preset-*` 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
@@ -122,7 +132,6 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
     const id = parsePresetRowId(first);
     if (id === null) continue;
     if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
-    if (block.text.includes("dsh-gokifu-compact/engine")) continue; // 已经是引擎，无需登记
     const swapped = swapCompactionMember(block.lines);
     if (swapped === null) continue; // 没有 compaction-basic 成员
     out.push({ id, text: swapped.join(String.fromCharCode(10)), swapped: true });
@@ -147,23 +156,36 @@ function findTopLevelMarkerOffset(text, markers) {
 
 const MANAGED_SECTION_MARKERS = new Set([MANAGED_MARKER, FOREIGN_MARKER]);
 
-/** 在一条 preset 块内把 compaction-basic 换成 gokifu-compact/engine（找不到返回 null）。 */
+/** 在一条 preset 块内把 compaction-basic 换成 gokifu-compact/engine（找不到返回 null）。
+ *  结构化 preset 只认 config.plugins 下的真实成员；metadata.examples 等嵌套示例不改。 */
 export function swapCompactionMember(lines) {
   const next = [...lines];
-  const tracker = createBlockScalarTracker();
-  const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
+  const found = findCompactionPluginMembers(next);
   let swapped = false;
-  for (let i = 0; i < next.length - 1; i += 1) {
-    if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
+  const trySwapPair = (i, j) => {
+    if (j !== i + 1) return;
     const idLine = /^(\s*)-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
-    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i + 1]);
-    if (idLine === null || nameLine === null) continue;
-    if (nameLine[1].length !== idLine[1].length + 2) continue;
+    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[j]);
+    if (idLine === null || nameLine === null) return;
+    if (nameLine[1].length !== idLine[1].length + 2) return;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
     next[i] = `${idLine[1]}- id: gokifu-compact${idComment}`;
-    next[i + 1] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
+    next[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     swapped = true;
+  };
+  if (found.structured) {
+    for (const member of found.members) {
+      if (member.nameIndex === null) continue;
+      trySwapPair(member.idIndex, member.nameIndex);
+    }
+    return swapped ? next : null;
+  }
+  const tracker = createBlockScalarTracker();
+  const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
+  for (let i = 0; i < next.length - 1; i += 1) {
+    if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
+    trySwapPair(i, i + 1);
   }
   return swapped ? next : null;
 }
@@ -177,20 +199,32 @@ export function stripManagedSection(homeText) {
 }
 
 /** 从 home 层现有文本里读出外来覆盖子段（doctor 漂移检查要用同一份写入计划，不能漏掉这些行）。 */
-export function extractForeignRows(homeText) {
-  const text = String(homeText ?? "");
-  const at = findTopLevelMarkerOffset(text, new Set([FOREIGN_MARKER]));
+function rowsInSection(text, marker, stopMarker = null) {
+  const src = String(text ?? "");
+  const at = findTopLevelMarkerOffset(src, new Set([marker]));
   if (at < 0) return [];
-  const body = text.slice(at + FOREIGN_MARKER.length).replace(/^\r?\n/, "");
+  let body = src.slice(at + marker.length).replace(/^\r?\n/, "");
+  if (stopMarker !== null) {
+    const stop = findTopLevelMarkerOffset(body, new Set([stopMarker]));
+    if (stop >= 0) body = body.slice(0, stop);
+  }
   const rows = [];
   for (const block of splitTopLevelBlocks(body).blocks) {
     const id = parsePresetRowId(block.lines[0] ?? "");
     if (id === null) continue;
     const lines = [...block.lines];
-    while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
-    rows.push({ id, text: lines.join(String.fromCharCode(10)) });
+    while (lines.length > 0 && (lines[lines.length - 1].trim() === "" || lines[lines.length - 1].startsWith("#"))) lines.pop();
+    if (lines.length > 0) rows.push({ id, text: lines.join(String.fromCharCode(10)) });
   }
   return rows;
+}
+
+export function extractForeignRows(homeText) {
+  return rowsInSection(homeText, FOREIGN_MARKER);
+}
+
+function extractSelfRows(homeText) {
+  return rowsInSection(homeText, MANAGED_MARKER, FOREIGN_MARKER);
 }
 
 /**
@@ -249,6 +283,17 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // 清单读取失败等无法重算授权时也保留已有托管段，由调用方报告原因并等待重试。
   const foreignRows = keepExistingForeign ? existingForeignRows : requestedForeignRows;
   const foreignOwner = foreignRows.length > 0 ? (keepExistingForeign ? existingOwner ?? profile : profile) : null;
+  // 自愈登记同样按归属 profile 保护：其它 profile 正常退出（空计划）不能剥掉当前归属的登记行；
+  // 归属 profile 被移除/改名后，允许其它 profile 回收旧段。无归属标记的旧托管段按旧行为归当前调用者。
+  const existingSelfRows = extractSelfRows(homePatchText);
+  const existingSelfOwner = selfOwnerOf(homePatchText);
+  const selfOwnerStillExists =
+    existingSelfOwner === null ||
+    typeof extra?.profileExists !== "function" ||
+    extra.profileExists(existingSelfOwner) !== false;
+  const ownedSelfByOtherProfile =
+    existingSelfRows.length > 0 && existingSelfOwner !== null && existingSelfOwner !== profile && selfOwnerStillExists;
+  const selfRows = ownedSelfByOtherProfile ? existingSelfRows : rows;
   // 所有被保留的外来行（其它 profile 的归属段，或清单读取失败/本 profile 保留旧授权）若与当前
   // 用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”这种后行整值覆盖前行的冲突计划；
   // 保留归属段原样不删，只跳过冲突 ID 的自愈行（无关 ID 仍正常登记），并暴露冲突原因与同 ID 集合。
@@ -256,7 +301,9 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     ? existingForeignRows.filter((row) => userIds.has(row.id)).map((row) => row.id)
     : [];
   const conflictingIdSet = new Set(conflictingIds);
-  const effectiveRows = conflictingIdSet.size > 0 ? rows.filter((row) => !conflictingIdSet.has(row.id)) : rows;
+  const effectiveRows = conflictingIdSet.size > 0 ? selfRows.filter((row) => !conflictingIdSet.has(row.id)) : selfRows;
+  // 归属标签必须跟实际保留的自愈行一致：全部被同 ID 冲突过滤掉的 profile 不能凭空留下空归属段。
+  const selfOwner = effectiveRows.length > 0 ? (ownedSelfByOtherProfile ? existingSelfOwner : profile) : null;
   const foreignConflict =
     ownedByOtherProfile && requestedForeignRows.length > 0
       ? existingOwner
@@ -275,7 +322,9 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
   // 也必须先写段头，否则下一次计算剥不掉旧段 ⇒ 段会一层层叠上去（幂等破坏）。
-  const chunks = [MANAGED_MARKER, ...effectiveRows.map((row) => row.text)];
+  const chunks = [MANAGED_MARKER];
+  if (selfOwner !== null) chunks.push(`${SELF_OWNER_PREFIX}${selfOwner}`);
+  chunks.push(...effectiveRows.map((row) => row.text));
   if (foreignRows.length > 0) {
     chunks.push(FOREIGN_MARKER, `${FOREIGN_OWNER_PREFIX}${foreignOwner}`, ...foreignRows.map((row) => row.text));
   }

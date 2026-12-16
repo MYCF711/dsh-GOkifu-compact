@@ -1065,7 +1065,7 @@ mark('节点文档一致');
     add(
       "压缩后端共存（billion / nano）",
       "warn",
-      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 docs/research/10-nano-billion-cross-optimization.md${errorNote}`,
+      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md${errorNote}`,
     );
   } else if (readErrors.length > 0) {
     add("压缩后端共存（billion / nano）", "warn", `无法完成压缩后端共存检查：${readErrors.slice(0, 3).join(" / ")}`);

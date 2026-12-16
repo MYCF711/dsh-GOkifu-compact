@@ -435,7 +435,7 @@ tests["C511 两个摘要选择器必须同一套外壳与配色（不许一半�
 
 tests["C673 所有 JSON 响应都带 schemaVersion，且三个读面顶层形状有快照"] = async (t) => {
   const uiMod = await import(pathToFileURL(nodePath.join(ROOT, "src", "ui.mjs")).href);
-  t.eq(uiMod.UI_API_SCHEMA_VERSION, 1, "契约版本号必须导出且为 1");
+  t.eq(uiMod.UI_API_SCHEMA_VERSION, 2, "契约版本号必须导出且为 2（新增 foreignPresetsSource 字段递增）");
   const routes = [];
   const ctx = { webServer: { register: (route) => (routes.push(route), () => {}) }, effect: (fn) => fn() };
   uiMod.apply(ctx);

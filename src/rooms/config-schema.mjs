@@ -163,7 +163,7 @@ export const SCHEMA = Object.freeze([
     default: "",
     where: "preset",
     label: "接管第三方预设的压缩后端",
-    desc: "运行期引擎配置字段（位于引擎成员 `gokifu-compact.config.foreignPresets`，不是 `preset-…` 的 config，也不是 preset 顶层 config）。留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）；填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层）。**生效方式**：面板保存只写 `.pending`，不会直接改实时 preset，引擎也不会读取未应用的 `.pending`；需停机后运行 `node scripts/apply-pending-preset.mjs --write --profile <profile>` 应用，再启动并正常退出一次，让退出钩子按实时 preset 写入/重算机器级覆盖，随后再次启动验证（关闭该项时，这次启动并正常退出用于撤销旧机器级覆盖）。停机时直接改实时 preset 文件则无需 apply-pending，但同样要启动并正常退出一次重算覆盖后再启动验证。第三方插件升级后重跑一次即可重新对齐",
+    desc: "运行期引擎配置字段（位于引擎成员 `gokifu-compact.config.foreignPresets`，不是 `preset-…` 的 config，也不是 preset 顶层 config）。留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）；填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层）。**生效方式**：面板保存只写 `.pending`，不会直接改实时 preset，引擎也不会读取未应用的 `.pending`；需停机后运行 `npx dsh-gokifu-compact apply-pending-preset --write --profile <profile>` 应用，再启动并正常退出一次，让退出钩子按实时 preset 写入/重算机器级覆盖，随后再次启动验证（关闭该项时，这次启动并正常退出用于撤销旧机器级覆盖）。停机时直接改实时 preset 文件则无需 apply-pending，但同样要启动并正常退出一次重算覆盖后再启动验证。**共享同一 DSH_HOME 的多个 profile**：第三方覆盖段与自愈登记按 profile 归属（查看 `$DSH_HOME/cordis.patch.yml` 中的 `# gokifu-compact: 第三方覆盖归属 profile=` / `# gokifu-compact: 自愈登记归属 profile=`）。若 profile A 已写入覆盖，profile B 开启时不会写 B 请求的 preset，B 关闭也不会清除 A 的覆盖；只有归属 profile 能管理该开关。第三方插件升级后重跑一次即可重新对齐",
   },
 ]);
 

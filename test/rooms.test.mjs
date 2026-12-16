@@ -307,7 +307,9 @@ export function roomDependencyViolations(roomFile) {
 export function specifiersOf(text) {
   const out = [];
   // import ... from "spec" / export ... from "spec"
-  const fromRe = /(?:^|\n)\s*(?:import|export)[^;\n]*?\bfrom\s*["']([^"']+)["']/g;
+  // 静态 import/export 可跨行（命名列表换行）；[^;]*? 跨行但不吞分号。
+  // 负向前瞻排除动态 import(...) 与裸 import "x"（裸导入由 bareRe 收）。
+  const fromRe = /(?:^|\n)\s*(?:import|export)\s+(?![(\["'])[^;]*?\bfrom\s*["']([^"']+)["']/g;
   // import "spec"
   const bareRe = /(?:^|\n)\s*import\s*["']([^"']+)["']/g;
   // require("spec") / await import("spec")
@@ -579,6 +581,19 @@ export const tests = {
   "方向：config-schema 必须零 import（单一来源不许拉任何实现）"(t) {
     const text = nodeFs.readFileSync(nodePath.join(SRC, "rooms", "config-schema.mjs"), "utf8");
     t.eq(specifiersOf(text), [], "config-schema 出现任何 import 都必须红");
+    const multilineSource = [
+      "import {",
+      "  alpha,",
+      "  beta as gamma,",
+      '} from "@deepseek-ai/dsh-host-internal";',
+      "export {",
+      "  somethingLong,",
+      '} from "./local.mjs";',
+      "",
+    ].join("\n");
+    const specs = specifiersOf(multilineSource);
+    t.eq(JSON.stringify(specs), JSON.stringify(["@deepseek-ai/dsh-host-internal", "./local.mjs"]), "多行静态 import/export 必须完整抽出说明符");
+    t.ok((ROOMS["config-schema"]?.forbid ?? []).some((re) => re.test(specs[0])), "零依赖房间的 forbid 规则必须能拦住多行导入的宿主内部模块");
   },
 
   "门禁①（A3-2-fix）：src/ 顶层只允许 engine.mjs / ui.mjs —— 已删的 8 个门面不许复活"(t) {

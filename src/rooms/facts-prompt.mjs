@@ -352,7 +352,8 @@ export function buildChessInstruction({
   lines.push(
     "- Keep technical artifacts verbatim: repository-relative paths with line numbers (never a bare filename alone), " +
       "error strings, function/class/type names, versions, config keys, thresholds, and decision rationale " +
-      "(\"chose X over Y because Z\").",
+      "(\"chose X over Y because Z\"). A verbatim repository path:line, URL, or error string may exceed 120 characters; " +
+      "never truncate it just to satisfy the normal narrative line-length budget.",
   );
   lines.push(
     "- Record task state as history as of this fold, never as a live instruction. Attribute short user quotes to a " +
@@ -408,7 +409,7 @@ export function buildChessInstruction({
     "- Length budget: about 40 characters per dead end plus 600 characters for everything else. " +
       "Never cut a dead end or a constraint to meet a length target — cut narrative instead.",
   );
-  lines.push("- One line per dead end; no line longer than 120 characters.");
+  lines.push("- One line per dead end; ordinary narrative must be ≤120 characters, but a line may be longer when needed to preserve a verbatim artifact (repository path:line, URL, or error string).");
   lines.push("- No prose paragraphs. No restating the conversation. No section longer than 12 lines.");
   lines.push("");
   lines.push("Style:");

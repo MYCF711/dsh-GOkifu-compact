@@ -284,6 +284,7 @@ tests["CR2-09 UI 保存：内联 config 报错不写 pending；两个 profile �
     const bundle = "shared-bundle";
     nodeFs.mkdirSync(nodePath.join(desktopDir, "node_modules", bundle), { recursive: true });
     nodeFs.mkdirSync(nodePath.join(webDir, "node_modules"), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(desktopDir, "node_modules", bundle, "package.json"), JSON.stringify({ name: bundle, dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
     nodeFs.writeFileSync(nodePath.join(desktopDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [bundle] } } }));
     nodeFs.writeFileSync(nodePath.join(webDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [bundle] } } }));
     const preset = nodePath.join(desktopDir, "node_modules", bundle, "cordis.patch.yml");

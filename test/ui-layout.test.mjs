@@ -409,7 +409,7 @@ tests["C694 保存结果显示必须区分「已暂存未生效」与「已生�
   const src = nodeFs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
   // 必须按宿主返回的 applied 分流，而不是一律宣称「重启后生效」
   t.includes(src, "saved.applied === false", "必须用宿主返回的 applied 判断是否真正生效");
-  t.includes(src, "先运行 node scripts/apply-pending-preset.mjs --write", "暂存态必须告诉用户跑哪个命令才会生效");
+  t.includes(src, "先运行 npx dsh-gokifu-compact apply-pending-preset --write", "暂存态必须告诉用户跑哪个命令才会生效");
   t.eq(/重启 DSH 后生效/.test(src), false, "不许再出现无条件的「重启 DSH 后生效」——那是假话（光重启不应用）");
 };
 
@@ -436,6 +436,7 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
       const bundleDir = nodePath.join(profileDir, "node_modules", "dsh-fixture-bundle");
       nodeFs.mkdirSync(bundleDir, { recursive: true });
       nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-fixture-bundle"] } } }), "utf8");
+      nodeFs.writeFileSync(nodePath.join(bundleDir, "package.json"), JSON.stringify({ name: "dsh-fixture-bundle", dsh: { bundle: { patch: "./cordis.patch.yml" } } }), "utf8");
       const live = nodePath.join(bundleDir, "cordis.patch.yml");
       nodeFs.writeFileSync(live, "- id: live-placeholder\n", "utf8");
       nodeFs.writeFileSync(`${live}.pending`, pendingText, "utf8");

@@ -549,6 +549,51 @@ export function toJSON(g) {
   return JSON.stringify(g, null, 1);
 }
 
+/** 只接受安全的十进制正截止序号；对象/自有 toString/NaN/负数/小数一律视为非法。 */
+function normalizeHistoryPending(raw) {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    if (!/^\d+$/.test(text)) return null;
+    const value = Number(text);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  return null;
+}
+
+/** 清洗落盘的孤立工具结果：只接受最小结算证据，丢弃旧版完整事件/未知字段。 */
+function sanitizeHistoryOrphans(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.callId !== "string" || entry.callId === "") continue;
+    const seq = Number(entry.seq);
+    if (!Number.isFinite(seq) || seq < 0 || !entry.verdicts || typeof entry.verdicts !== "object" || Array.isArray(entry.verdicts)) continue;
+    const verdicts = {};
+    for (const bucket of ["shell", "write", "read", "local", "other"]) {
+      const v = entry.verdicts[bucket];
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      if (v.result !== "success" && v.result !== "failure" && v.result !== "unverified") continue;
+      const verify = v.verify && typeof v.verify === "object" && !Array.isArray(v.verify)
+        ? { kind: String(v.verify.kind ?? "none").slice(0, 40), summary: String(v.verify.summary ?? "").slice(0, 200) }
+        : { kind: "none", summary: "" };
+      const cleanVerdict = {
+        result: v.result,
+        verify,
+        errorSnippet: typeof v.errorSnippet === "string" ? v.errorSnippet.slice(0, 600) : "",
+      };
+      if (typeof v.weak === "string" && v.weak !== "") cleanVerdict.weak = v.weak.slice(0, 40);
+      verdicts[bucket] = cleanVerdict;
+    }
+    if (Object.keys(verdicts).length === 0) continue;
+    out.push({ callId: entry.callId, seq, verdicts });
+  }
+  return out.slice(-100);
+}
+
 export function fromJSON(text, { heal = false } = {}) {
   const obj = JSON.parse(text);
   if (obj.version !== GRAPH_VERSION) throw new Error(`graph: unsupported version ${obj.version}`);
@@ -559,6 +604,11 @@ export function fromJSON(text, { heal = false } = {}) {
     if (obj[key] === null || typeof obj[key] !== "object") throw new Error(`graph: corrupt ${key}`);
   }
   if (!Array.isArray(obj.order)) throw new Error("graph: corrupt order");
+  if (Object.prototype.hasOwnProperty.call(obj, "historyOrphans")) {
+    const clean = sanitizeHistoryOrphans(obj.historyOrphans);
+    if (clean.length > 0) obj.historyOrphans = clean;
+    else delete obj.historyOrphans;
+  }
   // ★ P0 历史数据修复：v1.3.4 及以前，keeper 把 worldstate.hash() 返回的
   //   { hash, mode, files } 对象直接写进了节点字段。这里在加载边界统一收敛成字符串，
   //   否则 ledger 的 `.slice()` 会抛 "latest?.worldHash?.slice is not a function"，
@@ -777,6 +827,16 @@ function bumpRev(g) {
 /** 只读：当前修订号（测试与诊断用）。 */
 export function graphRevision(g) {
   return GRAPH_REV.get(g) ?? 0;
+}
+
+/** 恢复/原位替换图内容后：递增修订号并清掉挂在图对象上的渲染索引缓存。 */
+export function invalidateGraphCaches(g) {
+  bumpRev(g);
+  try {
+    delete g[TEWARI_CACHE];
+  } catch {
+    /* ignore */
+  }
 }
 
 const TEWARI_CACHE = Symbol("tewariCache");
@@ -1442,8 +1502,8 @@ export function deltaFromDirty(g, dirty = peekDirty(g)) {
       checkpointSeq: g.checkpointSeq,
       lastFoldUsage: g.lastFoldUsage ?? null,
       foldMarks: g.foldMarks ?? [],
-      ...(Number.isFinite(Number(g.historyPending)) && Number(g.historyPending) > 0
-        ? { historyPending: Number(g.historyPending) }
+      ...(normalizeHistoryPending(g.historyPending) !== null
+        ? { historyPending: normalizeHistoryPending(g.historyPending) }
         : {}),
     },
   };
@@ -1467,7 +1527,11 @@ export function applyDelta(g, delta, { heal = false } = {}) {
   if (Array.isArray(s.foldMarks)) g.foldMarks = s.foldMarks;
   if (Object.prototype.hasOwnProperty.call(s, "historyPending")) {
     if (s.historyPending === null) delete g.historyPending;
-    else if (Number.isFinite(Number(s.historyPending)) && Number(s.historyPending) > 0) g.historyPending = Number(s.historyPending);
+    else {
+      const pending = normalizeHistoryPending(s.historyPending);
+      if (pending !== null) g.historyPending = pending;
+      // 缺失/非法类型保留旧值，不抛错，也不调用不可信对象的转换钩子。
+    }
   }
   for (const id of delta.orderDrop ?? []) {
     const at = g.order.indexOf(id);
