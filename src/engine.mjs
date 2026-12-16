@@ -121,7 +121,11 @@ export async function ensureOfflineSummaryPreset(ctx) {
         // 注册后必须立即确认该 preset 实际只加载 offline-guard；宿主缺少组合查询接口时
         // 无法确认守卫与工具限制已生效，同样拒绝派发子代理（fail-closed）。
         const verified = await verifyExistingOfflinePreset(presets);
-        if (!verified) return { id: null, stage: "composition" };
+        if (!verified) {
+          // 校验失败的注册不能永久缓存：修复或补跑 install 后必须允许重新读取。
+          if (offlinePresetRegistry.get(presets) === pending) offlinePresetRegistry.delete(presets);
+          return { id: null, stage: "composition" };
+        }
         return { id: OFFLINE_SUMMARY_PRESET_ID, stage: "ok" };
       })
       .catch(async (error) => {
@@ -1214,6 +1218,15 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const liveStepEdges = Array.isArray(st.stepEdges) ? st.stepEdges : [];
           const liveSet = new Set(liveStepEdges);
           st.stepEdges = [...handoffEdges.filter((e) => !liveSet.has(e)), ...liveStepEdges];
+          // 回放补回了历史 assistant 意图，但实时流可能只从 tool/result 开始（没再记过意图）。
+          // 只有当实时流尚未记录 cutoff 之后的更新意图时，才随未结束工具边交接历史意图，
+          // 让随后的 step/end 仍能以正确 goal 建出边界节点。
+          const liveIntentSeq = Number(st.lastStepSeq);
+          const liveHasNewerIntent = Number.isFinite(liveIntentSeq) && liveIntentSeq >= cutoff && (Number.isFinite(Number(replayState.lastStepSeq)) ? liveIntentSeq > Number(replayState.lastStepSeq) : true);
+          if (!liveHasNewerIntent && typeof replayState.lastAssistantText === "string" && replayState.lastAssistantText !== "") {
+            st.lastAssistantText = replayState.lastAssistantText;
+            if (Number.isFinite(Number(replayState.lastStepSeq))) st.lastStepSeq = Number(replayState.lastStepSeq);
+          }
         }
         // 重试补历史前，当前流已经按“历史缺失”的游标落过账（如首个事件是工具调用，边 from 为空）。
         // 历史补回后，按已补全节点重接所有 cutoff 之后的调用边，并把仍停在历史里的当前游标推进到
@@ -1419,6 +1432,29 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const logScanComplete = logLookup.complete;
       // 重启后 historyOrphans 只剩无正文结算证据：按 seq 从宿主快照或本地会话日志找原始 tool/result 事件。
       // 只用于本次内存恢复，不写回图文件/备份。
+      // C733（Round18 M2）：同一次恢复里可能有很多孤立结果；每份候选日志只读/解析一次，
+      // 头身份校验也顺带只做一次，后续孤立结果只在这批已收集的 tool/result 里匹配。
+      const orphanLogCache = new Map();
+      const loadOrphanLogCandidate = (candidate) => {
+        if (orphanLogCache.has(candidate)) return orphanLogCache.get(candidate);
+        let entry = null;
+        try {
+          const buf = nodeFs.readFileSync(candidate);
+          const headers = [];
+          const toolResults = [];
+          const stats = streamSessionEventsFromBuffer(buf, (event) => {
+            if (!event || typeof event !== "object") return;
+            if (event.type === "session") { headers.push(event); return; }
+            if (event.type === "tool/result") toolResults.push(event);
+          });
+          // 与主回放相同的会话头身份校验：错放副本即使 seq/callId 恰好相同也不能结算本会话。
+          if (stats.foreignSessionHeader !== true && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
+        } catch {
+          entry = null;
+        }
+        orphanLogCache.set(candidate, entry);
+        return entry;
+      };
       const findOrphanEvent = (callId, record) => {
         const seq = Number(record?.seq ?? record?.evidence?.seq);
         const match = (event) => {
@@ -1442,18 +1478,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           }
         }
         for (const candidate of Array.isArray(logLookup.files) ? logLookup.files : []) {
-          try {
-            const buf = nodeFs.readFileSync(candidate);
-            let hit = null;
-            const headers = [];
-            const stats = streamSessionEventsFromBuffer(buf, (event) => {
-              if (!event || typeof event !== "object") return;
-              if (event.type === "session") { headers.push(event); return; }
-              if (hit === null && match(event)) hit = event;
-            });
-            // 与主回放相同的会话头身份校验：错放副本即使 seq/callId 恰好相同也不能结算本会话。
-            if (hit && stats.foreignSessionHeader !== true && sessionLogMatchesId(headers, session.id)) return hit;
-          } catch { /* 下一个候选 */ }
+          const loaded = loadOrphanLogCandidate(candidate);
+          if (loaded === null) continue;
+          const hit = loaded.toolResults.find(match);
+          if (hit) return hit;
         }
         return null;
       };

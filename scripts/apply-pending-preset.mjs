@@ -35,7 +35,7 @@ export function validatePending(livePath, pendingText, metaPath = null) {
   if (parseEngineBlock(pendingText) === null) return { ok: false, reason: "pending 解析不出 engine 块（结构坏了，拒绝替换）" };
   let live = null;
   try { live = nodeFs.readFileSync(livePath, "utf8"); } catch { /* 实时文件不存在也允许，但基线核验会判为已变化 */ }
-  if (live === pendingText) return { ok: false, reason: "与实时文件逐字相同，无需应用" };
+  if (live === pendingText) return { ok: false, alreadyApplied: true, reason: "与实时文件逐字相同，无需应用" };
   const resolvedMeta = metaPath ?? `${livePath}${PENDING_SUFFIX}${PENDING_META_SUFFIX}`;
   if (!nodeFs.existsSync(resolvedMeta)) {
     return { ok: false, reason: "暂存缺少基线记录（上次写入未完成，或是未绑定实时版本的旧版暂存），无法确认实时文件是否仍一致；请重新在面板保存生成完整暂存" };
@@ -144,7 +144,25 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
       }
       if (!batchConflict) for (const { preset, pendingPath, pendingText } of batch) {
         const check = validatePending(preset.file, pendingText);
-        if (!check.ok) { console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`); skipped += 1; continue; }
+        if (!check.ok) {
+          console.log(`  ⊘ 跳过 ${nodePath.basename(preset.file)}：${check.reason}`);
+          skipped += 1;
+          if (check.alreadyApplied) {
+            // 实时文件已与暂存逐字相同（例如上次替换后、清理暂存前中断）：无需重试或报失败。
+            if (WRITE) {
+              try {
+                nodeFs.rmSync(pendingPath, { force: true });
+                nodeFs.rmSync(`${pendingPath}${PENDING_META_SUFFIX}`, { force: true });
+              } catch {
+                /* 清理失败不改变“已应用”的结论，下次仍会识别为无需应用 */
+              }
+            }
+          } else if (WRITE) {
+            // 旧版/无元数据/基线不匹配的暂存被拒绝时必须保留，并让写入模式返回非零，部署脚本才不会误判成功。
+            process.exitCode = 1;
+          }
+          continue;
+        }
         // 替换前按 saveConfig 同一套物理目标隔离检查复核所有其它 profile（含目录别名/符号链接），
         // 与其它 profile 共享实时或暂存目标时拒绝应用并保留 .pending。
         try {

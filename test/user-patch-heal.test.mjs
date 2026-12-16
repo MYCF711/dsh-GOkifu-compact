@@ -538,3 +538,58 @@ tests["H-20 锁枚举/读取失败返回 lock-read-error 且不删文件、不�
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };
+
+tests["H-21 取得 claim 后才发生枚举失败：清理自身 claim、保留已有 claim、不写盘并报 lock-read-error"] = (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-readerr-after-"));
+  try {
+    const home = nodePath.join(root, "home");
+    const profileDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(profileDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const oldTs = Date.now() - 1000;
+    const existing = nodePath.join(home, `${prefix}${process.pid}-${oldTs}-beef4`);
+    nodeFs.writeFileSync(existing, `${process.pid}:${oldTs}:beef4`, "utf8");
+    const initial = new Set(nodeFs.readdirSync(home).filter((name) => name.startsWith(prefix)));
+
+    const originalReaddir = nodeFs.readdirSync;
+    let calls = 0;
+    let sawOwnClaim = false;
+    let injectedFaithful = false;
+    nodeFs.readdirSync = function injectedReaddir(dirPath, ...args) {
+      if (String(dirPath) === home) {
+        const entries = originalReaddir.call(this, dirPath, ...args);
+        calls += 1;
+        if (calls >= 2) {
+          const own = entries.filter((name) => name.startsWith(prefix) && !initial.has(name));
+          if (own.length > 0) sawOwnClaim = true;
+          if (own.length > 0 && !injectedFaithful) {
+            injectedFaithful = true;
+            const error = new Error("injected-readdir-EACCES-after-claim");
+            error.code = "EACCES";
+            throw error;
+          }
+        }
+        return entries;
+      }
+      return originalReaddir.call(this, dirPath, ...args);
+    };
+    let failed;
+    try {
+      failed = healHomePatch({ home, profile: "desktop", now: 815 });
+    } finally {
+      nodeFs.readdirSync = originalReaddir;
+    }
+    t.eq(sawOwnClaim, true, "失败注入必须发生在本次 claim 已落盘之后");
+    t.eq(injectedFaithful, true, "第二次枚举确实注入失败");
+    t.eq(failed.wrote, false, "取得 claim 后枚举失败不能进入写入");
+    t.eq(failed.reason, "lock-read-error", `明确报告枚举失败：${JSON.stringify(failed)}`);
+    t.includes(failed.detail ?? "", "无法枚举锁目录", "说明失败阶段");
+    t.eq(nodeFs.existsSync(existing), true, "已有 claim 必须保留");
+    t.eq(nodeFs.readdirSync(home).filter((name) => name.startsWith(prefix)).length, 1, "本次创建的 claim 已清理，只保留原 claim");
+    t.eq(nodeFs.existsSync(homePatch), false, "失败不得写 home patch");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};

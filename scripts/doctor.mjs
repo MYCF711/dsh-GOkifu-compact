@@ -76,10 +76,13 @@ const add = (name, status, detail) => checks.push({ name, status, detail });
    之前 C94 / C96 / C95 各自 JSON.parse(profile/package.json)、各自 readFileSync(cordis.patch.yml)，
    同一个 profile 读 4 次清单、同一批 patch 读 2 次；读取语义还和 UI 不一致（根对象/坏 JSON）。 */
 const profileBundlesCache = new Map();
-function bundlesOfProfile(profileDir) {
+function profileBundlesStateOf(profileDir) {
   const key = String(profileDir);
   if (!profileBundlesCache.has(key)) profileBundlesCache.set(key, readProfileBundlesState(key));
-  return profileBundlesCache.get(key).bundles;
+  return profileBundlesCache.get(key);
+}
+function bundlesOfProfile(profileDir) {
+  return profileBundlesStateOf(profileDir).bundles;
 }
 const patchTextCache = new Map();
 function cachedPatchText(file) {
@@ -992,24 +995,41 @@ mark('节点文档一致');
     native.push({ id: source.id, label, expectedText: buildOverrideRow(source)?.text?.trim() ?? null });
   }
   const c94Incomplete = c94Errors.length > 0 ? `检查未完成：${[...new Set(c94Errors)].slice(0, 3).join(" / ")}` : "";
-  const overridden = native.filter(
-    (entry) => entry.expectedText !== null && (effectiveEngineBlocks.get(entry.id) ?? []).includes(entry.expectedText),
+  // C733（Round18 A5）：接管与否只看**最终生效 patch** 里该 id 是否是棋谱引擎，
+  // 不再要求覆盖文本与源块逐字一致（源 preset 升级/手工加一行注释都会让文本漂移，
+  // 但引擎仍是我们的，误报成「未接管」会误导排障）。文本漂移单独列为 warn 提醒重新生成覆盖。
+  const takenBlocks = (entry) => {
+    const blocks = effectiveEngineBlocks.get(entry.id) ?? [];
+    return blocks.length > 0;
+  };
+  const overridden = native.filter((entry) => takenBlocks(entry));
+  const drifted = overridden.filter(
+    (entry) => entry.expectedText === null || !(effectiveEngineBlocks.get(entry.id) ?? []).includes(entry.expectedText),
   );
   const overriddenSet = new Set(overridden);
   const foreign = native.filter((entry) => !overriddenSet.has(entry)).map((entry) => entry.label);
+  const driftNote = drifted.length > 0
+    ? `；${drifted.length} 个已被棋谱引擎接管但覆盖文本与当前源块不一致（源 preset 可能已更新或手工改过，建议重新生成机器级覆盖）：${drifted.map((entry) => entry.label).join(" · ")}`
+    : "";
   if (c94Errors.length > 0) {
     const found = foreign.length > 0
-      ? `已发现 ${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）`
-      : (scanned === 0 ? "已扫部分未采集到第三方 bundle patch" : `已扫 ${scanned} 个第三方 bundle patch，未发现问题`);
+      ? `已发现 ${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）${driftNote}`
+      : (scanned === 0 ? "已扫部分未采集到第三方 bundle patch" : `已扫 ${scanned} 个第三方 bundle patch，未发现问题${overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎` : ""}${driftNote}`);
     add("第三方 preset 的压缩后端（C94）", "warn", `${c94Incomplete}；${found}`);
   } else if (scanned === 0) {
     add("第三方 preset 的压缩后端（C94）", "ok", "未采集（profile 里没有其它带 bundle patch 的插件）");
   } else if (foreign.length > 0) {
-    const taken = overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
+    const taken = overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）${driftNote}` : "";
     add(
       "第三方 preset 的压缩后端（C94）",
       "warn",
       `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）${taken}`,
+    );
+  } else if (drifted.length > 0) {
+    add(
+      "第三方 preset 的压缩后端（C94）",
+      "warn",
+      `扫了 ${scanned} 个第三方 bundle patch，所有原生压缩 preset 都已由机器级 patch 接管为棋谱引擎，没有未接管项${driftNote}`,
     );
   } else {
     const taken = overridden.length > 0 ? `，其中 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
@@ -1025,6 +1045,7 @@ mark('节点文档一致');
 {
   const profilesRoot = nodePath.join(home, "profiles");
   const hits = [];
+  const mountIssues = [];
   const readErrors = [];
   const COMPETING = [
     { match: /(^|[/@])billion-context$/i, label: "billion-context" },
@@ -1052,7 +1073,20 @@ mark('节点文档一致');
         continue;
       }
       // 只有同一 profile 同时启用了 GOkifu 与竞争包才存在“叠加接管”；仅装 nano/billion 的 profile 不报。
-      const hasGokifu = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name));
+      // C733（Round18 A9）：与 verify-install 的挂载通道判定对齐 ——
+      // bundle 自动注入或 profile 自己的 cordis.patch.yml 手工 `- id: gokifu-ui` 都算启用；
+      // 两条同时存在 = 双挂载（两个 host 半注册同一 /gokifu/api 前缀），单独告警。
+      const inBundle = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name));
+      let manualPatch = "";
+      try {
+        const patchFile = nodePath.join(profileDir, "cordis.patch.yml");
+        if (nodeFs.existsSync(patchFile)) manualPatch = nodeFs.readFileSync(patchFile, "utf8");
+      } catch (error) {
+        readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
+      }
+      const hasManualUiRow = /^\s*- id:\s*gokifu-ui\s*$/m.test(manualPatch);
+      const hasGokifu = inBundle || hasManualUiRow;
+      if (inBundle && hasManualUiRow) mountIssues.push(`${entry.name}（bundle 与手工 gokifu-ui 行并存 = 双挂载）`);
       if (!hasGokifu) continue;
       for (const name of state.bundles) {
         for (const known of COMPETING) {
@@ -1064,12 +1098,15 @@ mark('节点文档一致');
     }
   }
   const errorNote = readErrors.length > 0 ? `；检查失败 ${readErrors.length} 个 profile：${readErrors.slice(0, 3).join(" / ")}` : "";
+  const mountNote = mountIssues.length > 0 ? `；另有 UI 双挂载：${mountIssues.join(" / ")} —— bundle 与 profile 手工 gokifu-ui 行只能保留一种` : "";
   if (hits.length > 0) {
     add(
       "压缩后端共存（billion / nano）",
       "warn",
-      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md${errorNote}`,
+      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md${mountNote}${errorNote}`,
     );
+  } else if (mountIssues.length > 0) {
+    add("压缩后端共存（billion / nano）", "warn", `未发现同 profile 安装 billion-context / nano-context${mountNote}${errorNote}`);
   } else if (readErrors.length > 0) {
     add("压缩后端共存（billion / nano）", "warn", `无法完成压缩后端共存检查：${readErrors.slice(0, 3).join(" / ")}`);
   } else {
@@ -1083,9 +1120,11 @@ mark('第三方 preset');
    被替掉的那个插件等于静默禁用。若撞的是我们的 `gokifu-ui`，设置页/`/gokifu/api` 会消失。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
+  const profileManifest = profileBundlesStateOf(profileDir);
+  const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
-  for (const name of bundlesOfProfile(profileDir)) {
+  for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
     const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
     if (text === null) continue;
     scanned += 1;
@@ -1098,7 +1137,9 @@ mark('第三方 preset');
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
   const ours = conflicts.filter(([id]) => id === "gokifu-ui");
-  if (scanned === 0) {
+  if (manifestFailed) {
+    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
+  } else if (scanned === 0) {
     add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (ours.length > 0) {
     add(
@@ -1124,9 +1165,11 @@ mark('insert id');
    live 目前每个 preset 只有一个 owner；这条检查是为了将来出现第二个 owner 时能立刻看见。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
+  const profileManifest = profileBundlesStateOf(profileDir);
+  const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
-  for (const name of bundlesOfProfile(profileDir)) {
+  for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
     const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
     if (text === null) continue;
     scanned += 1;
@@ -1137,7 +1180,9 @@ mark('insert id');
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
-  if (scanned === 0) {
+  if (manifestFailed) {
+    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
+  } else if (scanned === 0) {
     add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (conflicts.length > 0) {
     add(

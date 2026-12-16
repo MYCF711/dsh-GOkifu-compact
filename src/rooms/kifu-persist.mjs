@@ -134,6 +134,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const needsFullRewrite = new WeakSet();
   /** 明确截断/毒帧被隔离而丢过历史的图：缺失记录真正恢复前不能因一次基线替换清掉 incomplete。 */
   const historyTruncatedGraphs = new WeakSet();
+  /** 已请求在下一份修复基线成功提交后删除历史不完整标记的图。 */
+  const pendingHistoryMarkerClear = new WeakSet();
   /**
    * 恢复门控按**图对象**绑定（而不是会话 ID）：同一会话可能被 load 出多个图对象，
    * 另一个对象成功读到 delta 不能解除仍缺增量的旧图的提交保护。
@@ -289,15 +291,23 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         try {
           const { frames, badTail, staleBase } = decodeDeltaFrames(dtext, base);
           for (const f of frames) applyDelta(graph, f);
+          let markError = null;
           if (badTail) {
             truncatedFrames = 1;
             historyTruncated = true;
-            // 截断前先持久化“历史不完整”：重启读到干净前缀时仍须保留可能尚在磁盘上的节点文档。
-            markHistoryIncomplete(p);
-            // 截到最后一个好帧（防止后续追加接在半帧后面）
-            const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
-            port.writeFileSync(p.deltaFile, good, "utf8");
-            warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
+            // 截断前先持久化“历史不完整”。标记写失败时保留基线与原 delta，不执行破坏性截断。
+            try { markHistoryIncomplete(p); } catch (error) { markError = String(error?.message ?? error); }
+            if (markError !== null) {
+              graphUnreadable = true;
+              graphUnreadableReason = `历史不完整标记写入失败（保留原 delta）：${markError}`;
+              deltaDropped = graphUnreadableReason;
+              warn(`chess-context: delta 尾部有坏帧，但${graphUnreadableReason}，本次只加载好前缀并禁止破坏性清理`);
+            } else {
+              // 截到最后一个好帧（防止后续追加接在半帧后面）
+              const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
+              port.writeFileSync(p.deltaFile, good, "utf8");
+              warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
+            }
           } else if (staleBase) {
             // 基线已重写留下的旧帧不是坏帧、也不代表历史缺失（重命名成功但清理 delta 失败时会见到）：
             // 只丢弃旧基线帧并保留下当前基线的好帧，不标 incomplete/historyTruncated，
@@ -307,8 +317,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             port.writeFileSync(p.deltaFile, keep, "utf8");
             warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
           }
-          graphUnreadable = false;
-          graphUnreadableReason = null;
+          if (markError === null) {
+            graphUnreadable = false;
+            graphUnreadableReason = null;
+          }
         } catch (deltaError) {
           // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
           // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
@@ -318,17 +330,25 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           //   并让下一次 flush 从空 delta 重新累积。
           truncatedFrames = 1;
           deltaDropped = String(deltaError?.message ?? deltaError);
-          markHistoryIncomplete(p);
-          const rotated = quarantineBadDelta(p);
-          if (rotated.ok) {
+          let markError = null;
+          try { markHistoryIncomplete(p); } catch (error) { markError = String(error?.message ?? error); }
+          if (markError !== null) {
             historyTruncated = true;
-            graphUnreadable = false;
-            graphUnreadableReason = null;
-            warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(rotated.badPath)}，之后从空 delta 重新累积`);
-          } else {
             graphUnreadable = true;
-            graphUnreadableReason = `delta 不可用且无法隔离：${deltaDropped}`;
-            warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${rotated.error}`);
+            graphUnreadableReason = `delta 不可用（${deltaDropped}），且历史不完整标记写入失败（保留原 delta）：${markError}`;
+            warn(`chess-context: ${graphUnreadableReason}`);
+          } else {
+            const rotated = quarantineBadDelta(p);
+            if (rotated.ok) {
+              historyTruncated = true;
+              graphUnreadable = false;
+              graphUnreadableReason = null;
+              warn(`chess-context: delta 不可用（${deltaDropped}），原文件已挪到 ${nodePath.basename(rotated.badPath)}，之后从空 delta 重新累积`);
+            } else {
+              graphUnreadable = true;
+              graphUnreadableReason = `delta 不可用且无法隔离：${deltaDropped}`;
+              warn(`chess-context: delta 不可用（${deltaDropped}），且挪走失败：${rotated.error}`);
+            }
           }
         }
       }
@@ -495,6 +515,12 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         replayError = error;
       }
       if (replayError !== null) {
+        // 隔离坏 delta 前必须先持久化历史不完整标记；标记写不了就保留原 delta，不做破坏性移动。
+        try {
+          markHistoryIncomplete(p);
+        } catch (error) {
+          return { ok: false, error: `delta 无法重放，且历史不完整标记写入失败（保留原 delta）：${String(error?.message ?? error)}` };
+        }
         // 可读但无法解码/重放：这是坏 delta，不是短暂读取失败。等隔离条件恢复后轮转坏文件，
         // 以基线（无 delta）继续合并本地改动；缺少的历史记录仍保持 incomplete。
         const rotated = quarantineBadDelta(p);
@@ -510,6 +536,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       try {
         for (const frame of frames) applyDelta(disk, frame);
       } catch (error) {
+        try {
+          markHistoryIncomplete(p);
+        } catch (markError) {
+          return { ok: false, error: `delta 重放失败，且历史不完整标记写入失败（保留原 delta）：${String(markError?.message ?? markError)}` };
+        }
         const rotated = quarantineBadDelta(p);
         if (!rotated.ok) {
           return { ok: false, error: `delta 重放失败且隔离失败：${String(error?.message ?? error)}；${rotated.error}` };
@@ -517,6 +548,14 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         incomplete = true;
         disk = fromJSON(baseText);
         warn(`chess-context: delta 重放失败（${String(error?.message ?? error)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
+      }
+      if (incomplete) {
+        // badTail 尚未移动原文件，但仍会在后续全量提交时清空 delta；标记必须成功后才能继续。
+        try {
+          markHistoryIncomplete(p);
+        } catch (error) {
+          return { ok: false, error: `delta 只读到不完整前缀，且历史不完整标记写入失败：${String(error?.message ?? error)}` };
+        }
       }
       const local = fromJSON(toJSON(graph));
       const gst = recoveryState(graph);
@@ -818,7 +857,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     if (recovery.incomplete === true) {
       historyTruncatedGraphs.add(graph);
       incompleteGraphs.add(graph);
-      try { markHistoryIncomplete(p); } catch { /* 标记失败仍保留当前图保护 */ }
     } else if (!historyTruncatedGraphs.has(graph)) {
       incompleteGraphs.delete(graph);
     }
@@ -851,7 +889,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (recovery.incomplete === true) {
         historyTruncatedGraphs.add(graph);
         incompleteGraphs.add(graph);
-        try { markHistoryIncomplete(p); } catch { /* 标记失败仍保留当前图保护 */ }
       } else if (!historyTruncatedGraphs.has(graph)) {
         incompleteGraphs.delete(graph);
       }
@@ -875,12 +912,27 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       clearUnreadable(key, graph);
+      let keepFullRewrite = false;
+      // 历史不完整标记只能在包含完整历史的修复基线已经替换成功后才删除并解除清理保护；
+      // 删除失败时保留标记/保护，下一次 flush 继续全量重写后重试。
+      if (pendingHistoryMarkerClear.has(graph)) {
+        try {
+          port.rmSync(p.historyIncompleteFile, { force: true });
+          pendingHistoryMarkerClear.delete(graph);
+          historyTruncatedGraphs.delete(graph);
+          incompleteGraphs.delete(graph);
+        } catch (error) {
+          needsFullRewrite.add(graph);
+          keepFullRewrite = true;
+          warn(`chess-context: 历史不完整标记删除失败，继续保留清理保护：${String(error?.message ?? error)}`);
+        }
+      }
       // 基线替换只清掉“这一次提交已覆盖”的临时不完整；截断历史缺的记录并没有被补回来。
       if (!historyTruncatedGraphs.has(graph)) incompleteGraphs.delete(graph);
       step("rename");
       port.writeFileSync(p.deltaFile, "", "utf8");
       deltaCleared = true;
-      needsFullRewrite.delete(graph);
+      if (!keepFullRewrite) needsFullRewrite.delete(graph);
       step("delta");
       wroteBaseline = true;
     };
@@ -1013,13 +1065,14 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     return (nodesPendingMd.get(key)?.size ?? 0) > 0;
   }
 
-  /** 仅在实际恢复完整历史后由引擎调用：解除历史截断保护并删除持久化标记。 */
+  /** 仅在实际恢复完整历史后由引擎调用：安排下一次修复基线提交成功后删除持久化标记并解除保护。 */
   function clearHistoryTruncated(id, graph) {
     const key = String(id ?? "session");
     if (graph !== undefined && graph !== null) {
-      historyTruncatedGraphs.delete(graph);
-      incompleteGraphs.delete(graph);
+      // 不能在基线替换前提前解除 protection，否则本轮的 tree 清理会删掉尚未恢复到基线的旧节点文档。
+      pendingHistoryMarkerClear.add(graph);
       needsFullRewrite.add(graph);
+      return;
     }
     clearHistoryIncompleteMarker(key);
   }

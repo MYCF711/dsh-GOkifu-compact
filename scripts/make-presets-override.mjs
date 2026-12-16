@@ -411,6 +411,36 @@ export function findUnresolvableSpecifiers(asar, text) {
 
 /* ───────────────────────── 主流程 ───────────────────────── */
 
+/**
+ * 从 asar 读取官方 preset 并生成完整 bundle patch（CLI 与测试共用这一条真实生成路径）。
+ * @param {{readFile:(p:string)=>string|null}} asar openAsar 返回值或同形夹具
+ * @param {{presetNames?:string[], presetDir?:string}} [options]
+ * @returns {{patch:string, entries:{id:string,configBlock:string}[], officialTexts:string[], problems:string[], unresolvable:string[]}}
+ */
+export function generateBundlePatch(asar, options = {}) {
+  const presetNames = Array.isArray(options.presetNames) ? options.presetNames : PRESET_NAMES;
+  const presetDir = typeof options.presetDir === "string" ? options.presetDir : ASAR_PRESET_DIR;
+  const officialTexts = [];
+  const entries = [];
+  for (const name of presetNames) {
+    const file = `${presetDir}/${name}.patch.yml`;
+    const text = asar.readFile(file);
+    if (!text) throw new Error(`asar 里读不到 ${file}`);
+    officialTexts.push(text);
+    let configBlock;
+    try {
+      configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
+    } catch (error) {
+      throw new Error(`处理 preset-${name} 失败：${String(error?.message ?? error)}`);
+    }
+    entries.push({ id: `preset-${name}`, configBlock });
+  }
+  const patch = buildPatch(entries);
+  const problems = validateBundlePatch(patch, officialTexts);
+  const unresolvable = findUnresolvableSpecifiers(asar, patch);
+  return { patch, entries, officialTexts, problems, unresolvable };
+}
+
 function main() {
   const args = process.argv.slice(2);
   const write = args.includes("--write");
@@ -431,31 +461,15 @@ function main() {
     return;
   }
 
-  const officialTexts = [];
-  const entries = [];
-  for (const name of PRESET_NAMES) {
-    const file = `${ASAR_PRESET_DIR}/${name}.patch.yml`;
-    const text = asar.readFile(file);
-    if (!text) {
-      console.error(`✗ asar 里读不到 ${file}`);
-      process.exitCode = 2;
-      return;
-    }
-    officialTexts.push(text);
-    let configBlock;
-    try {
-      configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
-    } catch (error) {
-      console.error(`✗ 处理 preset-${name} 失败：${String(error?.message ?? error)}`);
-      process.exitCode = 1;
-      return;
-    }
-    entries.push({ id: `preset-${name}`, configBlock });
+  let generated;
+  try {
+    generated = generateBundlePatch(asar);
+  } catch (error) {
+    console.error(`✗ ${String(error?.message ?? error)}`);
+    process.exitCode = 1;
+    return;
   }
-
-  const patch = buildPatch(entries);
-  const problems = validateBundlePatch(patch, officialTexts);
-  const unresolvable = findUnresolvableSpecifiers(asar, patch);
+  const { patch, entries, officialTexts, problems, unresolvable } = generated;
 
   console.log(`宿主 asar：${ASAR}`);
   for (let i = 0; i < entries.length; i += 1) {

@@ -152,10 +152,17 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
     const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
     if (!Array.isArray(declared) || !declared.every((item) => typeof item === "string")) return { files: [] };
     const files = [];
+    const seenReal = new Set();
     for (const rel of declared) {
       const patch = nodePath.join(pkgDir, rel);
       try {
-        if (nodeFs.statSync(patch).isFile()) files.push(patch);
+        if (!nodeFs.statSync(patch).isFile()) continue;
+        // C733（Round18 A1）：不同声明路径可能经符号链接指向同一物理 patch；按 realpath 去重，
+        // 避免同一文件被改两次、或回滚时第二次覆盖掉第一次已恢复的状态。返回物理路径确保写入一致。
+        const real = nodeFs.realpathSync(patch);
+        if (seenReal.has(real)) continue;
+        seenReal.add(real);
+        files.push(real);
       } catch {
         /* 缺失项跳过（发现函数不抛） */
       }

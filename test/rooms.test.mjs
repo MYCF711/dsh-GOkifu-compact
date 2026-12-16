@@ -307,9 +307,17 @@ export function roomDependencyViolations(roomFile) {
 export function specifiersOf(text) {
   const out = [];
   // import ... from "spec" / export ... from "spec"
-  // 静态 import/export 可跨行（命名列表换行）；[^;]*? 跨行但不吞分号。
-  // 负向前瞻排除动态 import(...) 与裸 import "x"（裸导入由 bareRe 收）。
-  const fromRe = /(?:^|\n)\s*(?:import|export)\s+(?![(\["'])[^;]*?\bfrom\s*["']([^"']+)["']/g;
+  // 静态 import/export 可跨行（命名列表换行），但只匹配真实的声明形态：
+  // 默认/命名/命名空间子句都限制在标识符、逗号、花括号与 `as` 之中，
+  // 不再用 `[^;]*?` 横跨引号/字符串，避免把 `" from '../scripts/x'"` 这种字符串例句当依赖。
+  const ident = String.raw`[A-Za-z_$][\w$]*`;
+  const ws = String.raw`[ \t\r\n]*`;
+  const named = String.raw`\{[^};]*\}`;
+  const clause = String.raw`(?:(?:${ident}${ws},?${ws})?${named}|${ident}|\*${ws}(?:as${ws}${ident})?)`;
+  const fromRe = new RegExp(
+    String.raw`(?:^|\n)[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
+    "g",
+  );
   // import "spec"
   const bareRe = /(?:^|\n)\s*import\s*["']([^"']+)["']/g;
   // require("spec") / await import("spec")
@@ -507,6 +515,7 @@ export const tests = {
       ['import a from "../src/graph.mjs";', false],
       ['import b from "./rooms/preset-format.mjs";', false],
       ['import c from "../test/graph-fixtures.mjs";', false],
+      ['const s =\n  " from \'../scripts/install.mjs\'";', false],
     ];
     for (const [text, expect] of cases) {
       const found = specifiersOf(text).some(isReverseDependency);

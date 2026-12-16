@@ -568,8 +568,23 @@ export function observeEvent(g, event, state) {
       // 记录真实发生的步骤结束事件：即便本步只有历史工具调用、实时 keeper 没建出节点，
       // 恢复时也必须用它作为边界，不能用“有没有 agent 节点”来猜步骤是否结束。
       if (event.type === "step/end" && Number.isFinite(Number(event.seq))) {
-        state.lastStepEndEvent = event;
-        state.lastStepEndSeq = Number(event.seq);
+        const seq = Number(event.seq);
+        // C733（Round18 M6）：历史待补期间，cutoff 之后**首个** step/end 才是历史未结束步骤的
+        // 真实收口边界；后续 step/end 属于之后的新步骤，不能覆盖它，否则补账会把旧工具边
+        // 错挂到更晚的步骤节点。待补完成后恢复为记录最新边界。
+        const pendingCutoff = state.rehydratePending === true ? Number(state.rehydrateCutoff) : Number.NaN;
+        if (Number.isFinite(pendingCutoff)) {
+          if (seq >= pendingCutoff) {
+            const keptSeq = Number(state.lastStepEndEvent?.seq);
+            if (!state.lastStepEndEvent || !Number.isFinite(keptSeq) || keptSeq < pendingCutoff) {
+              state.lastStepEndEvent = event;
+              state.lastStepEndSeq = seq;
+            }
+          }
+        } else {
+          state.lastStepEndEvent = event;
+          state.lastStepEndSeq = seq;
+        }
       }
       // 关闭步骤时，仍未结算的边标成 unverified（不是 success）
       let changed = false;

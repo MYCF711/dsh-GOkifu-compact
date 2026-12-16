@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
 | C732 | CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布 |
 | C731 | CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接 |
 | C730 | CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-clos… |
@@ -660,6 +661,16 @@
 # 更新记录
 
 ## 未发布
+
+### C733 · CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化
+
+逐项处理 fork PR #2 第十八轮全量审查（review `6381201976`，commit `87de0d6`；1 Architecture Major / 18 行内 Major / 4 Nitpick 及附加意见），并新增 `test/coderabbit-r18-fixes.test.mjs` 9 条回归：
+
+- **引擎与恢复**：组合校验失败且仍为 pending 缓存时清掉 `offlinePresetRegistry` 失败缓存；`historyOrphans` 同一次恢复候选日志只读取/解析一次，结果收集后按 seq/callId 匹配并保留会话身份校验；回放交接把 `lastAssistantText/lastStepSeq` 复制到实时状态；keeper 在 `rehydratePending` 期间只记录 cutoff 后首个 `step/end` 作为边界，待补完成后恢复跟随最新边界。
+- **YAML/preset 解析**：第三方块提取按最近缩进祖先识别任意层 `insert:` 直接子项（含六格子项），直接字段与部分更新合并按短横后真实键列定位并支持引号 `id/config` 键；块标量正文里的 `&`/`*` 不当作真实锚点定义，新增共享 `hasExternalAnchorReference` 并让用户层自愈跳过引用外部锚点的块；多行单/双引号 `name` 完整迁移，`replaceEngineBlockRaw` 从原文保留 CRLF/空行及 `rewritten` 已带尾换行时仍存在的分隔换行。
+- **面板暂存与面板 API**：新增 `inspectPendingPreset` 区分 active/none/already-same/legacy/invalid-meta/live-changed/live-missing，非 active 时编辑基线回落实时正文；保存需显式 `pendingRecovery:"reload-live"` 才丢弃旧暂存并从最新实时文件重算，记录 `discardedPending` 与真实 `backupText`；多 preset 保存先全部写临时文件再发布，任一步失败按 `published` 快照逆序回滚正文/meta/新备份，清理旧暂存也在事务内；`/save` 与 `client.js` 透传错误码/可重载标志并在保存前提示完全关闭 DSH，CMD 遇 `%` 路径返回不支持并提示改用 PowerShell。
+- **持久化与 doctor/CLI**：坏尾、delta 解码错误和历史恢复时若「历史缺失标记」写失败，保留有效基线与原 delta、设内存保护并如实报告，不截断/隔离；清标记改为 `pendingHistoryMarkerClear`，仅基线 rename 成功后删除，失败保留保护并继续整图重写；doctor 按最终生效 patch 判定棋谱接管、保留 profile 不完整状态并让 C95/C96 清单失败报「检查未完成」、支持 profile 手工 `gokifu-ui` 与共存双挂载告警；生成器抽出 `generateBundlePatch` 供 CLI/测试共用；`apply-pending-preset` 已应用暂存返回 `alreadyApplied` 并清理，其他拒绝保留 pending 且非零退出。
+**全量测试：2759 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C732 · CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布
 

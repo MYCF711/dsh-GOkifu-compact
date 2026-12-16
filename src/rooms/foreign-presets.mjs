@@ -32,8 +32,8 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 
-import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, findCompactionPluginMembers, isBlockScalarPropertyLine } from "./yaml-block-scalar.mjs";
-export { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent };
+import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, findCompactionPluginMembers, hasExternalAnchorReference } from "./yaml-block-scalar.mjs";
+export { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent, hasExternalAnchorReference };
 
 /** 我们自己，永不扫描（否则会把自己的四个 preset 当成「第三方」）。 */
 const SELF_PACKAGE = "dsh-gokifu-compact";
@@ -107,11 +107,11 @@ function parseYamlScalarRest(rawRest) {
 
 /** 若该行是 `- id: preset-*` 条目行，按 YAML 标量语义返回 id（忽略引号与行尾注释）。 */
 function parsePresetEntryLine(line) {
-  const m = /^(\s{0,4})-\s+(?:id|'id'|"id")\s*:(.*)$/.exec(String(line ?? ""));
+  const m = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:(.*)$/.exec(String(line ?? ""));
   if (m === null) return null;
-  const rawId = parseYamlScalarRest(m[2]);
+  const rawId = parseYamlScalarRest(m[3]);
   if (rawId === null || !/^preset-[A-Za-z0-9._-]+$/.test(rawId)) return null;
-  return { indent: m[1].length, id: rawId };
+  return { indent: m[1].length, keyIndent: m[1].length + m[2].length, id: rawId };
 }
 
 export function extractPresetBlocks(text) {
@@ -121,8 +121,10 @@ export function extractPresetBlocks(text) {
   // comment/blank/scalar 正文都标记为 skip；它们既不触发新条目，也不结束当前块。
   const tracker = createBlockScalarTracker();
   const skip = lines.map((line) => tracker.skipLine(line));
-  // 只接受真正属于补丁条目的 preset：顶层序列条目（列 0）或顶层 `insert` 序列的直接子项。
-  // 普通插件 config 列表里缩进 4 格的 `- id: preset-example` 不是补丁预设，不能提升到机器层。
+  // 只接受真正属于补丁条目的 preset：顶层序列条目（列 0），或任意缩进下 `insert:` 序列的**直接子项**。
+  // C733（Round18 M4）：宿主 bundle 常见 `plugins:` 下的 `  - insert:`，其子项列是 6 格而不是 4 格；
+  // 所以不能写死“父行必须列 0/子项固定四格”，而要找当前项的最近缩进祖先判断它是否就是 insert 值。
+  // 普通插件 config 列表里缩进的 `- id: preset-example` 最近祖先仍是 config/plugins，仍不会被提升到机器层。
   const isAllowedEntry = (index, indent) => {
     if (indent === 0) return true;
     for (let j = index - 1; j >= 0; j -= 1) {
@@ -131,7 +133,6 @@ export function extractPresetBlocks(text) {
       if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
       const lead = trimStartLength(raw);
       if (lead >= indent) continue;
-      if (lead !== 0) return false;
       const content = raw.slice(lead).trim();
       return /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(content);
     }
@@ -158,20 +159,21 @@ export function extractPresetBlocks(text) {
         const raw = lines[k];
         if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
         if (trimStartLength(raw) >= indent) continue;
-        parentInsert = trimStartLength(raw) === 0 && /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(raw.trim());
+        parentInsert = /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(raw.trim());
         break;
       }
     }
-    out.push({ id: parsed.id, indent, inserted: parentInsert, lines: blockLines, text: blockLines.join(LF) });
+    out.push({ id: parsed.id, indent, keyIndent: parsed.keyIndent, inserted: parentInsert, lines: blockLines, text: blockLines.join(LF) });
     i = j - 1;
   }
   return out;
 }
 
 const NATIVE_COMPACTION_ID_RE = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
-const NATIVE_COMPACTION_NAME_RE = /^\s*(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)\s*(?:#.*)?$/;
-const ENGINE_COMPACTION_ID_RE = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
-const ENGINE_COMPACTION_NAME_RE = /^\s*(?:name|'name'|"name")\s*:\s*(?:'dsh-gokifu-compact\/engine'|"dsh-gokifu-compact\/engine"|dsh-gokifu-compact\/engine)\s*(?:#.*)?$/;
+const NATIVE_COMPACTION_ID_FIELD_RE = /^\s*(?:-\s+)?(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
+const ENGINE_COMPACTION_ID_FIELD_RE = /^\s*(?:-\s+)?(?:id|'id'|"id")\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+const ENGINE_COMPACTION_NAME_FIELD_RE = /^\s*(?:-\s+)?(?:name|'name'|"name")\s*:\s*(?:'dsh-gokifu-compact\/engine'|"dsh-gokifu-compact\/engine"|dsh-gokifu-compact\/engine)\s*(?:#.*)?$/;
+const NATIVE_COMPACTION_NAME_FIELD_RE = /^\s*(?:-\s+)?(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)\s*(?:#.*)?$/;
 
 /** 去重：两个带值字段的旧片段模式仍用原扫描（单测直接传成员片段）；结构化 preset 只认 plugins。 */
 function pluginMemberIndexes(lines) {
@@ -185,7 +187,7 @@ export function hasNativeCompaction(blockText) {
   const lines = splitLines(blockText);
   const scan = pluginMemberIndexes(lines);
   if (scan.structured) {
-    return scan.members.some((m) => NATIVE_COMPACTION_ID_RE.test(lines[m.idIndex] ?? ""));
+    return scan.members.some((m) => NATIVE_COMPACTION_ID_FIELD_RE.test(lines[m.idIndex] ?? ""));
   }
   const scalars = createBlockScalarTracker();
   for (let i = 0; i < lines.length; i += 1) {
@@ -204,8 +206,8 @@ export function hasEngineCompaction(blockText) {
     return scan.members.some(
       (m) =>
         m.nameIndex !== null &&
-        ENGINE_COMPACTION_ID_RE.test(lines[m.idIndex] ?? "") &&
-        ENGINE_COMPACTION_NAME_RE.test(lines[m.nameIndex] ?? ""),
+        ENGINE_COMPACTION_ID_FIELD_RE.test(lines[m.idIndex] ?? "") &&
+        ENGINE_COMPACTION_NAME_FIELD_RE.test(lines[m.nameIndex] ?? ""),
     );
   }
   const scalars = createBlockScalarTracker();
@@ -242,23 +244,32 @@ export function swapCompactionWithReport(blockText) {
   const scan = pluginMemberIndexes(lines);
   const unreplaced = [];
   let swapped = false;
-  const trySwapPair = (i, j, requireAdjacent) => {
-    if (requireAdjacent && j !== i + 1) return false;
-    const idLine = /^(\s*-\s+)(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[i]);
-    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(lines[j]);
+  const idFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
+  const nameFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:name|'name'|"name")[ \t]*:[ \t]*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
+  const trySwapPair = (idIndex, nameIndex, requireAdjacent) => {
+    if (requireAdjacent && idIndex !== nameIndex - 1) return false;
+    const idLine = idFieldRe.exec(lines[idIndex]);
+    const nameLine = nameFieldRe.exec(lines[nameIndex]);
     if (idLine === null || nameLine === null) return false;
+    // 键列必须一致：首键可在 `- ` 后，后续键在等宽缩进处。id/name 谁先出现都成立。
     if (nameLine[1].length !== idLine[1].length) return false;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
-    lines[i] = `${idLine[1]}id: gokifu-compact${idComment}`;
-    lines[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
+    lines[idIndex] = `${idLine[1]}id: gokifu-compact${idComment}`;
+    lines[nameIndex] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     return true;
   };
   if (scan.structured) {
     for (const member of scan.members) {
-      if (!NATIVE_COMPACTION_ID_RE.test(lines[member.idIndex] ?? "")) continue;
-      const ok = member.nameIndex !== null && trySwapPair(member.idIndex, member.nameIndex, false);
-      if (!ok) { unreplaced.push((lines[member.idIndex] ?? "").trim()); continue; }
+      if (!NATIVE_COMPACTION_ID_FIELD_RE.test(lines[member.idIndex] ?? "")) continue;
+      if (member.nameIndex === null) {
+        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 缺少 name 字段）`);
+        continue;
+      }
+      if (!trySwapPair(member.idIndex, member.nameIndex, false)) {
+        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 的 name 不匹配或字段列不一致）`);
+        continue;
+      }
       swapped = true;
     }
     if (unreplaced.length > 0) return { text: null, unreplaced };
@@ -296,7 +307,7 @@ export function dedentLines(blockText, n) {
  * 把一个源块变成可以直接写进 home 层的**顶层** preset 行。
  * @returns {{id:string, text:string} | null} 没有原生压缩后端（无需接管）时返回 null
  */
-/** 去掉一行里的 YAML 行尾注释（引号内的 # 与转义字符不算注释）。 */
+/** 去掉一行里的 YAML 行尾注释（引号内的 # 不算注释）；供 disabled 值解析复用。 */
 function stripYamlComment(line) {
   let quote = null;
   for (let i = 0; i < line.length; i += 1) {
@@ -311,65 +322,10 @@ function stripYamlComment(line) {
       else if (ch === "'") quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
   }
   return line;
-}
-
-/**
- * 块内是否引用了块外定义的 YAML 别名（`*anchor`）。独立复制单块到机器级 patch 时，
- * 外部 `&anchor` 不会一起迁移；Psych 会以 AnchorNotDefined 拒绝整份文件。
- */
-export function hasExternalAnchorReference(blockText) {
-  const lines = splitLines(blockText);
-  const tracker = createBlockScalarTracker();
-  const anchors = new Set();
-  const scanTokens = (clean, allowAlias) => {
-    let quote = null;
-    for (let i = 0; i < clean.length; i += 1) {
-      const ch = clean[i];
-      if (quote === '"') {
-        if (ch === "\\") i += 1;
-        else if (ch === '"') quote = null;
-        continue;
-      }
-      if (quote === "'") {
-        if (ch === "'" && clean[i + 1] === "'") i += 1;
-        else if (ch === "'") quote = null;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        continue;
-      }
-      if (ch !== "&" && ch !== "*") continue;
-      const before = i === 0 ? "" : clean[i - 1];
-      if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
-      const m = /^[^\s\[\]{},]+/.exec(clean.slice(i + 1));
-      if (m === null) continue;
-      if (ch === "&") {
-        anchors.add(m[0]);
-      } else if (allowAlias && !anchors.has(m[0])) {
-        // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
-        return true;
-      }
-      i += m[0].length;
-    }
-    return false;
-  };
-  for (const line of lines) {
-    if (tracker.skipLine(line)) {
-      // 块标量正文不扫；但 `suffix: &prompt |` 这类头行上的节点属性定义仍是本块本地锚点。
-      if (isBlockScalarPropertyLine(line) && scanTokens(stripYamlComment(line), false)) return true;
-      continue;
-    }
-    if (scanTokens(stripYamlComment(line), true)) return true;
-  }
-  return false;
 }
 
 /** 解析映射行开头的直接键（支持裸键、单引号成对转义、双引号转义）。 */
@@ -384,12 +340,12 @@ function directMappingEntry(content) {
 }
 
 /** 块内直接字段（相对 id 行的映射缩进）是否存在 config:；嵌套内容与块标量正文不算。 */
-export function hasDirectConfigField(blockText, idIndent = 0) {
+export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idIndent + 2) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
   const skip = lines.map((line) => scalars.skipLine(line));
   const contentLines = lines.slice(1);
-  const fieldIndent = idIndent + 2;
+  const fieldIndent = keyIndent;
   for (let i = 0; i < contentLines.length; i += 1) {
     const raw = contentLines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
@@ -401,12 +357,12 @@ export function hasDirectConfigField(blockText, idIndent = 0) {
   return false;
 }
 
-function directDisabledValue(blockText, idIndent = 0) {
+function directDisabledValue(blockText, idIndent = 0, keyIndent = idIndent + 2) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
   const skip = lines.map((line) => scalars.skipLine(line));
   const contentLines = lines.slice(1);
-  const fieldIndent = idIndent + 2;
+  const fieldIndent = keyIndent;
   let disabled = null;
   for (let i = 0; i < contentLines.length; i += 1) {
     const raw = contentLines[i];
@@ -425,8 +381,8 @@ function directDisabledValue(blockText, idIndent = 0) {
   return disabled;
 }
 
-function hasDirectDisabledTrue(blockText, idIndent = 0) {
-  return directDisabledValue(blockText, idIndent) === true;
+function hasDirectDisabledTrue(blockText, idIndent = 0, keyIndent = idIndent + 2) {
+  return directDisabledValue(blockText, idIndent, keyIndent) === true;
 }
 
 /** 把后续同 ID 部分更新里的直接字段合并进原生块；只动源块自己的直接字段层。 */
@@ -469,17 +425,18 @@ function directFieldNodes(lines, fieldIndent) {
   return nodes;
 }
 
-function mergePartialDirectFields(blockText, idIndent, updates) {
+function mergePartialDirectFields(blockText, idIndent, updates, keyIndent = idIndent + 2) {
   let lines = splitLines(blockText);
-  const fieldIndent = idIndent + 2;
+  const fieldIndent = keyIndent;
   for (const update of updates) {
     const ulines = splitLines(update.text);
-    const unodes = directFieldNodes(ulines, update.indent + 2);
+    const updateFieldIndent = update.keyIndent ?? update.indent + 2;
+    const unodes = directFieldNodes(ulines, updateFieldIndent);
     for (const [key, span] of unodes) {
       const adjusted = [];
       for (let k = span.start; k < span.end; k += 1) {
         const raw = ulines[k];
-        adjusted.push(raw === "" ? "" : " ".repeat(idIndent) + raw.slice(update.indent));
+        adjusted.push(raw === "" ? "" : " ".repeat(fieldIndent) + raw.slice(updateFieldIndent));
       }
       const nodes = directFieldNodes(lines, fieldIndent);
       const target = nodes.get(key);
@@ -535,6 +492,7 @@ export function listBundlePatchFiles(pkgDir, onError = null) {
     note(`${manifestPath} 的 dsh.bundle.patch 必须是文件路径或路径数组`);
     return files;
   }
+  const seenPhysical = new Set();
   for (const rel of declared) {
     const patch = nodePath.join(dir, rel);
     try {
@@ -542,6 +500,15 @@ export function listBundlePatchFiles(pkgDir, onError = null) {
         note(`${patch} 不是文件`);
         continue;
       }
+      let physical = patch;
+      try {
+        physical = nodeFs.realpathSync(patch);
+      } catch {
+        /* stat 已通过；realpath 瞬时失败时退回规范化绝对路径 */
+      }
+      physical = nodePath.resolve(physical);
+      if (seenPhysical.has(physical)) continue;
+      seenPhysical.add(physical);
       files.push(patch);
     } catch (error) {
       note(`无法访问 ${patch}：${String(error?.message ?? error)}`);
@@ -590,15 +557,15 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
         const native = hasNativeCompaction(block.text);
-        const hasConfig = hasDirectConfigField(block.text, block.indent);
-        const disabledValue = directDisabledValue(block.text, block.indent);
+        const hasConfig = hasDirectConfigField(block.text, block.indent, block.keyIndent);
+        const disabledValue = directDisabledValue(block.text, block.indent, block.keyIndent);
         const disabledTrue = disabledValue === true;
         let source = null;
         if (native) {
-          source = { pkg: name, file, id: block.id, indent: block.indent, text: block.text };
+          source = { pkg: name, file, id: block.id, indent: block.indent, keyIndent: block.keyIndent, text: block.text };
           out.push(source);
         }
-        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue, disabledValue, text: block.text, indent: block.indent });
+        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue, disabledValue, text: block.text, indent: block.indent, keyIndent: block.keyIndent });
       }
     }
   };
@@ -702,7 +669,7 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
     if (configReplaced || (finalState === "candidate" && finalDisabled)) {
       seen.source.shadowedByLater = true;
     } else if (finalState === "candidate" && partialUpdates.length > 0) {
-      seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates);
+      seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates, seen.keyIndent);
     } else if (finalState === "native" && finalDisabled) {
       seen.source.shadowedByLater = true;
     }
@@ -727,8 +694,8 @@ export function scanForeignPresetSources(profileDir, options = {}) {
  */
 export function selectForeignPresets(spec, sources) {
   const list = (Array.isArray(sources) ? sources : []).filter((source) => source?.shadowedByLater !== true);
-  const raw = String(spec ?? "");
-  if (raw.trim() === "") return { selected: [], unknown: [], ambiguous: [] };
+  const raw = String(spec ?? "").trim();
+  if (raw === "") return { selected: [], unknown: [], ambiguous: [] };
   const byId = new Map();
   for (const source of list) {
     const group = byId.get(source.id);

@@ -1,5 +1,5 @@
 {
-  "total": 2364,
+  "total": 2375,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -41,6 +41,7 @@
     "closeout-settles.test.mjs": 8,
     "coderabbit-r14-fixes.test.mjs": 9,
     "coderabbit-r17-fixes.test.mjs": 15,
+    "coderabbit-r18-fixes.test.mjs": 9,
     "coderabbit-r2.test.mjs": 11,
     "coderabbit-r3-fixes.test.mjs": 11,
     "coderabbit-r3.test.mjs": 8,
@@ -60,7 +61,7 @@
     "docs-commands.test.mjs": 8,
     "docs-index-check.test.mjs": 4,
     "docs-numbers.test.mjs": 12,
-    "doctor-cli.test.mjs": 51,
+    "doctor-cli.test.mjs": 52,
     "doctor-fixes.test.mjs": 12,
     "doctor-perf.test.mjs": 11,
     "doctor-silent-stop.test.mjs": 7,
@@ -254,7 +255,7 @@
     "usability-by-age.test.mjs": 23,
     "usage-score.test.mjs": 19,
     "usage-shape.test.mjs": 11,
-    "user-patch-heal.test.mjs": 20,
+    "user-patch-heal.test.mjs": 21,
     "user-patch-shadow.test.mjs": 5,
     "user-route.test.mjs": 19,
     "verifier.test.mjs": 0,
@@ -265,8 +266,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2748,
-  "passedAt": "2026-12-16T20:45:38.205Z",
+  "passed": 2759,
+  "passedAt": "2026-12-16T23:04:20.911Z",
   "skipped": 25,
   "failed": 6
 }

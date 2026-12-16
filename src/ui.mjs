@@ -182,16 +182,9 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
   const includePending = options?.includePending !== false;
   const errors = [];
   const readTextState = (file) => {
-    const candidates = includePending ? [`${file}${PENDING_SUFFIX}`, file] : [file];
-    for (const candidate of candidates) {
-      try {
-        return { ok: true, text: nodeFs.readFileSync(candidate, "utf8") };
-      } catch (error) {
-        if (error?.code === "ENOENT") continue; // 仅不存在视为可选文件缺失；ELOOP/EACCES/EIO 上报
-        return { ok: false, error: `无法读取 preset 文件 ${candidate}：${String(error?.message ?? error)}` };
-      }
-    }
-    return { ok: true, text: null };
+    const state = inspectPendingPreset(file, { includePending });
+    if (!state.ok) return { ok: false, error: state.error };
+    return { ok: true, text: state.text, pendingState: state.pendingState };
   };
 
   /* ── ① 新一代：profile 的 dsh.profile.bundles → 包的 cordis.patch.yml ── */
@@ -240,10 +233,10 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
       if (bundle === PKG_NAME) {
         // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text });
+        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text, pendingState: state.pendingState });
         continue;
       } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-      out.push({ name: bundle, file, text });
+      out.push({ name: bundle, file, text, pendingState: state.pendingState });
     }
   }
   const finish = () => {
@@ -267,7 +260,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       }
       const text = state.text;
       if (text === null) continue;
-      if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text });
+      if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text, pendingState: state.pendingState });
     }
   } catch (error) {
     if (error?.code !== "ENOENT") errors.push(`无法读取 ${root}：${String(error?.message ?? error)}`);
@@ -276,7 +269,13 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
 }
 
 export function findPresetFiles(home = resolveHome(), profile = "desktop", options = {}) {
-  return findPresetFilesDetailed(home, profile, options).files;
+  // 兼容旧 API 形状：调用方（install/doctor 的两处一致性测试）只期望 {name,file,text}，
+  // pendingState 诊断属于 findPresetFilesDetailed 的新增字段，不泄漏到基础结果里。
+  return findPresetFilesDetailed(home, profile, options).files.map((item) => (
+    item && Object.prototype.hasOwnProperty.call(item, "pendingState")
+      ? { name: item.name, file: item.file, text: item.text }
+      : item
+  ));
 }
 
 /* ─────────────────── 棋谱扫描/解析缓存（P4：首屏 state 性能） ───────────────────
@@ -1176,9 +1175,74 @@ export function pendingTextSha256(text) {
   return nodeCrypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
 }
 
-/** ★ C664：preset 的**生效文本** = pending 优先（读路径也要 pending-aware，否则面板存完再读还是旧值）。 */
+/**
+ * 统一判断某个 preset 的实时正文与 `.pending` 是否可继续作为编辑基线。
+ * 面板读取、saveConfig 与 apply-pending-preset 共用同一口径：
+ *   · active：元数据有效、暂存摘要匹配且实时摘要仍等于首次暂存基线 → 使用 pending；
+ *   · none/already-same：无暂存或 pending 已与实时逐字相同 → 使用实时；
+ *   · legacy/invalid-meta/live-changed：不可继续应用，面板回落到实时正文，并在写盘前要求用户显式确认丢弃旧暂存。
+ * @returns {{ok:boolean,text:string|null,liveText:string|null,pendingText:string|null,liveFile:string,pendingPath:string,metaPath:string,meta?:object|null,pendingState?:object,error?:string}}
+ */
+export function inspectPendingPreset(file, options = {}) {
+  const includePending = options.includePending !== false;
+  const liveFile = String(file);
+  const pendingPath = `${liveFile}${PENDING_SUFFIX}`;
+  const metaPath = `${pendingPath}${PENDING_META_SUFFIX}`;
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  const base = { ok: true, liveFile, pendingPath, metaPath };
+  let liveText = null;
+  try {
+    liveText = nodeFs.readFileSync(liveFile, "utf8");
+  } catch (error) {
+    if (!missing(error)) return { ok: false, error: `无法读取 preset 文件 ${liveFile}：${String(error?.message ?? error)}` };
+  }
+  if (!includePending) return { ...base, text: liveText, liveText, pendingText: null, meta: null, pendingState: { state: "none", reason: null, canReloadLive: false } };
+  let pendingText = null;
+  try {
+    pendingText = nodeFs.readFileSync(pendingPath, "utf8");
+  } catch (error) {
+    if (missing(error)) return { ...base, text: liveText, liveText, pendingText: null, meta: null, pendingState: { state: "none", reason: null, canReloadLive: false } };
+    return { ok: false, error: `无法读取已有暂存 ${pendingPath}：${String(error?.message ?? error)}` };
+  }
+  // 与实时完全一致说明上次已实际应用，只是清理暂存前中断；无需应用，也不必阻塞保存。
+  if (liveText !== null && pendingText === liveText) {
+    return { ...base, text: liveText, liveText, pendingText, meta: null, pendingState: { state: "already-same", reason: "暂存内容已与实时文件逐字相同，无需应用", canReloadLive: false } };
+  }
+  if (liveText === null) {
+    return { ...base, text: null, liveText, pendingText, meta: null, pendingState: { state: "live-missing", reason: "实时 preset 不存在，只有孤立暂存", canReloadLive: false } };
+  }
+  let metaRaw = null;
+  try {
+    metaRaw = nodeFs.readFileSync(metaPath, "utf8");
+  } catch (error) {
+    if (!missing(error)) return { ok: false, error: `无法读取暂存元数据 ${metaPath}：${String(error?.message ?? error)}` };
+  }
+  if (metaRaw === null) {
+    return { ...base, text: liveText, liveText, pendingText, meta: null, pendingState: { state: "legacy", reason: "暂存缺少元数据（旧版本或上次发布未完成）", canReloadLive: true } };
+  }
+  let meta = null;
+  try { meta = JSON.parse(metaRaw); } catch { meta = null; }
+  if (
+    meta === null ||
+    typeof meta !== "object" ||
+    meta.version !== 1 ||
+    typeof meta.liveSha256 !== "string" ||
+    typeof meta.pendingSha256 !== "string" ||
+    pendingTextSha256(pendingText) !== meta.pendingSha256
+  ) {
+    return { ...base, text: liveText, liveText, pendingText, meta, pendingState: { state: "invalid-meta", reason: "暂存正文与元数据摘要不一致或元数据无效", canReloadLive: true } };
+  }
+  if (pendingTextSha256(liveText) !== meta.liveSha256) {
+    return { ...base, text: liveText, liveText, pendingText, meta, pendingState: { state: "live-changed", reason: "实时 preset 已在首次暂存后发生变化，不能再应用旧暂存", canReloadLive: true } };
+  }
+  return { ...base, text: pendingText, liveText, pendingText, meta, pendingState: { state: "active", reason: null, canReloadLive: false } };
+}
+
+/** 旧调用名保留给测试/兼容：只返回生效文本（不可继续的暂存不再遮蔽实时文件）。 */
 function readPresetTextOrNull(file) {
-  return readTextOrNull(`${file}${PENDING_SUFFIX}`) ?? readTextOrNull(file);
+  const state = inspectPendingPreset(file);
+  if (!state.ok) throw new Error(state.error);
+  return state.text;
 }
 
 /** 键名以这些词结尾 ⇒ 视为密钥载体（注意 `headroomTokens` 之类复数不会被误判）。 */
@@ -1595,45 +1659,43 @@ export function saveConfig(patch, options = {}) {
   const changed = [];
   const staged = [];
   const pruned = [];
+  const discardedPending = [];
+  const staleCleanup = [];
   let backup = null;
   let backupSkipped = null;
   let lastConfig = null;
+  const allowReloadLive = options.pendingRecovery === "reload-live";
   // 先解析并校验**全部**目标（语法、密钥、同值跳过），任何一项失败都在写任何备份/暂存前抛错，
   // 避免被拒绝的保存留下前几个 preset 的 .pending 被之后的 apply 命令应用。
   const plans = [];
   for (const preset of presets) {
-    const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-    const metaPath = `${pendingPath}${PENDING_META_SUFFIX}`;
-    let editText = preset.text;
-    let liveSha256 = pendingTextSha256(preset.text);
-    if (nodeFs.existsSync(pendingPath)) {
-      // 连续保存：继续编辑 .pending，但“外部修改基线”必须沿用第一次暂存时的实时文件摘要，
-      // 绝不能把旧暂存的摘要刷成 liveSha（实时文件并未变化时会误判且无法通过重存修复）。
-      let pendingRaw;
-      try { pendingRaw = nodeFs.readFileSync(pendingPath, "utf8"); } catch (error) {
-        throw new Error(`无法读取已有暂存 ${pendingPath}：${String(error?.message ?? error)}`);
-      }
-      let liveRaw = null;
-      try { liveRaw = nodeFs.readFileSync(preset.file, "utf8"); } catch (error) {
-        if (error?.code !== "ENOENT") throw new Error(`无法读取实时 preset ${preset.file}：${String(error?.message ?? error)}`);
-      }
-      if (!nodeFs.existsSync(metaPath)) {
-        // 旧版遗留或上次在发布元数据前中断：该暂存不可安全应用，也不作为连续编辑的基线；
-        // 本次保存改为从实时文件重新起算（apply 端仍拒绝磁盘上无元数据的旧暂存）。
-        if (liveRaw === null) throw new Error(`已有暂存 ${pendingPath} 缺少基线记录且实时 preset 不存在；无法安全保存`);
-        editText = liveRaw;
-        liveSha256 = pendingTextSha256(liveRaw);
-      } else {
-        let meta;
-        try { meta = JSON.parse(nodeFs.readFileSync(metaPath, "utf8")); } catch { meta = null; }
-        if (!meta || meta.version !== 1 || typeof meta.liveSha256 !== "string" || typeof meta.pendingSha256 !== "string" || pendingTextSha256(pendingRaw) !== meta.pendingSha256) {
-          throw new Error(`已有暂存 ${pendingPath} 的基线记录无效或与暂存正文不一致；拒绝基于它继续保存`);
+    const state = inspectPendingPreset(preset.file);
+    if (!state.ok) throw new Error(state.error);
+    const pendingPath = state.pendingPath;
+    const metaPath = state.metaPath;
+    const pstate = state.pendingState?.state ?? "none";
+    let editText;
+    let liveSha256;
+    let backupText;
+    if (pstate === "active") {
+      editText = state.pendingText;
+      liveSha256 = state.meta.liveSha256;
+      backupText = state.pendingText;
+    } else {
+      if (state.liveText === null) throw new Error(`实时 preset 不存在，无法从最新内容保存：${preset.file}`);
+      editText = state.liveText;
+      liveSha256 = pendingTextSha256(state.liveText);
+      backupText = state.liveText;
+      if (pstate === "legacy" || pstate === "invalid-meta" || pstate === "live-changed") {
+        const label = pstate === "live-changed" ? "实时 preset 已在首次暂存后发生变化" : state.pendingState.reason;
+        if (!allowReloadLive) {
+          const error = new Error(`已有暂存无法继续应用（${label}）：请确认丢弃旧暂存并从最新实时配置重新加载后再保存；实时 preset 本身不会被覆盖`);
+          error.code = `pending-${pstate}`;
+          error.canReloadLive = true;
+          throw error;
         }
-        if (liveRaw === null || pendingTextSha256(liveRaw) !== meta.liveSha256) {
-          throw new Error(`实时 preset 已在首次暂存后发生变化，不能继续保存旧暂存；请重新加载面板并合并最新实时内容后再保存`);
-        }
-        editText = pendingRaw;
-        liveSha256 = meta.liveSha256;
+        discardedPending.push(pendingPath);
+        staleCleanup.push({ pendingPath, metaPath, file: preset.file });
       }
     }
     const parsed = parseEngineBlock(editText);
@@ -1653,49 +1715,135 @@ export function saveConfig(patch, options = {}) {
     if (secretInNew.length > 0) {
       throw new Error(`拒绝写入疑似密钥（${secretInNew.join("、")}）：密钥不得进 preset，也不得进备份`);
     }
-    plans.push({ preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256: pendingTextSha256(text) });
+    plans.push({ preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256: pendingTextSha256(text), backupText });
   }
   // 配置/语法全部校验通过后再做跨 profile 物理目标独立性检查（只读，不写盘）；
   // 这样非法配置优先报自己的解析错误，不会先被其它 profile 的扫描问题掩盖。
   if (plans.length > 0) assertProfilePresetTargetsIndependent(home, profile, presets);
-  // 全部通过后再备份并写 staging。
-  for (const { preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256 } of plans) {
-    if (secretInSource.length > 0) {
-      backupSkipped = {
-        file: preset.file,
-        keys: [...new Set(secretInSource)],
-        reason: "preset 含疑似密钥，已跳过明文备份（旧备份也不会被这份密钥覆盖）",
-      };
-    } else {
+
+  const readSnapshot = (filePath) => {
+    try {
+      return { exists: true, data: nodeFs.readFileSync(filePath) };
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return { exists: false, data: null };
+      throw error;
+    }
+  };
+  const restoreSnapshot = (filePath, snapshot) => {
+    if (!snapshot.exists) {
+      nodeFs.rmSync(filePath, { force: true });
+      return;
+    }
+    const restoreTmp = `${filePath}.restore-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    nodeFs.writeFileSync(restoreTmp, snapshot.data);
+    nodeFs.renameSync(restoreTmp, filePath);
+  };
+  const cleanupTemp = (tmp) => { try { nodeFs.rmSync(tmp, { force: true }); } catch { /* 保留原错误 */ } };
+
+  // 先把所有 presets 的正文与元数据都写到临时文件；这一阶段不动任何最终路径。
+  const prepared = [];
+  try {
+    for (let index = 0; index < plans.length; index += 1) {
+      const plan = plans[index];
+      const stamp = `${process.pid}-${Date.now()}-${index}`;
+      const tmpPending = `${plan.pendingPath}.tmp-${stamp}`;
+      const tmpMeta = `${plan.metaPath}.tmp-${stamp}`;
+      nodeFs.writeFileSync(tmpPending, plan.text, "utf8");
+      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256: plan.liveSha256, pendingSha256: plan.pendingSha256 }), "utf8");
+      prepared.push({ plan, tmpPending, tmpMeta });
+    }
+  } catch (error) {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    throw error;
+  }
+
+  const published = [];
+  const publishMove = (tmp, finalPath) => {
+    const snapshot = readSnapshot(finalPath);
+    nodeFs.renameSync(tmp, finalPath);
+    published.push({ path: finalPath, snapshot });
+  };
+  const rollbackPublished = () => {
+    const failures = [];
+    for (const item of [...published].reverse()) {
+      try { restoreSnapshot(item.path, item.snapshot); } catch (error) { failures.push(String(error?.message ?? error)); }
+    }
+    return failures;
+  };
+
+  // 发布阶段全有或全无：任一 rename 失败都把已替换的正文/元数据恢复到旧版本。
+  // 单份暂存也走同一快照回滚，因此 meta rename 失败不会破坏上一份有效暂存。
+  try {
+    for (const item of prepared) {
+      publishMove(item.tmpPending, item.plan.pendingPath);
+      publishMove(item.tmpMeta, item.plan.metaPath);
+    }
+  } catch (error) {
+    const failures = rollbackPublished();
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    if (failures.length > 0) error.message = `${error.message}；回滚旧暂存失败：${failures.join("；")}`;
+    throw error;
+  } finally {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+  }
+
+  // 用户显式确认“丢弃旧暂存并从实时重载”，但本次没有产生新暂存（例如 patch 与实时相同）时，
+  // 仍需清掉旧暂存，避免下一次 apply 继续撞上它；清理失败同样按事务回滚语义处理。
+  const changedFiles = new Set(plans.map((plan) => plan.preset.file));
+  const toClean = staleCleanup.filter((item) => !changedFiles.has(item.file));
+  if (toClean.length > 0) {
+    // 清理也属于同一发布事务：记录进 published，若后续清理或备份失败，
+    // rollbackPublished 会把已删除的旧暂存恢复，同时撤销已发布的新暂存文件。
+    try {
+      for (const item of toClean) {
+        for (const path of [item.pendingPath, item.metaPath]) {
+          const snapshot = readSnapshot(path);
+          if (!snapshot.exists) continue;
+          nodeFs.rmSync(path, { force: true });
+          published.push({ path, snapshot });
+        }
+      }
+    } catch (error) {
+      const failures = rollbackPublished();
+      if (failures.length > 0) error.message = `${error.message}；回滚旧暂存/本次新暂存失败：${failures.join("；")}`;
+      throw error;
+    }
+  }
+
+  // 备份与轮转必须等全部暂存事务成功后再做；备份内容取“本次编辑前的真实基线”（旧暂存或实时正文），
+  // 不能用已经提交的新 .pending 顶替，否则备份里会混入刚保存的改动。
+  try {
+    for (const plan of plans) {
+      if (plan.secretInSource.length > 0) {
+        backupSkipped = {
+          file: plan.preset.file,
+          keys: [...new Set(plan.secretInSource)],
+          reason: "preset 含疑似密钥，已跳过明文备份（旧备份也不会被这份密钥覆盖）",
+        };
+        continue;
+      }
       const stamp = `${Date.now()}`;
-      let candidate = `${preset.file}${BACKUP_MARK}${stamp}`;
+      let candidate = `${plan.preset.file}${BACKUP_MARK}${stamp}`;
       let n = 1;
       while (nodeFs.existsSync(candidate)) {
         n += 1;
-        candidate = `${preset.file}${BACKUP_MARK}${stamp}-${n}`;
+        candidate = `${plan.preset.file}${BACKUP_MARK}${stamp}-${n}`;
       }
+      published.push({ path: candidate, snapshot: { exists: false, data: null } });
+      nodeFs.writeFileSync(candidate, plan.backupText, "utf8");
       backup = candidate;
-      nodeFs.copyFileSync(nodeFs.existsSync(pendingPath) ? pendingPath : preset.file, backup);
-      pruned.push(...pruneBackups(preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
-    // 先把正文与基线元数据都写进临时文件，再发布到最终路径；apply 端拒绝缺元数据/摘要不匹配的暂存，
-    // 因此任一步失败最多留下不可应用的半提交状态，不会让旧或无元数据的暂存覆盖后续实时更新。
-    const stamp = `${process.pid}-${Date.now()}-${staged.length}`;
-    const tmpPending = `${pendingPath}.tmp-${stamp}`;
-    const tmpMeta = `${metaPath}.tmp-${stamp}`;
-    try {
-      nodeFs.writeFileSync(tmpPending, text, "utf8");
-      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256, pendingSha256 }), "utf8");
-      nodeFs.renameSync(tmpPending, pendingPath);
-      nodeFs.renameSync(tmpMeta, metaPath);
-    } catch (error) {
-      for (const tmp of [tmpPending, tmpMeta]) {
-        try { nodeFs.rmSync(tmp, { force: true }); } catch { /* 清理失败保留原错误 */ }
-      }
-      throw error;
+    for (const plan of plans) {
+      if (plan.secretInSource.length === 0) pruned.push(...pruneBackups(plan.preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
-    staged.push({ file: preset.file, pending: pendingPath, meta: metaPath });
-    changed.push(preset.file);
+  } catch (error) {
+    const failures = rollbackPublished();
+    if (failures.length > 0) error.message = `${error.message}；回滚旧暂存/清理新备份失败：${failures.join("；")}`;
+    throw error;
+  }
+  for (const plan of plans) {
+    staged.push({ file: plan.preset.file, pending: plan.pendingPath, meta: plan.metaPath });
+    changed.push(plan.preset.file);
   }
   const described = describeConfig(lastConfig ?? {});
   return {
@@ -1708,6 +1856,7 @@ export function saveConfig(patch, options = {}) {
     backup,
     backupSkipped,
     prunedBackups: pruned,
+    discardedPending,
     restartRequired: changed.length > 0,
     // 写完之后「引擎会拿到的生效值」（关闭缺口 B4：页面据此显示真实生效值，而不是文件里有没有）
     effectiveConfig: described.effective,
@@ -1996,11 +2145,13 @@ function matchForeignPresetsSpecDetailed(text) {
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
     const line = lines[i];
-    const idMatch = /^([ \t]*)-[ \t]+id[ \t]*:(.*)$/.exec(line);
-    if (idMatch === null) continue;
-    const idValue = parseForeignPresetScalar(idMatch[2]);
+    const seqMatch = /^([ \t]*)-[ \t]+(.*)$/.exec(line);
+    if (seqMatch === null) continue;
+    const idEntry = splitDirectMappingEntry(seqMatch[2]);
+    if (idEntry === null || idEntry.key !== "id") continue;
+    const idValue = parseForeignPresetScalar(idEntry.rest);
     if (idValue !== "gokifu-compact") continue;
-    const blockIndent = idMatch[1].length;
+    const blockIndent = seqMatch[1].length;
     let directIndent = null;
     let configIndex = -1;
     let configInlineRest = null;
@@ -2336,6 +2487,10 @@ export function scheduleHomePatchHeal(ctx) {
     pending = false;
   }
   process.once("exit", () => {
+    // 宿主/其它插件可能已经带着非零退出码退出；这里只负责把未失败状态标成部分失败，
+    // 绝不把已有的具体非零码（如 2）覆盖成 1。
+    const priorExitCode = process.exitCode;
+    const keepPriorFailure = typeof priorExitCode === "number" && priorExitCode !== 0;
     // 运行期用户可能改过 `foreignPresets`：退出写盘前在锁内按**当前**配置重算覆盖行，
     // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净；
     // 清单读取失败时保留磁盘上的已有覆盖，并明确报告未更新原因。
@@ -2353,7 +2508,7 @@ export function scheduleHomePatchHeal(ctx) {
     }
     try {
       if (result.foreignRequestSkipped || result.selfRequestSkipped || result.reason === "self-conflict") {
-        process.exitCode = 1;
+        if (!keepPriorFailure) process.exitCode = 1;
         if (result.foreignRequestSkipped) process.stderr.write(`[gokifu-compact] 部分失败：${result.wrote ? "机器级托管段已更新，" : ""}第三方覆盖请求未应用：${result.foreignNotice ?? (result.foreignConflict ? `归属 profile=${result.foreignConflict} 与当前 profile=${profile} 不一致` : "请求未写入最终托管行")}\n`);
         if (result.selfRequestSkipped || result.reason === "self-conflict") process.stderr.write(`[gokifu-compact] 部分失败：${result.selfNotice ?? result.detail ?? "自愈登记请求未写入"}\n`);
         if (result.wrote) {
@@ -2531,6 +2686,13 @@ function applyInner(ctx) {
             }
             return field;
           });
+          const pendingIssuePreset = allPresets.find((p) => p.pendingState?.canReloadLive === true);
+          const pendingRecovery = pendingIssuePreset === undefined ? null : {
+            file: pendingIssuePreset.file,
+            state: pendingIssuePreset.pendingState.state,
+            reason: pendingIssuePreset.pendingState.reason,
+            canReloadLive: true,
+          };
           // ★ P4：两个聚合共用一次目录扫描；解析结果按 (path, mtime, size) 命中缓存。
           const scan = scanGraphs(home);
           return sendJson(res, 200, {
@@ -2564,6 +2726,7 @@ function applyInner(ctx) {
             foldMarks: latestFoldMarksFrom(scan),
             today: todayAggregateFrom(scan),
             health: health(home, allPresets, profileName),
+            pendingRecovery,
             // ★ U1：首屏一次拿全 —— 摘要模型下拉直接用 state.models，少一个请求。
             //   只**新增**字段：上面所有既有字段语义未动。拿不到就是 { providers: [] }。
             models: await catalog(),
@@ -2808,7 +2971,11 @@ function applyInner(ctx) {
         }
         if (action === "save") {
           const home = resolveHome();
-          const result = saveConfig(body.patch ?? {}, { home, profile: profileName });
+          const result = saveConfig(body.patch ?? {}, {
+            home,
+            profile: profileName,
+            pendingRecovery: typeof body.pendingRecovery === "string" ? body.pendingRecovery : undefined,
+          });
           return sendJson(res, 200, { ok: true, home, ...result });
         }
         if (action === "health") {
@@ -2828,6 +2995,8 @@ function applyInner(ctx) {
         return sendJson(res, 400, { error: `未知 action: ${action}` });
       } catch (error) {
         const payload = { error: String(error?.message ?? error) };
+        if (typeof error?.code === "string" && error.code !== "") payload.code = error.code;
+        if (error?.canReloadLive === true) payload.canReloadLive = true;
         // B6：白名单外的键必须可见 —— 键名跟着 400 回给页面。
         if (Array.isArray(error?.skipped) && error.skipped.length > 0) payload.skipped = error.skipped;
         return sendJson(res, 400, payload);

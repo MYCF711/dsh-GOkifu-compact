@@ -81,10 +81,28 @@ export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
   const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(source) ? "\r\n" : "\n");
   const rewritten = rewrittenRaw.replace(/\n/g, eol);
   const original = source.slice(start, end);
-  // raw 只含块本体、不含块尾换行；原文到下一项起点之间的分隔换行必须保留，避免粘连下一条 `- id:`。
-  const trailingEol = /(?:\r?\n)$/.exec(original)?.[0] ?? "";
-  const separator = trailingEol !== "" && !/(?:\r?\n)$/.test(rewritten) ? trailingEol : "";
-  return source.slice(0, start) + rewritten + separator + source.slice(end);
+  // parsed.raw 自带的空白行/末尾换行属于块本体；原始区间比它多出的换行才是与下一项之间的分隔。
+  // 无论 rewritten 自己是否已以换行结尾，都要把这个分隔原样补回，不能因末尾已有 \n 就吞掉。
+  const countLineBreaks = (value) => (String(value).match(/\r?\n/g) ?? []).length;
+  const trailingLineBreaks = (value) => {
+    const match = /(?:\r?\n)+$/.exec(String(value));
+    return match === null ? { count: 0, text: "" } : { count: countLineBreaks(match[0]), text: match[0] };
+  };
+  const rawTail = trailingLineBreaks(parsed.raw);
+  const originalTail = trailingLineBreaks(original);
+  // original = raw（规范化）覆盖的物理行 + 行尾换行 + 分隔下一项的空白/换行；
+  // raw 尾部的空行数与 original 完整尾部换行数之差只是「raw 没有、但 physical 行需要」的额外分隔。
+  const separatorCount = Math.max(0, originalTail.count - rawTail.count);
+  let tail = "";
+  if (trailingLineBreaks(rewrittenRaw).count === 0) {
+    // 新渲染块不带尾换行：完整继承原块尾部的换行/空行（否则会少一个行尾并粘住下一项）。
+    tail = originalTail.text;
+  } else if (separatorCount > 0) {
+    // rewritten 自带内容尾换行（如 |+ 块标量）：仍要额外补回末尾分隔，不能因已有换行就吞掉。
+    const tokens = [...originalTail.text.matchAll(/\r?\n/g)];
+    tail = tokens.slice(-separatorCount).map((m) => m[0]).join("");
+  }
+  return source.slice(0, start) + rewritten + tail + source.slice(end);
 }
 
 /** 我们的引擎块（不含缩进，缩进由 replaceCompactionBlock 加）。 */
@@ -153,7 +171,7 @@ export function engineBlock() {
     `    closeoutMinEvents: 40    # 尾巴至少这么多事件才补（太少不值得一次模型调用）`,
     `    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续`,
     `    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）`,
-    `    foreignPresets: ''        # 留空 = 只接管官方四个预设；\'all\' 或 id 列表（preset-ops-ptc,preset-hub）= 连别的插件的 preset 一起接管（写机器级 patch，重启生效）`,
+    `    foreignPresets: ''        # 留空 = 只接管官方四个预设；'all' 或 id 列表（preset-ops-ptc,preset-hub）= 连别的插件的 preset 一起接管（写机器级 patch；首次启动尚未读取新覆盖，正常退出时才写入，之后再次启动才应用）`,
   ];
 }
 
@@ -161,6 +179,17 @@ export function engineBlock() {
  * 解析 preset 文本里我们那一块（`- id: gokifu-compact`）。
  * raw 覆盖「紧贴 id 行的注释 + 整块」，这样替换时注释不会重复。
  */
+/** 解析映射行开头的直接键（支持裸键与单/双引号键）。 */
+function parseMappingKeyContent(content) {
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(String(content ?? ""));
+  if (m === null) return null;
+  let key;
+  if (m[1] !== undefined) key = m[1];
+  else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+  else key = m[3].replace(/\\(["\\])/g, "$1");
+  return { key, rest: String(content).slice(m[0].length) };
+}
+
 export function parseEngineBlock(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
@@ -172,15 +201,17 @@ export function parseEngineBlock(text) {
     const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
     return !isBlockScalarHeader(lines[i].slice(lead));
   });
-  const idRe = /^(\s*)-\s*id\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   let start = -1;
   let indent = "";
+  let directFieldIndent = -1;
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
     const m = idRe.exec(lines[i]);
     if (m) {
       start = i;
       indent = m[1];
+      directFieldIndent = m[1].length + m[2].length;
       break;
     }
   }
@@ -211,7 +242,6 @@ export function parseEngineBlock(text) {
   const config = {};
   let configIndent = -1;
   let fieldIndent = -1;
-  let directFieldIndent = -1;
   let configError = null;
   for (let i = start + 1; i < end; i += 1) {
     if (skip[i]) continue;
@@ -222,11 +252,10 @@ export function parseEngineBlock(text) {
     if (content.startsWith("#")) continue;
     if (configIndent < 0) {
       // 只把引擎条目自己的直接字段当成引擎 config；metadata.config 等嵌套键必须跳过。
-      if (lead > indent.length && directFieldIndent < 0) directFieldIndent = lead;
-      if (directFieldIndent >= 0 && lead !== directFieldIndent) continue;
-      const m = /^config\s*:(.*)$/.exec(content);
-      if (m === null) continue;
-      const rest = m[1].trim();
+      if (lead !== directFieldIndent) continue;
+      const entry = parseMappingKeyContent(content);
+      if (entry === null || entry.key !== "config") continue;
+      const rest = entry.rest.trim();
       if (rest !== "" && !rest.startsWith("#")) {
         // 内联 flow mapping 无法在不重写其它字段的情况下安全保留，拒绝暂存。
         configError = "config 不是块映射（内联写法无法安全保留其它字段）";
@@ -243,25 +272,26 @@ export function parseEngineBlock(text) {
       break;
     }
     if (lead < fieldIndent) continue;
-    const m = /^([A-Za-z_][A-Za-z0-9_]*):[ \t]*(.*)$/.exec(content);
-    if (m === null) {
+    const field = parseMappingKeyContent(content);
+    if (field === null) {
       configError = `无法解析 config 行：${content.slice(0, 60)}`;
       break;
     }
-    const rawValue = m[2].trim();
+    const fieldName = field.key;
+    const rawValue = field.rest.trim();
     if (rawValue === "" || rawValue.startsWith("#") || isBlockScalarHeader(rawValue) || /^[!&]/.test(rawValue)) {
-      configError = `config 字段 ${m[1]} 是嵌套/块标量或节点属性，无法安全保留`;
+      configError = `config 字段 ${fieldName} 是嵌套/块标量或节点属性，无法安全保留`;
       break;
     }
     // 只有 foreignPresets 保留历史空集合兼容规则（`[]`/`{}` → 空串）；其它字段的 YAML
     // 集合值若强行转成字符串会改掉类型（如 modelPolicies: [] 被写成 ''），暂存前明确拒绝。
-    if (/^[\[{]/.test(rawValue) && m[1] !== "foreignPresets") {
-      configError = `config 字段 ${m[1]} 是 YAML 集合/嵌套结构（${rawValue.slice(0, 24)}），无法安全保留类型`;
+    if (/^[\[{]/.test(rawValue) && fieldName !== "foreignPresets") {
+      configError = `config 字段 ${fieldName} 是 YAML 集合/嵌套结构（${rawValue.slice(0, 24)}），无法安全保留类型`;
       break;
     }
     let value;
     const quotedValue = rawValue.startsWith("'") || rawValue.startsWith('"');
-    if (m[1] === "foreignPresets" && !quotedValue && rawValue.startsWith("[")) {
+    if (fieldName === "foreignPresets" && !quotedValue && rawValue.startsWith("[")) {
       const close = rawValue.indexOf("]");
       if (close < 0 || rawValue.slice(close + 1).replace(/#.*$/, "").trim() !== "") {
         configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
@@ -282,13 +312,13 @@ export function parseEngineBlock(text) {
         value = items.join(",");
       }
     } else {
-      value = parseScalar(m[2]);
+      value = parseScalar(field.rest);
     }
     if (value === undefined) {
-      configError = `无法解析 config 字段 ${m[1]}`;
+      configError = `无法解析 config 字段 ${fieldName}`;
       break;
     }
-    config[m[1]] = value;
+    config[fieldName] = value;
   }
   return configError === null
     ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
@@ -298,15 +328,15 @@ export function parseEngineBlock(text) {
 /** 旧版预设迁移：只把引擎块的直接 `name:` 行改为新入口，保留配置与注释原样。 */
 export function rewriteEngineName(raw) {
   const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
-  const idRe = /^(\s*)-\s*id\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   let start = -1;
   let idIndent = 0;
+  let directIndent = 2;
   for (let i = 0; i < lines.length; i += 1) {
     const m = idRe.exec(lines[i]);
-    if (m) { start = i; idIndent = m[1].length; break; }
+    if (m) { start = i; idIndent = m[1].length; directIndent = m[1].length + m[2].length; break; }
   }
   if (start < 0) return null;
-  const directIndent = idIndent + 2;
   let fieldIndent = null;
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i];
@@ -317,11 +347,41 @@ export function rewriteEngineName(raw) {
     if (fieldIndent === null) fieldIndent = lead;
     if (lead !== fieldIndent) continue;
     const content = line.slice(lead);
-    const colon = content.indexOf(":");
-    if (colon <= 0) continue;
-    const key = content.slice(0, colon).trim().replace(/^['"]|['"]$/g, "");
-    if (key !== "name") continue;
-    const rest = content.slice(colon + 1);
+    const entry = parseMappingKeyContent(content);
+    if (entry === null || entry.key !== "name") continue;
+    const rest = entry.rest;
+    // 多行引号标量：name 的值可能跨行，下一行（或更后）才闭合。必须整段替换，
+    // 否则旧续行/闭引号会留在新单行 name 下面，迁移后整份 YAML 直接损坏。
+    if (/^[ \t]*['"]/.test(rest)) {
+      const quote = rest.trimStart()[0];
+      let scanLine = i;
+      let text = rest;
+      let k = (/^[ \t]*/.exec(rest) ?? [""])[0].length + 1;
+      let closed = false;
+      let closeLine = -1;
+      while (scanLine < lines.length) {
+        for (; k < text.length; k += 1) {
+          const ch = text[k];
+          if (quote === "'" && ch === "'" && text[k + 1] === "'") { k += 1; continue; }
+          if (quote === '"' && ch === "\\") { k += 1; continue; }
+          if (ch === quote) { closed = true; closeLine = scanLine; break; }
+        }
+        if (closed) break;
+        scanLine += 1;
+        if (scanLine >= lines.length) break;
+        const next = lines[scanLine];
+        if (next.trim() !== "" && (/^\s*/.exec(next) ?? [""])[0].length <= idIndent) break;
+        text = next;
+        k = 0;
+      }
+      if (!closed) return null;
+      const tail = text.slice(k + 1);
+      if (!/^[ \t]*(?:#.*)?$/.test(tail)) return null; // 闭引号后还有其它节点内容：无法安全迁移
+      const comment = /^[ \t]*#/.test(tail) ? ` ${tail.trim()}` : "";
+      const replacement = `${" ".repeat(lead)}name: '${PKG_NAME}/engine'${comment}`;
+      lines.splice(i, closeLine - i + 1, replacement);
+      return lines.join("\n");
+    }
     // 保留行尾注释（引号外的空白 + #）。
     let comment = "";
     let quote = null;
@@ -498,7 +558,7 @@ export const KEY_COMMENTS = {
   closeoutMinEvents: "收尾折叠的最小事件数",
   closeoutTimeoutMs: "收尾折叠硬超时（ms）",
   closeoutMaxFoldTokens: "分段收尾的单段输入上限（tokens）",
-  foreignPresets: "留空 = 只接管官方四个预设；all 或 id 列表 = 连第三方插件的 preset 一起接管（重启生效）",
+  foreignPresets: "留空 = 只接管官方四个预设；all 或 id 列表 = 连第三方插件的 preset 一起接管（首次启动尚未读取新覆盖，正常退出时才写入，之后再次启动才应用）",
   graphDir: "棋谱目录；留空 = <DSH_HOME>/chess-context",
   worldHashMaxFiles: "世界状态哈希最多 stat 多少文件",
 };

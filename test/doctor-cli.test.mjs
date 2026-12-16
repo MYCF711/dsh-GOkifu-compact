@@ -416,8 +416,9 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
   });
   try {
     const row = runDoctor(staleOverride).find("第三方 preset 的压缩后端");
-    t.eq(row.status, "warn", `同 ID 但源块不匹配时必须仍 warn：${JSON.stringify(row)}`);
-    t.includes(row.detail, "仍用 compaction-basic", "不能凭同 ID 引擎行背书");
+    t.eq(row.status, "warn", `同 ID 但覆盖文本漂移时仍 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "覆盖文本与当前源块不一致", "文本漂移只作 warn 提醒重新生成覆盖");
+    t.eq(row.detail.includes("仍用 compaction-basic"), false, "已有生效棋谱引擎时不得误报成未接管");
   } finally {
     nodeFs.rmSync(staleOverride, { recursive: true, force: true });
   }
@@ -1453,7 +1454,7 @@ tests["C722 交叉优化：同 profile 同时启用 billion-context / nano-conte
   }
 };
 
-tests["C722 交叉优化：只装 billion-context 也会单装告警"] = (t) => {
+tests["C722 交叉优化：GOkifu 与 billion-context 单竞争包同装时告警"] = (t) => {
   const home = makeHome({});
   try {
     const prof = nodePath.join(home, "profiles", "web");
@@ -1472,7 +1473,7 @@ tests["C722 交叉优化：只装 billion-context 也会单装告警"] = (t) => 
   }
 };
 
-tests["C722 交叉优化：只装 nano-context 也会单装告警"] = (t) => {
+tests["C722 交叉优化：GOkifu 与 nano-context 单竞争包同装时告警"] = (t) => {
   const home = makeHome({});
   try {
     const prof = nodePath.join(home, "profiles", "web");
@@ -1486,6 +1487,24 @@ tests["C722 交叉优化：只装 nano-context 也会单装告警"] = (t) => {
     t.eq(row?.status, "warn", `只装 nano-context 应报 warn：${JSON.stringify(row)}`);
     t.includes(row.detail, "web:@quekenao/nano-context", "要点名 nano-context");
     t.notIncludes(row.detail, "web:billion-context", "未装 billion 不应误报");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：仅登记 billion-context（未挂 GOkifu）作为控制组不告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["billion-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "ok", `未挂 GOkifu 时仅 billion-context 不应报共存：${JSON.stringify(row)}`);
+    t.includes(row.detail, "未发现同 profile 安装 billion-context / nano-context", "控制组不进入同装比较，结果保持 ok");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }

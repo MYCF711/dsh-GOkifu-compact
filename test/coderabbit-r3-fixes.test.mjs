@@ -321,17 +321,27 @@ tests["CR3F-08 yaml-block-scalar/user-patch：单引号转义键识别块标量�
     "    suffix: |",
     `      ${MANAGED_MARKER}`,
     "      retained: yes",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "      - id: gokifu-compact",
+    "        name: dsh-gokifu-compact/engine",
     "    plugins: []",
     "",
   ].join("\n");
   const rows = presetRowsNeedingHomeLayer(promptOnly);
-  t.eq(rows.length, 0, "只有块标量正文里的示例成员时不生成覆盖行");
+  t.eq(rows.length, 0, "块标量正文含原生 compaction-basic 与 engine 示例成员时也不生成覆盖行");
 
   const withPromptMarker = [
     "- id: preset-other",
     "  config:",
     "    suffix: |",
-    `      ${MANAGED_MARKER}`,
+    `      ${FOREIGN_MARKER}`,
+    "      - id: preset-prompt-extractable",
+    "        name: '@deepseek-ai/dsh-agent-preset'",
+    "        config:",
+    "          plugins:",
+    "            - id: compaction-basic",
+    "              name: '@deepseek-ai/dsh-compaction-basic'",
     "      keep: this",
     "  other: true",
     "",

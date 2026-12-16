@@ -22,7 +22,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { isSafeProfileName } from "./profile-io.mjs";
-import { createBlockScalarTracker, findCompactionPluginMembers } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, findCompactionPluginMembers, hasExternalAnchorReference } from "./yaml-block-scalar.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -132,6 +132,8 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
     const id = parsePresetRowId(first);
     if (id === null) continue;
     if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
+    const blockText = block.lines.join(String.fromCharCode(10));
+    if (hasExternalAnchorReference(blockText)) continue; // 复制到 home 层会丢失块外锚点定义，整条跳过自愈
     const swapped = swapCompactionMember(block.lines);
     if (swapped === null) continue; // 没有 compaction-basic 成员
     out.push({ id, text: swapped.join(String.fromCharCode(10)), swapped: true });
@@ -167,17 +169,19 @@ export function swapCompactionMemberWithReport(lines) {
   const next = [...lines];
   const found = findCompactionPluginMembers(next);
   const unreplaced = [];
-  const nativeIdRe = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
-  const trySwapPair = (i, j, requireAdjacent) => {
-    if (requireAdjacent && j !== i + 1) return false;
-    const idLine = /^(\s*-\s+)(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[i]);
-    const nameLine = /^(\s*)(?:name|'name'|"name")\s*:\s*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)(\s*(?:#.*)?)\s*$/.exec(next[j]);
+  const nativeIdRe = /^\s*(?:-\s+)?(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
+  const idFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
+  const nameFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:name|'name'|"name")[ \t]*:[ \t]*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
+  const trySwapPair = (idIndex, nameIndex, requireAdjacent) => {
+    if (requireAdjacent && idIndex !== nameIndex - 1) return false;
+    const idLine = idFieldRe.exec(next[idIndex]);
+    const nameLine = nameFieldRe.exec(next[nameIndex]);
     if (idLine === null || nameLine === null) return false;
     if (nameLine[1].length !== idLine[1].length) return false;
     const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
     const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
-    next[i] = `${idLine[1]}id: gokifu-compact${idComment}`;
-    next[j] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
+    next[idIndex] = `${idLine[1]}id: gokifu-compact${idComment}`;
+    next[nameIndex] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     return true;
   };
   if (found.structured) {
@@ -185,9 +189,12 @@ export function swapCompactionMemberWithReport(lines) {
     for (const member of found.members) {
       const native = nativeIdRe.test(next[member.idIndex] ?? "");
       if (!native) continue;
-      const ok = member.nameIndex !== null && trySwapPair(member.idIndex, member.nameIndex, false);
-      if (!ok) {
-        unreplaced.push((next[member.idIndex] ?? "").trim());
+      if (member.nameIndex === null) {
+        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 缺少 name 字段）`);
+        continue;
+      }
+      if (!trySwapPair(member.idIndex, member.nameIndex, false)) {
+        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 的 name 不匹配或字段列不一致）`);
         continue;
       }
       swapped = true;
@@ -518,11 +525,13 @@ export function acquireHomePatchLock(homePatch) {
     if (m === null) return null;
     return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
   };
-  // 票据顺序：创建 claim 前读取所有存活 claim 的票据并取 max(dateNow, max+1)，后来者票据严格更大，
-  // 因此不会出现“后创建但 inode 更小反而排到前面”的插队；同票据的并发创建者靠稳定唯一键决出唯一赢家，
-  // 且创建后先等待一个观察窗口再判断，保证同一毫秒创建的两个 claim 彼此都能看见。
+  // 锁仲裁顺序按**文件真实创建顺序**（OS birthtime，缺失时 ctime，再以 inode 兜底）。
+  // 绝不能用 claim 文件里预先生成的时间戳：进程可能在“取票据”和真正 open(wx) 之间暂停，
+  // 后创建者若沿用旧票据会错误插队，使已提交的持有者在复核时被抢锁。
   const compareClaims = (a, b) => {
-    if (a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
+    if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
+    if (a.ctimeNs !== b.ctimeNs) return a.ctimeNs < b.ctimeNs ? -1 : 1;
+    if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
     if (a.pid !== b.pid) return a.pid < b.pid ? -1 : 1;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
   };
@@ -547,7 +556,10 @@ export function acquireHomePatchLock(homePatch) {
         continue;
       }
       try {
-        nodeFs.statSync(claim.path, { bigint: true });
+        const stat = nodeFs.statSync(claim.path, { bigint: true });
+        claim.createdNs = stat.birthtimeNs && stat.birthtimeNs > 0n ? stat.birthtimeNs : stat.ctimeNs;
+        claim.ctimeNs = stat.ctimeNs;
+        claim.ino = stat.ino;
         live.push(claim);
       } catch (error) {
         if (error?.code === "ENOENT") continue; // 刚释放

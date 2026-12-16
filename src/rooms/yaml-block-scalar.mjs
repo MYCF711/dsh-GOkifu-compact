@@ -105,14 +105,14 @@ export function createBlockScalarTracker() {
    * 供只认「块标量外段头」的定位器使用。
    */
   const skipLineKind = (line) => {
-      if (line.trim() === "") return { skip: true, blockScalar: false };
+      if (line.trim() === "") return { skip: true, blockScalar: false, propertyLine: false };
       const lead = trimStartLength(line);
       const content = line.slice(lead);
       if (skipIndent >= 0) {
-        if (lead > skipIndent) return { skip: true, blockScalar: true };
+        if (lead > skipIndent) return { skip: true, blockScalar: true, propertyLine: false };
         skipIndent = -1;
       }
-      if (content.startsWith("#")) return { skip: true, blockScalar: false };
+      if (content.startsWith("#")) return { skip: true, blockScalar: false, propertyLine: false };
       // `suffix:` 后紧跟同列的 `&a` / `|` / 正文：边界应沿用**父键**的列，而不是属性 token 所在列。
       if (pendingKeyIndent !== null) {
         if (lead > pendingKeyIndent) {
@@ -120,7 +120,7 @@ export function createBlockScalarTracker() {
             skipIndent = pendingKeyIndent;
             pendingKeyIndent = null;
             pendingBoundary = null;
-            return { skip: true, blockScalar: true };
+            return { skip: true, blockScalar: true, propertyLine: true };
           }
           const propertyParent = blockScalarPropertyParentIndent(content);
           if (propertyParent !== null) {
@@ -128,17 +128,17 @@ export function createBlockScalarTracker() {
             // 不能用外层父键（如 `config:`）的列，否则同列的 `plugins:` 会被吞进正文。
             pendingBoundary = lead + propertyParent;
             pendingKeyIndent = null;
-            return { skip: true, blockScalar: true };
+            return { skip: true, blockScalar: true, propertyLine: true };
           }
           if (lead === pendingKeyIndent && isNodePropertiesOnly(content)) {
             pendingBoundary = pendingKeyIndent;
             pendingKeyIndent = null;
-            return { skip: true, blockScalar: true };
+            return { skip: true, blockScalar: true, propertyLine: true };
           }
         } else if (lead === pendingKeyIndent && isNodePropertiesOnly(content)) {
           pendingBoundary = pendingKeyIndent;
           pendingKeyIndent = null;
-          return { skip: true, blockScalar: true };
+          return { skip: true, blockScalar: true, propertyLine: true };
         }
         pendingKeyIndent = null;
       }
@@ -146,30 +146,30 @@ export function createBlockScalarTracker() {
         if (isBlockScalarValueAfterProps(content)) {
           skipIndent = pendingBoundary;
           pendingBoundary = null;
-          return { skip: true, blockScalar: true };
+          return { skip: true, blockScalar: true, propertyLine: true };
         }
         // 连续属性行（&prompt / !!str / ...）仍属于同一块标量的头部：保留父键边界，
         // 不能在后续属性行把 pendingBoundary 清掉；只有真正识别到标量头或离开该值才清除。
         if (lead >= pendingBoundary && isNodePropertiesOnly(content)) {
-          return { skip: true, blockScalar: true };
+          return { skip: true, blockScalar: true, propertyLine: true };
         }
         pendingBoundary = null;
       }
       const scalarIndent = blockScalarHeaderIndent(content);
       if (scalarIndent !== null) {
         skipIndent = lead + scalarIndent;
-        return { skip: true, blockScalar: true };
+        return { skip: true, blockScalar: true, propertyLine: true };
       }
       const propertyParent = blockScalarPropertyParentIndent(content);
       if (propertyParent !== null) {
         pendingBoundary = lead + propertyParent;
-        return { skip: true, blockScalar: true };
+        return { skip: true, blockScalar: true, propertyLine: true };
       }
       const keyColumn = emptyMappingKeyColumn(content);
       if (keyColumn !== null) {
         pendingKeyIndent = lead + keyColumn;
       }
-      return { skip: false, blockScalar: false };
+      return { skip: false, blockScalar: false, propertyLine: false };
   };
   return {
     skipLineKind,
@@ -238,27 +238,29 @@ export function findCompactionPluginMembers(inputLines) {
     }
     return -1;
   };
+  const scalarValue = (rest) => String(rest ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
   const firstIndex = nextVisible(0);
   if (firstIndex < 0) return { structured: false, members: [] };
   const firstLine = lines[firstIndex];
   const rootIndent = leadOf(firstLine);
-  const firstItem = /^-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(contentOf(firstLine));
-  const firstIdRaw = firstItem === null ? "" : firstItem[1].trim();
-  if (!/^['"]?preset-[A-Za-z0-9._-]+/.test(firstIdRaw)) return { structured: false, members: [] };
-
+  const firstContent = contentOf(firstLine);
+  const firstDash = /^-[ \t]+(.*)$/.exec(firstContent);
+  if (firstDash === null) return { structured: false, members: [] };
   // 序列项首键实际列：`- id` 为 +2，`-  id`（短横后多空格）则为 +3；后续同级字段按同一列对齐。
-  const fieldIndent = rootIndent + ((/^-[ \t]*/.exec(contentOf(firstLine)) ?? ["- "])[0].length);
-  let configIndex = -1;
+  const fieldIndent = rootIndent + ((/^-[ \t]*/.exec(firstContent) ?? ["- "])[0].length);
+  const firstEntry = parseKey(firstDash[1]);
+  let rootId = firstEntry?.key === "id" ? scalarValue(firstEntry.rest) : "";
+  let configIndex = firstEntry?.key === "config" && !/^\s*[\[{]/.test(firstEntry.rest) ? firstIndex : -1;
   for (let i = nextVisible(firstIndex + 1); i >= 0; i = nextVisible(i + 1)) {
     const lead = leadOf(lines[i]);
     if (lead <= rootIndent) break;
     if (lead !== fieldIndent) continue;
     const entry = parseKey(contentOf(lines[i]));
-    if (entry?.key === "config" && !/^\s*[\[{]/.test(entry.rest)) {
-      configIndex = i;
-      break;
-    }
+    if (rootId === "" && entry?.key === "id") rootId = scalarValue(entry.rest);
+    if (configIndex < 0 && entry?.key === "config" && !/^\s*[\[{]/.test(entry.rest)) configIndex = i;
   }
+  // 首键可以是 name/group，id 在后面；不是 preset-* 的普通序列项仍按非结构化处理。
+  if (!/^preset-[A-Za-z0-9._-]+$/.test(rootId)) return { structured: false, members: [] };
   if (configIndex < 0) return { structured: true, members: [] };
 
   const configIndent = fieldIndent;
@@ -279,7 +281,6 @@ export function findCompactionPluginMembers(inputLines) {
   if (pluginsIndex < 0) return { structured: true, members: [] };
 
   const members = [];
-  const scalarValue = (rest) => String(rest ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
   /** 扫描一个 plugins 序列；group 成员的 config 以序列声明时递归其真实子插件。 */
   const scanSequence = (headerIndex, headerIndent) => {
     // 序列项本身可以是块标量头（例如 `- suffix: |-2`）：它是结构行而非正文，必须按原始缩进参与
@@ -310,9 +311,7 @@ export function findCompactionPluginMembers(inputLines) {
       for (; itemEnd < lines.length; itemEnd += 1) {
         const line = lines[itemEnd];
         if (line.trim() === "" || line.trim().startsWith("#")) continue;
-        if (skip[itemEnd]) {
-          // 块标量正文：跳过但仍在当前成员范围内；头行本身按缩进参与边界。
-        }
+        if (skip[itemEnd] && !isBlockScalarHeader(contentOf(line))) continue;
         const lineLead = leadOf(line);
         if (lineLead <= seqIndent) break;
         if (lineLead === memberFieldIndent) {
@@ -326,14 +325,14 @@ export function findCompactionPluginMembers(inputLines) {
       let configLineIndex = -1;
       for (const field of fields) {
         if (field.key === "id" && idField === null) idField = field;
-        if (field.key === "name" && nameIndex === null && field === fields.find((f) => f.key === "name")) nameIndex = field.index;
+        if (field.key === "name" && nameIndex === null) nameIndex = field.index;
         if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
         if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
         if (field.key === "config" && /^\s*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
       }
       if (idField !== null) {
         const idIndex = idField.index;
-        members.push({ idIndex, nameIndex });
+        members.push({ startIndex: i, idIndex, nameIndex, fieldIndent: memberFieldIndent });
         if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent);
       }
       i = nextNonBlank(i + 1);
@@ -351,4 +350,82 @@ export function findCompactionPluginMembers(inputLines) {
   }
   unique.sort((a, b) => a.idIndex - b.idIndex);
   return { structured: true, members: unique };
+}
+
+/** 去掉一行里的 YAML 行尾注释（引号内的 # 与转义字符不算注释）。 */
+function stripYamlCommentForAnchor(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && line[i + 1] === "'") i += 1;
+      else if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * 块内是否引用了块外定义的 YAML 别名（`*anchor`）。独立复制单块到机器级 patch 时，
+ * 外部 `&anchor` 不会一起迁移；Psych 会以 AnchorNotDefined 拒绝整份文件。
+ * 放在 yaml-block-scalar 让 foreign-presets 与 user-patch 共用同一实现（保持房间依赖面干净）。
+ */
+export function hasExternalAnchorReference(blockText) {
+  const lines = String(blockText ?? "").replace(/\r\n/g, "\n").split("\n");
+  const tracker = createBlockScalarTracker();
+  const anchors = new Set();
+  const scanTokens = (clean, allowAlias) => {
+    let quote = null;
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (quote === '"') {
+        if (ch === "\\") i += 1;
+        else if (ch === '"') quote = null;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'" && clean[i + 1] === "'") i += 1;
+        else if (ch === "'") quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch !== "&" && ch !== "*") continue;
+      const before = i === 0 ? "" : clean[i - 1];
+      if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
+      const m = /^[^\s\[\]{},]+/.exec(clean.slice(i + 1));
+      if (m === null) continue;
+      if (ch === "&") {
+        anchors.add(m[0]);
+      } else if (allowAlias && !anchors.has(m[0])) {
+        // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
+        return true;
+      }
+      i += m[0].length;
+    }
+    return false;
+  };
+  for (const line of lines) {
+    const kind = tracker.skipLineKind(line);
+    if (kind.skip) {
+      // 块标量正文（propertyLine=false）整行不扫；只扫 `suffix: &prompt |` 这类真实属性/头行。
+      if (kind.propertyLine && scanTokens(stripYamlCommentForAnchor(line), false)) return true;
+      continue;
+    }
+    if (scanTokens(stripYamlCommentForAnchor(line), true)) return true;
+  }
+  return false;
 }

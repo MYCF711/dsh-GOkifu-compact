@@ -12,6 +12,7 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import nodeOs from "node:os";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
@@ -1019,9 +1020,13 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
 
     // 实时配置写 ""，面板保存的 .pending 写 all：面板可展示待应用值，退出规划必须仍按实时 "" 清掉旧覆盖。
     // 夹具里必须有可被 all 接管的第三方活动 preset（含 compaction-basic），否则测不出 pending 是否漏读。
-    nodeFs.writeFileSync(patchFile, combinedPatch('""'), "utf8");
-    nodeFs.writeFileSync(`${patchFile}.pending`, combinedPatch("all"), "utf8");
-    t.eq(ui.readForeignPresetsSpecInfo(root, "desktop").value, "all", "面板默认读取 pending 展示待应用配置");
+    const livePendingBase = combinedPatch('""');
+    const pendingAllText = combinedPatch("all");
+    const sha = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+    nodeFs.writeFileSync(patchFile, livePendingBase, "utf8");
+    nodeFs.writeFileSync(`${patchFile}.pending`, pendingAllText, "utf8");
+    nodeFs.writeFileSync(`${patchFile}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: sha(livePendingBase), pendingSha256: sha(pendingAllText) }), "utf8");
+    t.eq(ui.readForeignPresetsSpecInfo(root, "desktop").value, "all", "面板默认读取有效 pending 展示待应用配置");
     const pendingPlan = ui.planForeignRows(root, "desktop");
     t.eq(pendingPlan.spec, "all", "默认规划与面板一致读 pending");
     t.eq(pendingPlan.rows.some((row) => row.id === "preset-ops-ptc"), true, "读 .pending 的 all 必须能生成第三方 preset 覆盖");

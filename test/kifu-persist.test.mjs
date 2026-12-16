@@ -77,7 +77,7 @@ function makePort(opts = {}) {
     },
     /** 只看写类操作（读/探测过滤掉），用于写序断言。 */
     writes() {
-      return ops.filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync"].includes(o.op));
+      return ops.filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync", "rmSync"].includes(o.op));
     },
   };
 }
@@ -808,6 +808,7 @@ tests["C717 基线 rename 后清 delta 失败：保留旧 delta/dirty，重试�
     t.eq(retry.ok, true, "故障解除后可继续 flush");
     t.eq(retry.baselineReplaced, true, "残留旧 delta 时重试必须升级全量重写基线，不能把新帧接在失效旧帧后面");
     t.eq(retry.deltaCleared, true, "重试成功后 delta 清理完成");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "", "重载前 delta 文件必须确实已清空（不是仅标志位为 true）");
     const reloaded = createPersistStore({ port: makePort().port, root }).load({ id: "s1", cwd: "D:/tmp/proj" });
     t.eq(
       Object.values(reloaded.graph.nodes).some((n) => String(n?.text ?? "").includes("只在重试时写入的新节点")),
@@ -829,21 +830,33 @@ tests["C718 readBaseline 只读 graph.json：delta 不可读也不改名/写盘/
       failWhen: (op, args) => op === "readFileSync" && args[0] === p.deltaFile,
     });
     const store = createPersistStore({ port: made.port, root });
+    const marker = p.historyIncompleteFile;
+    nodeFs.writeFileSync(marker, JSON.stringify({ version: 1 }), "utf8");
+    const assertReadBaselineContract = (ops, label) => {
+      t.eq(ops.every((o) => o.args[0] === p.graphFile), true, `${label}只允许访问 graph.json：${JSON.stringify(ops.map((o) => [o.op, String(o.args[0])]))}`);
+      t.eq(ops.every((o) => ["existsSync", "readFileSync", "statSync"].includes(o.op)), true, `${label}只允许只读探测/读取 graph.json`);
+      t.eq(ops.some((o) => o.op === "readFileSync" && o.args[0] === p.deltaFile), false, `${label}完全不访问 delta 文件`);
+      t.eq(ops.some((o) => ["writeFileSync", "renameSync", "rmSync", "mkdirSync"].includes(o.op)), false, `${label}不得写盘/改名/删除/创建目录`);
+      t.eq(nodeFs.existsSync(p.graphFile), true, `${label}有效基线文件不得被挪走`);
+      t.eq(nodeFs.existsSync(marker), true, `${label}不得删除已有 .history-incomplete 标记`);
+      t.eq(nodeFs.readFileSync(marker, "utf8"), JSON.stringify({ version: 1 }), `${label}保留既有标记原字节`);
+    };
+    const beforeOk = made.ops.length;
     const rb = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
     t.eq(rb.exists, true, "基线存在");
     t.eq(rb.ok, true, "有效 graph.json 读取成功（即使 delta 不可读）");
     t.eq(Object.keys(rb.graph.nodes).length, Object.keys(JSON.parse(toJSON(g)).nodes).length, "返回完整节点");
-    t.eq(made.ops.some((o) => o.op === "readFileSync" && o.args[0] === p.deltaFile), false, "完全不碰 delta 文件");
-    t.eq(made.writes().length, 0, "不得写盘/改名/创建目录");
-    t.eq(nodeFs.existsSync(p.graphFile), true, "有效基线不得被改名挪走");
+    assertReadBaselineContract(made.ops.slice(beforeOk), "成功读取路径");
     t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "not-a-valid-frame\n", "delta 文件保持原样");
 
     nodeFs.writeFileSync(p.graphFile, "{ 坏 json", "utf8");
+    const beforeBad = made.ops.length;
     const bad = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
     t.eq(bad.exists, true, "坏基线文件仍存在");
     t.eq(bad.ok, false, "坏 JSON 返回 ok:false");
     t.ok(typeof bad.error === "string" && bad.error.length > 0, "带出错误原因");
-    t.eq(made.writes().length, 0, "读坏基线也不触发任何修复写盘");
+    assertReadBaselineContract(made.ops.slice(beforeBad), "坏 JSON 路径");
+    t.eq(made.writes().length, 0, "两次 readBaseline 均不触发任何修复写盘/删除");
   });
 };
 
@@ -881,10 +894,13 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     const keep1 = nodePath.join(nodesDir, "n2.md");
     nodeFs.writeFileSync(keep1, "来自未加载 delta 的节点文档\n", "utf8");
     // 新语义：flush 会先尝试重新读取 delta 并合并；仍读失败时拒绝写盘并保留保护。
+    const mutationOps = (from) => made.ops.slice(from).filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync", "rmSync"].includes(o.op));
     failDeltaRead = true;
+    const beforeFirstFlush = made.ops.length;
     const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
     t.eq(first.ok, false, "delta 仍读失败时 G1 flush 拒绝写盘");
     t.eq(first.deltaUnreadable, true, "拒绝结果仍带不可读标记");
+    t.eq(mutationOps(beforeFirstFlush), [], "第一次恢复失败 flush 不得 write/rename/delete 任何文件");
     t.eq(nodeFs.existsSync(keep1), true, "加载 G2 不得解除 G1 保护；首次 tree 写仍不得删除文档");
 
     const keep2 = nodePath.join(nodesDir, "n3.md");
@@ -892,8 +908,10 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     failDeltaRead = false;
     nodeFs.writeFileSync(p.deltaFile, "unreadable-but-still-there\n", "utf8");
     failDeltaRead = true;
+    const beforeSecondFlush = made.ops.length;
     const second = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
     t.eq(second.ok, false, "G1 未恢复前稳态 tree 写仍拒绝");
+    t.eq(mutationOps(beforeSecondFlush), [], "第二次（稳态 tree）恢复失败 flush 也不得 write/rename/delete 任何文件");
     t.eq(nodeFs.existsSync(keep2), true, "G1 稳态 tree 写也不得按不完整图清理文档");
 
     // 完整 G2 不受 G1 不可读状态影响，仍可正常清理。

@@ -265,7 +265,11 @@ tests["R17-09 kifu-persist：截断状态标记持久化，重载后 tree 清理
     reloadedStore.clearHistoryTruncated("fixture-r17-history", reloaded.graph);
     const cleared = reloadedStore.flush({ id: "fixture-r17-history" }, reloaded.graph, { tree: true });
     t.eq(cleared.ok, true, "解除保护后落盘成功");
-    t.eq(nodeFs.existsSync(orphanDoc), false, "实际恢复并解除保护后才允许清理节点文档");
+    t.eq(nodeFs.existsSync(p.historyIncompleteFile), false, "修复基线替换成功后删除持久化不完整标记");
+    t.eq(nodeFs.existsSync(orphanDoc), true, "基线提交前的本轮清理仍受保护，不提前删缺失历史节点文档");
+    const clearedAgain = reloadedStore.flush({ id: "fixture-r17-history" }, reloaded.graph, { tree: true });
+    t.eq(clearedAgain.ok, true, "后续 tree 落盘成功");
+    t.eq(nodeFs.existsSync(orphanDoc), false, "实际恢复并解除保护后才允许在后续清理中删除节点文档");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -375,10 +379,11 @@ tests["R17-14 ui/apply：元数据发布失败留下的无 meta 暂存不可被�
     try { saveConfig({ maxTokens: "4096" }, { home }); } catch (error) { err = error; }
     nodeFs.renameSync = originalRename;
     t.ok(err !== null, "元数据发布失败时保存必须报错");
-    t.eq(nodeFs.existsSync(`${live}.pending`), true, "正文可能已发布但元数据缺失");
+    t.eq(nodeFs.existsSync(`${live}.pending`), false, "发布事务回滚后不得留下半份无 meta 的新暂存");
     t.eq(nodeFs.existsSync(`${live}.pending.meta.json`), false, "基线元数据确实未发布");
-    const check = validatePendingImported(live, nodeFs.readFileSync(`${live}.pending`, "utf8"));
-    t.eq(check.ok, false, "应用端必须拒绝无基线记录的新暂存/旧暂存");
+    const missingMetaPending = renderEngineBlock({ maxTokens: 4096 });
+    const check = validatePendingImported(live, missingMetaPending);
+    t.eq(check.ok, false, "应用端必须拒绝无基线记录的旧暂存");
     t.includes(String(check.reason), "缺少基线记录", "明确报告未提交或旧版暂存缺少基线记录");
   } finally {
     nodeFs.renameSync = originalRename;

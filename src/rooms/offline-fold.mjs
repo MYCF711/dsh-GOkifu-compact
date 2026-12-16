@@ -280,7 +280,7 @@ export function readDefaultModel(home, profile = "") {
     for (const line of lines) {
       if (probe.skipLine(line)) continue;
       const t = line.trim();
-      if (t === "" || t.startsWith("#") || t === "---" || t === "...") continue;
+      if (t === "" || t.startsWith("#") || /^(?:---|\.\.\.)(?:\s+#.*)?$/.test(t)) continue;
       if (t === "-" || /^-\s/.test(t)) {
         rootIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
         break;
