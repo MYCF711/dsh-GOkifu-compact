@@ -24,7 +24,6 @@ reviews:
     base_branches:
       - "^upstream-main$"
   path_filters:
-    - "!lib/**"
     - "!node_modules/**"
     - "!test/.harness/**"
     - "!evidence/**"
