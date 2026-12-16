@@ -1,5 +1,5 @@
 {
-  "total": 2305,
+  "total": 2306,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -91,7 +91,7 @@
     "graph-fixtures.test.mjs": 5,
     "graph-invariants.test.mjs": 1,
     "handoff-check.test.mjs": 33,
-    "host-baseline.test.mjs": 6,
+    "host-baseline.test.mjs": 7,
     "hot-inject.test.mjs": 32,
     "human-message.test.mjs": 15,
     "index-fingerprint.test.mjs": 2,
@@ -260,8 +260,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2689,
-  "passedAt": "2026-12-16T12:13:32.312Z",
+  "passed": 2690,
+  "passedAt": "2026-12-16T12:35:03.000Z",
   "skipped": 25,
   "failed": 6
 }

@@ -1,0 +1,80 @@
+{
+  "schema": "gokifu/dsh-host-baseline/v1",
+  "recordedAt": "2026-12-16T12:28:37.383Z",
+  "hostVersion": "0.3.0-rc.3",
+  "npmDistTag": "latest",
+  "acceptedRange": ">=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0",
+  "schemasteryInstalled": "3.20.1",
+  "packageDiffFromRc1": {
+    "coreImportedPackagesSourceUnchanged": [
+      "dsh-compaction",
+      "dsh-compaction-basic",
+      "dsh-llm",
+      "dsh-session"
+    ],
+    "sessionPersistenceSqliteSourceUnchanged": true,
+    "overriddenPresetsIdenticalToRc1": [
+      "standard",
+      "ptc",
+      "minimal",
+      "cordis"
+    ],
+    "officialPresetSha256": {
+      "standard": "c218f397bd59dc25064388c06e0940d21d6bf303bb8e2575c23eda283fbb6a2a",
+      "ptc": "79beac32279a727eb87dff00d0711b0ab993bd2ce079a93c503144692b28f92a",
+      "minimal": "fe16a3f788cda556b6c03029e4310a01e666ba749a26eca657911a1e3a71afc2",
+      "cordis": "43cdb2f654f0cc19da79da62cd3940215114b3ca298321ca6b1ec33aedccd3ca"
+    },
+    "notableHostChanges": [
+      "dsh-web-app/presets/chat.patch.yml adds optional-working-directory-context(required:false) and tool-registry-native(allow:web_search,web_fetch); chat remains not overridden",
+      "dsh-web-app adds cua.patch.yml and exports; CUA optional bundle migrates to built-in web-app rows via dsh-app-boot migrateCuaBundle",
+      "dsh-agent-loop accepts deprecated agents config with warning instead of failing validation",
+      "dsh-base/cordis.patch.yml comment-only change; four overridden presets unchanged"
+    ]
+  },
+  "snapshot": {
+    "patchSha256": "1cea76ea122aaef41a6f0d12921772c57512526b0748bfae2a04551890208c46",
+    "patchBytes": 23731,
+    "generatedFromRc3PresetsEqualsRepo": true,
+    "validateBundlePatchProblems": 0
+  },
+  "isolatedInstall": {
+    "dshVersion": "0.3.0-rc.3",
+    "command": "dsh plugin --profile web add <dsh-gokifu-compact.tgz>",
+    "exitCode": 0,
+    "profileBundles": [
+      "@deepseek-ai/dsh-base",
+      "@deepseek-ai/dsh-web-app",
+      "dsh-gokifu-compact"
+    ],
+    "dumpConfig": {
+      "patchedPresets": [
+        "preset-standard",
+        "preset-ptc",
+        "preset-minimal",
+        "preset-cordis"
+      ],
+      "presetChatKeepsCompactionBasic": true,
+      "presetChatHasRc3Fields": [
+        "optional-working-directory-context",
+        "tool-registry-native"
+      ]
+    },
+    "boot": {
+      "command": "DSH_HOME=<isolated> DSH_PROFILE=web dsh --profile web --port 0 --no-open",
+      "listenOk": true,
+      "stderrEmpty": true,
+      "buildStampWritten": true,
+      "uiRouteStateDuringBoot": "open",
+      "hasWebServer": true,
+      "injectErrors": 0
+    }
+  },
+  "compatibilitySamples": [
+    "0.2.0-rc.2",
+    "0.2.2-rc.2",
+    "0.3.0-rc.1",
+    "0.3.0-rc.3",
+    "0.3.0"
+  ]
+}

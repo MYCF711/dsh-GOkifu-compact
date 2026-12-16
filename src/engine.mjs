@@ -406,7 +406,7 @@ import { backfillSubagentOutcome, backfillSubagentRoute, listSubagentBackends } 
 export { backfillSubagentOutcome, backfillSubagentRoute, listSubagentBackends };
 
 export default class ChessCompactionEngine extends BasicCompactionEngine {
-  // ★ 注入清单**照抄父类**，不硬写（C707）：0.3.0-rc.1 的 `BasicCompactionEngine` 构造期要
+  // ★ 注入清单**照抄父类**，不硬写（C707）：0.3.0-rc.1 / rc.3 的 `BasicCompactionEngine` 构造期要
   //   `ctx.sessionProjections.register(...)`，它自己的 `static inject` 已经是
   //   `["llm","tokenMeter","sessions","sessionProjections"]`；0.2.2-rc.2 的父类只要前三项。
   //

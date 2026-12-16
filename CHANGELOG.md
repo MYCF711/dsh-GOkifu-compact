@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C725 | DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证 |
 | C724 | CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接 |
 | C723 | 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘 |
 | C722 | doctor 交叉共存告警：同 profile 的 billion-context / nano-context |
@@ -652,6 +653,18 @@
 # 更新记录
 
 ## 未发布
+
+### C725 · DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证
+
+npm `latest` 当日为 `@deepseek-ai/dsh@0.3.0-rc.3`（`schemastery` 3.20.1）。逐包对比 rc.1→rc.3 的实际源码与产物后，插件压缩核心无需改行为，本轮把基线、测试与验证证据补齐：
+
+- **兼容面继续覆盖且无洞**：`engines.dsh` 与 4 条 dsh peer 的 union（`>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`）同时接纳 `0.2.2-rc.2` / `0.3.0-rc.1` / **`0.3.0-rc.3`** / `0.3.0`；`schemastery ^3.20.0` 覆盖 3.20.1。`host-baseline` H1/H1b 增 rc.3 的 loose + strict semver 与完整 `evaluateManifest` 过闸断言。
+- **压缩核心与日志格式未变**：rc.1→rc.3 中插件直接 import 的 `dsh-compaction` / `dsh-compaction-basic` / `dsh-llm` / `dsh-session` 源码无改动，`dsh-session-persistence-sqlite` 无改动，注入面仍为 `llm/tokenMeter/sessions/sessionProjections`。
+- **四个被接管 preset 逐字未变**：`dsh-web-app/presets/{standard,ptc,minimal,cordis}.patch.yml` 与 rc.1 完全一致，用 rc.3 官方文件现算 `buildPatch` 与仓库 `cordis.patch.yml` 逐字一致（23731 B，sha256 `1cea76ea…`）；`dsh-base/cordis.patch.yml` 仅注释变化。
+- **rc.3 新行为未被误覆盖**：rc.3 的 `preset-chat` 新增 `optional-working-directory-context(required:false)` 与 `tool-registry-native`，`dsh-web-app` 新增 `cua.patch.yml` 并把 CUA 从可选 bundle 迁为内置（`dsh-app-boot` 的 `migrateCuaBundle`），`dsh-agent-loop` 把旧 `agents` 配置从硬报错降为警告。本包仍不接管 `chat`/CUA；`host-baseline` 新增 H6 钉住这四类 rc.3 新增行不得进入随包 patch。
+- **隔离真机安装与启动**：在全新 `DSH_HOME` 用 rc.3 CLI 执行 `dsh plugin --profile web add <本包 tgz>` 成功，`dsh.profile.bundles` 自动追加本包；`--dump-config` 显示四个编码 preset 被替换为 `dsh-gokifu-compact/engine`，`preset-chat` 保持 `compaction-basic` 且带上 rc.3 新字段；`DSH_PROFILE=web dsh --profile web --port 0 --no-open` 成功监听（stderr 为空），写出 `chess-context/build.json` 与 `ui-route.json`（state=open，hasWebServer=true），零 inject/构造错误。
+- **证据与文档**：新增 `evidence/dsh-0.3.0-rc.3-baseline.json`（rc.3 官方 preset 哈希、差异摘要、隔离安装/启动结果）；README 快照标注更新为 rc.3；历史 1.20.2 说明不改。
+- 验证：`host-baseline` 7 条全过（新增 H6）；全量测试 **2690 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，较 C724 新增 1 条回归、基线 2306 条）。
 
 ### C724 · CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接
 

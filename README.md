@@ -152,7 +152,7 @@ dsh plugin --profile desktop add <本仓库路径>
 > 若之前装过 1.15.x 的 `dsh-gokifu-preset` 包（或 profile 里留着 `preset-gokifu` 行），
 > 先 `dsh plugin --profile <p> remove dsh-gokifu-preset`，否则同名 preset 会重复注册。
 >
-> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**（当前快照：DSH `0.3.0-rc.1`）。
+> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**（当前快照：DSH `0.3.0-rc.3`；四个被接管 preset 与 rc.1 逐字相同）。
 > DSH 升级后需要维护者重跑 `node scripts/make-presets-override.mjs --write` 并发一版新插件
 > （生成器有「不新增 preset / 引擎行恰好 4 条 / `!!js` 表达式逐字保留」的机器判据，漏了会拒绝产出）。
 > 详见 [UPDATING.md](UPDATING.md)。
@@ -249,7 +249,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 
 | 质量基线 | 值 |
 |---|---|
-| 全量测试 | `node test/run.mjs` → **2689 passed**（当次输出 2026-12-16（UTC）；实测时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
+| 全量测试 | `node test/run.mjs` → **2690 passed**（当次输出 2026-12-16（UTC）；实测时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
 | 越界审计 | **0 条**（扫 26 个 `src/**/*.mjs` · **6 条规则** · 豁免 1 条） |
 | 文档索引 | **148 个文件 · 未索引 0** |
 | 文档数字同步 | **9 份文档 / 20 处锚点**全一致 |

@@ -1,5 +1,5 @@
 /**
- * host-baseline.test.mjs —— 宿主基线（DSH 0.3.0-rc.1）的机器判据
+ * host-baseline.test.mjs —— 宿主基线（DSH 0.3.0-rc.3）的机器判据
  *
  * 为什么要有这个文件：
  *   预发布宿主的兼容闸有三道，它们**都不报错、只静默失效**：
@@ -15,7 +15,7 @@
  * 本文件锁四件事：
  *   ① `engines.dsh` 与 4 条 `@deepseek-ai/dsh-*` peer 同一条基线，`schemastery` 跟上 0.3 的 3.20；
  *   ② 引擎的 `static inject` 含 `sessionProjections`（0.3 `BasicCompactionEngine` 构造期注册投影用）；
- *   ③ `cordis.patch.yml` 是 0.3.0-rc.1 的快照：只有 0.3 的工具行，0.2 的行与键一个不剩；
+ *   ③ `cordis.patch.yml` 与 0.3.0-rc.3 的四个被接管 preset 一致（与 rc.1 逐字相同）：只有 0.3 的工具行，0.2 的行与键一个不剩；
  *   ④ preset 顺序按 0.3 顺延（chat 占 2）——顺序错了 preset 选择器的位置就会漂。
  */
 
@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 
 // 范围判据只留一份：直接用安装校验器里的实现（它也是 install-link / E1 的判据），
 // 免得测试与校验器对「union 算什么」各有一套口径。
-import { compareVersion, rangeLowerBound, satisfies } from "./verify-install.mjs";
+import { compareVersion, evaluateManifest, rangeLowerBound, satisfies } from "./verify-install.mjs";
 
 const ROOT = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => nodeFs.readFileSync(nodePath.join(ROOT, rel), "utf8");
@@ -37,8 +37,8 @@ const PATCH = read("cordis.patch.yml");
 /**
  * 宿主接纳面：**两代同时覆盖**，各自开区间。
  *
- * 为什么不是单条 `^0.3.0-rc.1`：那会把 0.2 用户全拒在安装闸外（维护者自己也跑 0.2.2-rc.2）。
- * 为什么不是 `^0.2.0-rc.2`：caret 上界是 `<0.3.0-0`，0.3.0-rc.1 落在窗口外。
+ * 为什么不是单条 `^0.3.0-rc.3`：那会把 0.2 用户全拒在安装闸外（维护者自己也跑 0.2.2-rc.2）。
+ * 为什么不是 `^0.2.0-rc.2`：caret 上界是 `<0.3.0-0`，0.3 的 rc 线都落在窗口外。
  * 预发布不能靠 caret 跨界（AGENTS.md §19），只能显式 union。
  *
  * **为什么是三段，不是两段**：标准 semver（不带 `includePrerelease`）有一条 prerelease 规则 ——
@@ -57,7 +57,7 @@ const DSH_PEERS = [
 
 export const tests = {};
 
-tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.3，两代实测版本都进得来"] = (t) => {
+tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.3（含最新 rc.3），两代实测版本都进得来"] = (t) => {
   t.eq(PKG.engines?.dsh, HOST_RANGE, "engines.dsh 必须是显式 union（预发布不能用 caret 跨界）");
   for (const name of DSH_PEERS) {
     t.eq(PKG.peerDependencies?.[name], HOST_RANGE, `${name} 必须与 engines.dsh 同一条接纳面`);
@@ -71,21 +71,30 @@ tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.
   // 真判断，不是字面量比对：维护者当前跑的宿主与本次适配目标都必须满足。
   t.eq(satisfies("0.2.2-rc.2", HOST_RANGE), true, "0.2.2-rc.2（维护者当前宿主）必须装得上");
   t.eq(satisfies("0.2.0-rc.2", HOST_RANGE), true, "原下限不许悄悄抬高");
-  t.eq(satisfies("0.3.0-rc.1", HOST_RANGE), true, "本次适配目标");
+  t.eq(satisfies("0.3.0-rc.1", HOST_RANGE), true, "上一版适配目标继续保持兼容");
+  t.eq(satisfies("0.3.0-rc.3", HOST_RANGE), true, "本次最新版适配目标（0.3.0-rc.3）");
   t.eq(satisfies("0.3.0", HOST_RANGE), true, "0.3 正式版要在窗口内");
   t.eq(satisfies("0.1.9", HOST_RANGE), false, "0.1 线不支持");
   t.eq(satisfies("0.4.0", HOST_RANGE), false, "0.4 线未验证，不许静默接纳");
 
   // 两种语义都要过：宿主闸用 includePrerelease，别的工具用默认语义。
   // 只过前者 = 装得上但声明面有洞（C707 就是被维护者的实测挑出这一处）。
-  for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.2.1"]) {
+  for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.2.1"]) {
     t.eq(satisfies(v, HOST_RANGE, { includePrerelease: false }), true, `${v} 在标准 semver 下也必须满足（缺 core 相同的比较子会判 false）`);
   }
   t.eq(satisfies("0.4.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.4 线同样不许进");
+
+  // 用安装校验器的完整清单判据逐版本过闸（不只是字符串 satisfies）：rc.3 与 rc.1 都应零问题、零 pre-release 警告。
+  for (const host of ["0.2.2-rc.2", "0.3.0-rc.1", "0.3.0-rc.3"]) {
+    const verdict = evaluateManifest(PKG, { hostVersion: host });
+    t.eq(verdict.ok, true, `${host} 完整清单过闸：${JSON.stringify(verdict)}`);
+    t.eq(verdict.metadataWarnings ?? [], [], `${host} 在严格语义下也零警告`);
+  }
 };
 
 tests["H1b semver 自检：prerelease 比较按 semver 规则（防「永远绿」）"] = (t) => {
   t.eq(compareVersion("0.3.0-rc.1", "0.3.0-0"), 1, "rc.1 > 0");
+  t.eq(compareVersion("0.3.0-rc.3", "0.3.0-rc.1"), 1, "rc.3 > rc.1");
   t.eq(compareVersion("0.3.0", "0.3.0-rc.9"), 1, "正式版 > 预发布");
   t.eq(compareVersion("0.2.2-rc.2", "0.3.0-0"), -1, "0.2 线低于 0.3 线");
   // 判据与安装校验器共用同一份实现，所以 caret 也认（旧版只认 >=/<）：
@@ -128,7 +137,7 @@ tests["H2 注入面跟随父类：子类照抄 BasicCompactionEngine.inject，�
   t.eq(derive(V3), V3, "0.3：不丢 sessionProjections");
 };
 
-tests["H3 补丁快照：cordis.patch.yml 必须是 0.3.0-rc.1 生成的（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {
+tests["H3 补丁快照：cordis.patch.yml 与 0.3.0-rc.3 四个被接管 preset 一致（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {
   t.includes(PATCH, "- id: tool-document", "0.3 把 tool-office 改名为 tool-document");
   t.includes(PATCH, "- id: tool-registry-ptc", "0.3 把 tool-executor-ptc 改名为 tool-registry-ptc");
   t.notIncludes(PATCH, "dsh-tool-office", "0.2 的 tool-office 行不许留在 0.3 的 preset 覆盖里");
@@ -162,4 +171,14 @@ tests["H5 chat 明确不接管：patch 里不许生成 preset-chat 覆盖块"] =
   // 反向守卫：不许为了「不接管 chat」把该接管的四个也删掉（H3/H4 只看单个块，这里看总数）。
   const blocks = [...PATCH.matchAll(/^- id: preset-(\w+)\s*$/gm)].map((m) => m[1]);
   t.eq(blocks, ["standard", "ptc", "minimal", "cordis"], "覆盖块恰好四个、且顺序固定");
+};
+
+tests["H6 DSH 0.3.0-rc.3 只能接管四个编码 preset：rc.3 chat 新增字段与 cua 行不得被本包快照带入"] = (t) => {
+  // rc.3 的 chat preset 新增 optional-working-directory-context（required:false）与 tool-registry-native，
+  // dsh-web-app 还把 CUA 拆进 cua.patch.yml；这四个被接管 preset 与 rc.1 逐字相同。若有人误把 chat/cua 快照
+  // 一并生成进来，会让插件覆盖掉 rc.3 新的官方行为，所以钉住产物边界。
+  t.eq(PATCH.includes("optional-working-directory-context"), false, "不得把 rc.3 chat 的目录上下文行带进四 preset 快照");
+  t.eq(PATCH.includes("tool-registry-native"), false, "不得把 rc.3 chat 的 tool-registry-native 带进四 preset 快照");
+  t.eq(PATCH.includes("cua-runtime"), false, "不得把 rc.3 web-app 的 CUA runtime 行带进本包 patch");
+  t.eq(PATCH.includes("ui-cua"), false, "不得接管 rc.3 的 CUA 设置行");
 };

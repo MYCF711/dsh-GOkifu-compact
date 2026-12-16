@@ -75,7 +75,7 @@ function summaryResult(text = `## 目标\n- 归档补折\n\n## 已建立事实\n
 }
 
 /**
- * 假宿主按**真实形状**造：`0.2.2-rc.2` 与 `0.3.0-rc.1` 的 `SubagentService`
+ * 假宿主按**真实形状**造：`0.2.2-rc.2` 与 `0.3.0-rc.1` / `rc.3` 的 `SubagentService`
  * 都没有 `list()`，注册表是类字段 `providers: Map<string, provider>`；
  * `startActivation(spec)` 从**顶层**取 `parent` / `prompt` / `outputSchema`。
  *
@@ -555,7 +555,7 @@ tests["⑫ 后端枚举按宿主真实形状：服务没有 list()，注册表�
   const { mod } = await load();
   const { listSubagentBackends } = mod;
 
-  // 真实形状（0.2.2-rc.2 / 0.3.0-rc.1 都长这样）：没有 list，只有 providers。
+  // 真实形状（0.2.2-rc.2 / 0.3.0-rc.1 / rc.3 都长这样）：没有 list，只有 providers。
   // 只认 list 的实现会返回 []，按钮于是恒报「没有可用的子代理后端」。
   const real = { providers: new Map([["spawn", {}], ["fork", {}]]), getProvider: (n) => (n === "spawn" ? {} : undefined) };
   t.eq(listSubagentBackends(real).join(","), "spawn,fork", "必须从 providers 注册表读出后端名");

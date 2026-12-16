@@ -42,7 +42,7 @@ export function backfillSubagentOutcome(result) {
 /**
  * 列出宿主 `subagents` 服务已注册的后端名。
  *
- * 为什么不能只写 `runtime.list?.()`：`0.2.2-rc.2` 与 `0.3.0-rc.1` 的 `SubagentService`
+ * 为什么不能只写 `runtime.list?.()`：`0.2.2-rc.2` 与 `0.3.0-rc.1` / `rc.3` 的 `SubagentService`
  * **都没有 `list()`**（方法表里只有 `registerProvider` / `getProvider` / `expectProvider` /
  * `startActivation` / `capacityOf` / `rootOf` …）。真正的注册表是类字段 `providers`
  * （`Map<string, provider>`），实例上可读。只认 `list` 的后果是：补折按钮在**任何**宿主上

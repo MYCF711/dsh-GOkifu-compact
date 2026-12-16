@@ -3,7 +3,7 @@
  *
  * ## 为什么要有这条
  *
- * 0.3.0-rc.1 引入 `@deepseek-ai/dsh-session-persistence-sqlite`，落盘形态完全不同：
+ * 0.3.0-rc.1 起引入 `@deepseek-ai/dsh-session-persistence-sqlite`（rc.3 未变），落盘形态完全不同：
  *   · JSONL（默认，`dsh-base` 的 preset 仍是它）：`<home>/sessions/<projectKey>/<id>/session.v4.jsonl.zstd`
  *     —— **id 在目录名**，文件名只有 `session.<version>.jsonl.zstd`，不含 id；
  *   · SQLite（可选，本版没有任何 preset 注册）：`<root>/.segments/sessions.sqlite`
