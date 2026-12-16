@@ -734,7 +734,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   #graph(session) {
     const key = session.id;
     let g = this.graphs.get(key);
-    if (g !== undefined) return g;
+    if (g !== undefined) {
+      // I8：delta 首次读失败时缓存图只含基线；后续访问尝试重新读取并合并，成功后清掉 broken 标记。
+      if (this.persist.isDeltaUnreadable?.(key, g) === true) {
+        const retried = this.persist.retryDeltaRecovery?.({ id: key }, g);
+        if (retried?.ok === true) this.brokenDeltas.delete(key);
+      }
+      return g;
+    }
     // ★ A2-2 行为变更①：读不出/版本不符不再静默建空图 —— R01 返回 repaired + 原因，这里打一行 warn。
     const loaded = this.persist.load({ id: key, cwd: session.cwd });
     if (loaded.deltaDropped) this.brokenDeltas.add(key);
@@ -1238,6 +1245,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         let collected = [];
         let lastHeaderState = "none";
         let allWrongIdentity = false;
+        let headerOnlyFallback = null;
         for (const candidate of candidates) {
           const events = [];
           let headerState = "none";
@@ -1275,16 +1283,42 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
               (headerState === "none" && (Number(stats.bytes) || 0) > 0));
           const validIdentity = !readError && stats.foreignSessionHeader !== true && !wrongIdentity;
           if (validIdentity) {
-            chosenLog = candidate;
-            collected = events;
+            if (events.length > 0) {
+              chosenLog = candidate;
+              collected = events;
+              logStream = stats;
+              lastHeaderState = headerState;
+              break;
+            }
+            const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
+            if (corrupt) {
+              // 损坏且零事件：保留为选中候选，让后面的 logCorrupt 分支保留待补，而不是当空历史。
+              chosenLog = candidate;
+              collected = events;
+              logStream = stats;
+              lastHeaderState = headerState;
+              break;
+            }
+            // 只有匹配文件头、没有截止点前事件的日志：先记录为兜底，继续尝试其它候选；
+            // 只有排除所有能给出历史的候选后，才用它确认“截止点前历史为空”。
+            if (headerOnlyFallback === null) headerOnlyFallback = { candidate, stats, headerState };
+            continue;
+          }
+          if (stats.foreignSessionHeader === true || readError || wrongIdentity) {
+            // 其它候选无效：继续寻找下一个；stats 留在最后只用于未选到候选时的诊断。
+          }
+          if (chosenLog === null) {
             logStream = stats;
             lastHeaderState = headerState;
-            break;
           }
-          logStream = stats;
-          lastHeaderState = headerState;
           allWrongIdentity = allWrongIdentity || headerState === "mismatch" || headerState === "missing" ||
             (headerState === "none" && (Number(stats.bytes) || 0) > 0) || stats.foreignSessionHeader === true;
+        }
+        if (chosenLog === null && headerOnlyFallback !== null) {
+          chosenLog = headerOnlyFallback.candidate;
+          collected = [];
+          logStream = headerOnlyFallback.stats;
+          lastHeaderState = headerOnlyFallback.headerState;
         }
         const logReadError = logStream !== null && logStream.readError === true;
         const logUnsupported = logStream !== null && logStream.unsupported === true;
@@ -1479,6 +1513,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (result?.ok === true) this.fullFlushPending.delete(id);
       else this.fullFlushPending.add(id);
     }
+    if (result?.ok === true && result?.wroteBaseline === true) this.brokenDeltas.delete(id);
     // ★ C656：回收闸门要判「这张图到底落稳了没有」—— 只信 persist 的返回值，不信"我调过 flush"。
     this.#noteFlush(id, result, { full: mustFull });
     if (!result.ok) {
@@ -3502,13 +3537,28 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   磁盘图只用于"这张图还不在内存里"的情况。
         const resident = this.graphs.get(id);
         let graph = resident ?? null;
-        if (graph === null) {
+        if (graph !== null) {
+          // I8/I9：常驻图仍因之前 EIO 缺增量时，先尝试恢复；恢复成功前或图不完整时拒绝补折。
+          if (this.persist.isDeltaUnreadable?.(id, graph) === true) {
+            const retried = this.persist.retryDeltaRecovery?.({ id }, graph);
+            if (retried?.ok !== true) continue;
+            this.brokenDeltas.delete(id);
+          }
+          if (this.persist.isIncompleteGraph?.(graph) === true) continue;
+        } else {
           const loaded = this.persist.load({ id, cwd: "" });
           // A2/I8：delta 未读/不完整的图不得进入面板补折（其全量提交会覆盖/清空尚未读到的增量）。
           if (loaded?.incomplete === true || loaded?.deltaUnreadable === true) continue;
           graph = loaded?.graph ?? null;
           if (graph === null) continue;
-          this.graphs.set(id, graph);
+          // 不覆盖并发/其它调用方已经放入的常驻图对象。
+          const existing = this.graphs.get(id);
+          if (existing !== undefined && existing !== null) {
+            if (this.persist.isDeltaUnreadable?.(id, existing) === true || this.persist.isIncompleteGraph?.(existing) === true) continue;
+            graph = existing;
+          } else {
+            this.graphs.set(id, graph);
+          }
         }
         // ★ C527：**一次 tick 里连续补**。大会话的缺口动辄上万事件，一次一段的话
         //   30 分钟补一段 ≈ 要补好几天（真机 00b50089：缺口 1.04M tok ≈ 7 段）。
@@ -3739,7 +3789,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       unpin = this.#pinGraph(id, "offline");
       const graph = this.graphs.get(id);
       if (graph === undefined || graph === null) return null;
-      if (this.persist.isDeltaUnreadable?.(id) === true) {
+      if (this.persist.isDeltaUnreadable?.(id, graph) === true) {
         return { tier: "offline", folded: 0, chunks: 0, stopped: "delta-unreadable", partial: true };
       }
       // 会话日志在 <home>/sessions/**，而 graphDir = <home>/chess-context/sessions

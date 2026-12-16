@@ -1535,6 +1535,9 @@ export function saveConfig(patch, options = {}) {
   let backup = null;
   let backupSkipped = null;
   let lastConfig = null;
+  // 先解析并校验**全部**目标（语法、密钥、同值跳过），任何一项失败都在写任何备份/暂存前抛错，
+  // 避免被拒绝的保存留下前几个 preset 的 .pending 被之后的 apply 命令应用。
+  const plans = [];
   for (const preset of presets) {
     const parsed = parseEngineBlock(preset.text);
     if (parsed === null) continue;
@@ -1544,17 +1547,18 @@ export function saveConfig(patch, options = {}) {
     const next = { ...parsed.config, ...clean };
     lastConfig = next;
     const block = renderEngineBlock(next, parsed.indent, parsed.commentLines);
-    // ★ C664：`preset.text` 已是生效文本（pending 优先）⇒ 同值判断天然正确。
     const text = preset.text.replace(parsed.raw, block);
     if (text === preset.text) continue;
     const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-    // 密钥面：源文件里已有密钥样式 ⇒ 不复制整份文件（否则每个备份都是明文副本）。
-    // 新块里出现源文件没有的密钥样式 ⇒ 直接拒绝写（防止页面把密钥带进来）。
     const secretInSource = findSecretLike(preset.text);
     const secretInNew = findSecretLike(block).filter((key) => !secretInSource.includes(key));
     if (secretInNew.length > 0) {
       throw new Error(`拒绝写入疑似密钥（${secretInNew.join("、")}）：密钥不得进 preset，也不得进备份`);
     }
+    plans.push({ preset, text, pendingPath, secretInSource });
+  }
+  // 全部通过后再备份并写 staging。
+  for (const { preset, text, pendingPath, secretInSource } of plans) {
     if (secretInSource.length > 0) {
       backupSkipped = {
         file: preset.file,
@@ -1562,7 +1566,6 @@ export function saveConfig(patch, options = {}) {
         reason: "preset 含疑似密钥，已跳过明文备份（旧备份也不会被这份密钥覆盖）",
       };
     } else {
-      // 同一毫秒内多次保存（或一次保存命中多个 preset）时也不能互相覆盖。
       const stamp = `${Date.now()}`;
       let candidate = `${preset.file}${BACKUP_MARK}${stamp}`;
       let n = 1;
@@ -1571,11 +1574,9 @@ export function saveConfig(patch, options = {}) {
         candidate = `${preset.file}${BACKUP_MARK}${stamp}-${n}`;
       }
       backup = candidate;
-      // ★ C664：备份源 pending 优先 —— 保存不再改实时文件，备份实时文件会让连存 8 次的备份完全一样。
       nodeFs.copyFileSync(nodeFs.existsSync(pendingPath) ? pendingPath : preset.file, backup);
       pruned.push(...pruneBackups(preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
-    // ★ C664：写 staging，不写实时文件。
     nodeFs.writeFileSync(pendingPath, text, "utf8");
     staged.push({ file: preset.file, pending: pendingPath });
     changed.push(preset.file);
@@ -1644,7 +1645,8 @@ function parseForeignPresetScalar(rawRest) {
     if (!/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
     return value.trim();
   }
-  const hash = raw.indexOf("#");
+  // 无引号 YAML 标量中只有空白后的 `#` 才是注释；`all#draft` 是完整字符串。
+  const hash = raw.search(/[ \t]#/);
   return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
 }
 
@@ -1725,6 +1727,30 @@ function parseInlineFlowMap(rawRest) {
   return map;
 }
 
+/** 把 `key: rest` 行按引号外的第一个冒号拆开（只用于直接配置键扫描）。 */
+function splitDirectMappingEntry(content) {
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && content[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < content.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === ":" && depth === 0) {
+      const key = parseForeignPresetScalar(content.slice(0, i));
+      if (key === null || key === "") return null;
+      return { key, rest: content.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
 /** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets`（含引号 ID / 内联 config / 显式关闭）。 */
 function matchForeignPresetsSpecDetailed(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -1752,10 +1778,10 @@ function matchForeignPresetsSpecDetailed(text) {
       if (innerLead <= blockIndent) break;
       if (directIndent === null) directIndent = innerLead;
       if (innerLead === directIndent) {
-        const cfg = /^config[ \t]*:(.*)$/.exec(innerContent);
-        if (cfg !== null) {
+        const direct = splitDirectMappingEntry(innerContent);
+        if (direct !== null && direct.key === "config") {
           configIndex = j;
-          configInlineRest = cfg[1].trim();
+          configInlineRest = direct.rest.trim();
           break;
         }
       }
@@ -1783,9 +1809,9 @@ function matchForeignPresetsSpecDetailed(text) {
       if (innerLead <= configIndent) break;
       if (fieldIndent === null) fieldIndent = innerLead;
       if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量正文里的同名字样不算直接配置
-      const m = /^foreignPresets[ \t]*:(.*)$/.exec(innerContent);
-      if (m === null) continue;
-      const value = parseForeignPresetValue(m[1]);
+      const direct = splitDirectMappingEntry(innerContent);
+      if (direct === null || direct.key !== "foreignPresets") continue;
+      const value = parseForeignPresetValue(direct.rest);
       if (value === null) return { found: true, value: null, error: "无法解析 config.foreignPresets 标量" };
       return { found: true, value, error: null };
     }
@@ -1828,6 +1854,22 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
   // 不读机器级 `$DSH_HOME/cordis.patch.yml`：那是本插件自己写的产物（覆盖行从别人的 preset 抄来）。
   const userState = options?.userState === undefined ? readUserForeignPresetsState(home, profile) : options.userState;
   if (userState !== null) return userState;
+  /** 详细解析 bundle preset 的 foreignPresets：解析错误必须保留（不能当未命中/关闭）。 */
+  const hitPresetFile = (file, extraError = null) => {
+    const hit = matchForeignPresetsSpecDetailed(file?.text);
+    if (!hit.found) return null;
+    const fileName = file?.file ?? null;
+    if (hit.error !== null) {
+      const own = `bundle preset 的 foreignPresets 写法无法识别：${hit.error}`;
+      return {
+        value: "",
+        source: "preset",
+        file: fileName,
+        error: extraError !== null ? `${extraError}；${own}` : own,
+      };
+    }
+    return { value: hit.value, source: "preset", file: fileName, error: extraError };
+  };
   try {
     const includePending = options?.includePending !== false;
     if (options?.presetScan !== undefined) {
@@ -1842,8 +1884,8 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
       }
       const presetFiles = Array.isArray(scan?.files) ? scan.files : [];
       for (const file of presetFiles) {
-        const hit = matchForeignPresetsSpec(file?.text);
-        if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null, error: null };
+        const hit = hitPresetFile(file);
+        if (hit !== null) return hit;
       }
       return { value: "", source: "default", file: null, error: null };
     }
@@ -1863,31 +1905,29 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
         manifestChecked: true,
         bundles: manifest.ok ? manifest.bundles : [],
       });
-      if (!detailed.complete && manifestError === null) {
-        return {
-          value: "",
-          source: "default",
-          file: null,
-          error: `无法读取 bundle preset：${detailed.errors[0] ?? "未知读取错误"}`,
-        };
+      const detailError = !detailed.complete ? `无法读取 bundle preset：${detailed.errors[0] ?? "未知读取错误"}` : null;
+      if (detailError !== null && manifestError === null) {
+        return { value: "", source: "default", file: null, error: detailError };
       }
       presetFiles = detailed.files;
       if (manifestError !== null) {
+        // 清单错误与详细发现错误都要保留，不能后续错误覆盖前者。
+        const combinedError = detailError === null ? manifestError : `${manifestError}；${detailError}`;
         for (const file of presetFiles) {
-          const hit = matchForeignPresetsSpec(file?.text);
-          if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null, error: manifestError };
+          const hit = hitPresetFile(file, combinedError);
+          if (hit !== null) return hit;
         }
         return {
           value: "",
           source: "default",
           file: null,
-          error: manifestError,
+          error: combinedError,
         };
       }
     }
     for (const file of presetFiles) {
-      const hit = matchForeignPresetsSpec(file?.text);
-      if (hit !== null) return { value: hit, source: "preset", file: file?.file ?? null, error: null };
+      const hit = hitPresetFile(file);
+      if (hit !== null) return hit;
     }
   } catch (error) {
     return { value: "", source: "default", file: null, error: `无法读取 bundle preset：${String(error?.message ?? error)}` };

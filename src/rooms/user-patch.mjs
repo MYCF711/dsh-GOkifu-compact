@@ -269,18 +269,12 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     return trimmed !== "" && !trimmed.startsWith("#");
   });
   let next;
+  const hasDocMarker = significant[0]?.trim() === "---";
+  const rootSig = hasDocMarker ? significant.slice(1) : significant;
   if (significant.length === 0) {
     next = base.trim() === "" ? section + LF : `${base.replace(/\s+$/, "")}${LF}${LF}${section}${LF}`;
-  } else if (/^\[\]\s*(?:#.*)?$/.test(significant[0].trim())) {
-    if (significant.length !== 1) {
-      return {
-        needed: false,
-        next: homePatchText ?? "",
-        ids: [],
-        foreignConflict,
-        layoutError: "无法安全合并机器级 patch：`[]` 空列表后还有其它根内容",
-      };
-    }
+  } else if (rootSig.length === 1 && /^\[\]\s*(?:#.*)?$/.test(rootSig[0].trim())) {
+    // 文档头之后的空列表（`---\n  []`）就是实际根节点：替换为空列表再追加托管列表。
     const kept = [];
     for (const line of baseLines) {
       if (/^\s*\[\]\s*(?:#.*)?$/.test(line)) {
@@ -292,11 +286,18 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     }
     while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
     next = kept.length === 0 ? section + LF : `${kept.join(LF)}${LF}${section}${LF}`;
-  } else if (/^(?:-\s|-$)/.test(significant[0]) || significant[0].trim() === "---") {
-    // `---` 文档标记之后也只能是顶层序列（或空）；已有序列的续行必须缩进。顶层映射键拼在
-    // 序列后面会得到非法 YAML，同样按不支持的根布局拒绝。
-    const rootLines = significant[0].trim() === "---" ? significant.slice(1) : significant;
-    const invalidRoot = rootLines.find((line) => !(line.startsWith(" ") || line.startsWith("\t") || /^(?:-\s|-$)/.test(line)));
+  } else if (rootSig.length === 0 || /^(?:-\s|-$)/.test(rootSig[0])) {
+    // 已有根序列（列 0）才可在末尾追加；`---` 之后或序列续行都不能拼出第二根/非法缩进。
+    if (hasDocMarker && rootSig.length > 0 && /^\s/.test(rootSig[0])) {
+      return {
+        needed: false,
+        next: homePatchText ?? "",
+        ids: [],
+        foreignConflict,
+        layoutError: "无法安全合并机器级 patch：文档头后的根节点使用缩进，无法确认可继续追加序列",
+      };
+    }
+    const invalidRoot = rootSig.find((line) => !(line.startsWith(" ") || line.startsWith("\t") || /^(?:-\s|-$)/.test(line)));
     if (invalidRoot !== undefined) {
       return {
         needed: false,

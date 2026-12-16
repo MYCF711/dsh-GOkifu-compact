@@ -17,6 +17,8 @@
  */
 
 export const PKG_NAME = "dsh-gokifu-compact";
+import { createBlockScalarTracker, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
+
 export const ENTRY_ID = "gokifu-compact";
 
 /**
@@ -132,10 +134,20 @@ export function engineBlock() {
  */
 export function parseEngineBlock(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
+  // 以便 `config: |` 仍按不支持的写法报错。
+  const tracker = createBlockScalarTracker();
+  const rawSkip = lines.map((line) => tracker.skipLine(line));
+  const skip = rawSkip.map((skipped, i) => {
+    if (!skipped) return false;
+    const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+    return !isBlockScalarHeader(lines[i].slice(lead));
+  });
   const idRe = /^(\s*)-\s*id\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   let start = -1;
   let indent = "";
   for (let i = 0; i < lines.length; i += 1) {
+    if (skip[i]) continue;
     const m = idRe.exec(lines[i]);
     if (m) {
       start = i;
@@ -169,6 +181,7 @@ export function parseEngineBlock(text) {
   let fieldIndent = -1;
   let configError = null;
   for (let i = start + 1; i < end; i += 1) {
+    if (skip[i]) continue;
     const line = lines[i];
     if (line.trim().length === 0) continue;
     const lead = /^(\s*)/.exec(line)[1].length;
@@ -214,6 +227,54 @@ export function parseEngineBlock(text) {
   return configError === null
     ? { indent, raw, config, commentLines: [] }
     : { indent, raw, config, commentLines: [], configError };
+}
+
+/** 旧版预设迁移：只把引擎块的直接 `name:` 行改为新入口，保留配置与注释原样。 */
+export function rewriteEngineName(raw) {
+  const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
+  const idRe = /^(\s*)-\s*id\s*:\s*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  let start = -1;
+  let idIndent = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = idRe.exec(lines[i]);
+    if (m) { start = i; idIndent = m[1].length; break; }
+  }
+  if (start < 0) return null;
+  const directIndent = idIndent + 2;
+  let fieldIndent = null;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "" || /^\s*#/.test(line)) continue;
+    const lead = (/^\s*/.exec(line) ?? [""])[0].length;
+    if (lead <= idIndent && /^-\s+/.test(line.trim())) break;
+    if (lead <= idIndent) break;
+    if (fieldIndent === null) fieldIndent = lead;
+    if (lead !== fieldIndent) continue;
+    const content = line.slice(lead);
+    const colon = content.indexOf(":");
+    if (colon <= 0) continue;
+    const key = content.slice(0, colon).trim().replace(/^['"]|['"]$/g, "");
+    if (key !== "name") continue;
+    const rest = content.slice(colon + 1);
+    // 保留行尾注释（引号外的空白 + #）。
+    let comment = "";
+    let quote = null;
+    for (let k = 0; k < rest.length; k += 1) {
+      const ch = rest[k];
+      if (quote !== null) {
+        if (quote === "'" && ch === "'" && rest[k + 1] === "'") k += 1;
+        else if (quote === '"' && ch === "\\") k += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "#" && k > 0 && /[ \t]/.test(rest[k - 1])) { comment = ` ${rest.slice(k).trim()}`; break; }
+    }
+    const indent = " ".repeat(lead);
+    lines[i] = `${indent}name: '${PKG_NAME}/engine'${comment}`;
+    return lines.join("\n");
+  }
+  return null;
 }
 
 /** 解析单行 YAML 标量（引号、转义、行尾注释；不把注释当值）。 */

@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C727 | CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存 |
 | C726 | CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离 |
 | C725 | DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证 |
 | C724 | CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接 |
@@ -654,6 +655,16 @@
 # 更新记录
 
 ## 未发布
+
+### C727 · CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存
+
+逐项处理 fork PR #2 第二轮整体审查（review `6373857340`，19 条行内意见 + 2 条 Architecture Major）：
+
+- **持久化恢复（I8–I11）**：`kifu-persist` 的 delta 不可读状态改按图对象绑定（`graphRecovery` WeakMap + `unreadableBySession`），G2 成功加载不会解除 G1 的保护；`flush`/新增 `retryDeltaRecovery` 恢复时整体 try/catch，读取/解析/重放异常返回失败而不逸出并保留原图、dirty 与磁盘；恢复合并检测本地新建节点/边与磁盘 delta 的 ID 冲突，重新分配并同步更新 node/edge 引用、order、rootUserNodeIds、foldMarks 与 dirty；坏尾/旧基线帧/截断加载及恢复成功后强制全量替换基线并清空 delta，健康小增量仍可普通追加。
+- **引擎接入**：缓存图在继续访问或自动补折前尝试 `retryDeltaRecovery`，不完整/仍不可读图不得补折且不得被磁盘 `load` 覆盖已有常驻图；恢复成功后清除 `brokenDeltas` 与不完整保护。
+- **preset/YAML 与用户层（I4–I7/I12–I14）**：`foreign-presets` 只抽顶层与 `insert:` 直接子项，锚点按出现顺序判断，未声明 `dsh.bundle.patch` 按空列表，同 ID 的 `disabled:false` 等部分更新不遮蔽较早原生候选；`parseEngineBlock` 跳过块标量正文（保留头行检查 config 错误），旧预设迁移改为 `rewriteEngineName` 仅改直接 `name:` 行并保留配置与注释；`planHomePatch` 支持文档头后的缩进空列表并拒绝缩进根映射。
+- **UI 与日志/宿主差量（I15–I19/I1）**：`saveConfig` 先完成全部 preset 解析/渲染/密钥校验，再写备份与 `.pending`；`foreignPresets` 支持带引号直接键与无引号值内 `#` 仅在空白后截断，manifest/detailed/preset 详细解析错误均保留；zstd 坏帧按实际消费范围计数，提前停止后的坏帧不计入实时回放；`cordis.patch.yml` 用条件禁用配对同时兼容 0.2/0.3 的 `tool-document`/`tool-office` 与 `tool-registry-ptc`/`tool-executor-ptc`；doctor 根布局无法安全合并时输出 warn。
+- 新增共享房间 `src/rooms/yaml-block-scalar.mjs`（房间集合 39 个）与 `test/coderabbit-r3.test.mjs`（8 条）并补强 CR2/H3/C720/install-link 夹具；全量测试 **2711 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，基线新增 8 条回归）。
 
 ### C726 · CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离
 

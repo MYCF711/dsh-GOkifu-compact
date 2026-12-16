@@ -27,13 +27,14 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDirLink, inspectSpec, realPathOrNull, removeDirLink, samePath, statLink, toLinkSpec } from "./link-path.mjs";
-import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
+import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, rewriteEngineName, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
 
 // ★ A2-1（2026-10-30）：preset 块格式的唯一事实已搬到 src/rooms/preset-format.mjs（R13 子房间）。
 //   这里保留**同名兼容再导** —— test/ui.test.mjs、test/ui-config.test.mjs、test/install-link.test.mjs
 //   都从 scripts/install.mjs 取这些符号；删掉这行不会让文件加载失败，而是让 ui(38/16)/
 //   ui-config(8/5)/ui-security(19/6) 在**运行期**红（导入得 undefined，不是 SyntaxError）。
 export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS };
+export { rewriteEngineName };
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 /**
@@ -466,10 +467,12 @@ export function run(argv = process.argv.slice(2)) {
     }
     if (hasOurs && hasOurId && !hasEngineName) {
       // 迁移：v1.8 之前 preset 里写的是包根名（那时根就是引擎）；现在根是 UI，引擎在 /engine。
+      // 只改 name 行，完整保留用户现有 config（不拿解析到一半的配置重写实时文件）。
       const parsed = parseEngineBlock(t.text);
-      const next = parsed === null ? null : t.text.replace(parsed.raw, renderEngineBlock(parsed.config, parsed.indent));
+      const renamedRaw = parsed === null ? null : rewriteEngineName(parsed.raw);
+      const next = renamedRaw === null ? null : t.text.replace(parsed.raw, renamedRaw);
       if (next === null) {
-        log(`  ! ${t.file}: 找不到引擎块，跳过迁移`);
+        log(`  ! ${t.file}: 无法确认引擎 name 行位置，跳过迁移（保留原配置，请手工检查）`);
         continue;
       }
       if (dryRun) {

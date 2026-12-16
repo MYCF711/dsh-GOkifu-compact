@@ -1,5 +1,5 @@
 {
-  "total": 2319,
+  "total": 2327,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -40,6 +40,7 @@
     "closeout-plan.test.mjs": 2,
     "closeout-settles.test.mjs": 8,
     "coderabbit-r2.test.mjs": 11,
+    "coderabbit-r3.test.mjs": 8,
     "cold-graph-release.test.mjs": 14,
     "compare-models.test.mjs": 0,
     "config-schema.test.mjs": 10,
@@ -261,8 +262,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2703,
-  "passedAt": "2026-12-16T14:37:55.464Z",
+  "passed": 2711,
+  "passedAt": "2026-12-16T15:24:37.343Z",
   "skipped": 25,
   "failed": 6
 }

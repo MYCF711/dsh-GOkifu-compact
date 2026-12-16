@@ -120,6 +120,7 @@ function findNextFrameMagic(b, from) {
 export function scanZstdFrames(buf) {
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
   const frames = [];
+  const badPositions = [];
   let badFrames = 0;
   let cursor = 0;
   while (cursor < b.length) {
@@ -131,11 +132,12 @@ export function scanZstdFrames(buf) {
       continue;
     }
     badFrames += 1;
+    badPositions.push(cursor);
     const next = findNextFrameMagic(b, cursor + 1);
     if (next < 0) break;
     cursor = next;
   }
-  return { frames, badFrames };
+  return { frames, badFrames, badPositions };
 }
 
 /**
@@ -373,7 +375,15 @@ export function streamSessionEvents(logFile, onEvent) {
   }
   out.bytes = buf.length;
   const scan = scanZstdFrames(buf);
-  out.badFrames = scan.badFrames;
+  // I15：损坏区间按实际消费范围计数；提前停止后（截止点/第二会话头）才出现的坏帧不计入实时回放。
+  const badPositions = Array.isArray(scan.badPositions) ? scan.badPositions : [];
+  let badCursor = 0;
+  const countBadBefore = (boundary) => {
+    while (badCursor < badPositions.length && badPositions[badCursor] < boundary) {
+      out.badFrames += 1;
+      badCursor += 1;
+    }
+  };
   const standardFrames = scan.frames.filter((frame) => !frame.skippable);
   out.frames = standardFrames.length;
   let carry = "";
@@ -430,6 +440,7 @@ export function streamSessionEvents(logFile, onEvent) {
   };
   for (const frame of scan.frames) {
     if (out.stopped) break;
+    countBadBefore(frame.start);
     if (frame.skippable) {
       // 只有与上一段连续时才推进边界；损坏缺口后的可跳过帧不能凭空建立连续关系。
       if (lastEnd === frame.start) lastEnd = frame.end;
@@ -456,8 +467,12 @@ export function streamSessionEvents(logFile, onEvent) {
     feedText(decoder.write(raw));
     lastEnd = frame.end;
   }
-  if (!out.stopped) feedText(decoder.end());
-  if (!out.stopped && carry.trim() !== "") feed(carry);
+  if (!out.stopped) {
+    feedText(decoder.end());
+    if (carry.trim() !== "") feed(carry);
+    // 完整读完（没有提前停止）：尾部所有损坏区间都属于本次消费。
+    if (!out.stopped) countBadBefore(Number.POSITIVE_INFINITY);
+  }
   return out;
 }
 

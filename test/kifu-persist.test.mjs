@@ -880,16 +880,25 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     nodeFs.mkdirSync(nodesDir, { recursive: true });
     const keep1 = nodePath.join(nodesDir, "n2.md");
     nodeFs.writeFileSync(keep1, "来自未加载 delta 的节点文档\n", "utf8");
+    // 新语义：flush 会先尝试重新读取 delta 并合并；仍读失败时拒绝写盘并保留保护。
+    failDeltaRead = true;
     const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
-    t.eq(first.ok, true, "首次 tree 写成功");
+    t.eq(first.ok, false, "delta 仍读失败时 G1 flush 拒绝写盘");
+    t.eq(first.deltaUnreadable, true, "拒绝结果仍带不可读标记");
     t.eq(nodeFs.existsSync(keep1), true, "加载 G2 不得解除 G1 保护；首次 tree 写仍不得删除文档");
 
     const keep2 = nodePath.join(nodesDir, "n3.md");
     nodeFs.writeFileSync(keep2, "稳态 tree 写前新增的旧节点文档\n", "utf8");
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "unreadable-but-still-there\n", "utf8");
+    failDeltaRead = true;
     const second = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
-    t.eq(second.ok, true, "G1 稳态 tree 写成功");
+    t.eq(second.ok, false, "G1 未恢复前稳态 tree 写仍拒绝");
     t.eq(nodeFs.existsSync(keep2), true, "G1 稳态 tree 写也不得按不完整图清理文档");
 
+    // 完整 G2 不受 G1 不可读状态影响，仍可正常清理。
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "", "utf8");
     const clean = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g2.graph, { tree: true });
     t.eq(clean.ok, true, "完整 G2 tree 写成功");
     t.eq(nodeFs.existsSync(keep1), false, "完整 G2 仍应按自己的图正常清理多余节点文档");

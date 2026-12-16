@@ -140,6 +140,10 @@
         name: '@deepseek-ai/dsh-tool-present'
       - id: tool-document
         name: '@deepseek-ai/dsh-tool-document'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-document', ctx.baseUrl)"
+      - id: tool-office
+        name: '@deepseek-ai/dsh-tool-office'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-office', ctx.baseUrl)"
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: !!js "!ctx.get('profileContext')"
@@ -270,10 +274,18 @@
           searchTimeoutMs: 60000
       - id: tool-registry-ptc
         name: '@deepseek-ai/dsh-tool-registry-ptc'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-registry-ptc', ctx.baseUrl)"
+      - id: tool-executor-ptc
+        name: '@deepseek-ai/dsh-tool-executor-ptc'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-executor-ptc', ctx.baseUrl)"
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
       - id: tool-document
         name: '@deepseek-ai/dsh-tool-document'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-document', ctx.baseUrl)"
+      - id: tool-office
+        name: '@deepseek-ai/dsh-tool-office'
+        disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-office', ctx.baseUrl)"
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: !!js "!ctx.get('profileContext')"

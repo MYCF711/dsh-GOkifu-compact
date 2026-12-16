@@ -575,7 +575,7 @@ function makeInstalledCopy(fixture, label) {
   const pkgCopy = nodePath.join(fixture.home, `pkg-copy-${label}`);
   // ★ A2-1：install.mjs 现在从 src/rooms/preset-format.mjs 取块格式（R-A 消反向依赖）。
   //   「装好的包副本」必须包含该房间文件，否则 junction 场景下 ESM 解析直接失败。
-  for (const rel of [["scripts", "install.mjs"], ["scripts", "link-path.mjs"], ["test", "verify-install.mjs"], ["src", "rooms", "preset-format.mjs"]]) {
+  for (const rel of [["scripts", "install.mjs"], ["scripts", "link-path.mjs"], ["test", "verify-install.mjs"], ["src", "rooms", "preset-format.mjs"], ["src", "rooms", "yaml-block-scalar.mjs"]]) {
     const from = nodePath.join(REPO_DIR, ...rel);
     const to = nodePath.join(pkgCopy, ...rel);
     nodeFs.mkdirSync(nodePath.dirname(to), { recursive: true });

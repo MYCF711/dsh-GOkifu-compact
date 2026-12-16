@@ -34,9 +34,15 @@ const SELF = nodePath.join(HERE, "rooms.test.mjs");
  * 这两张表解释 —— 不许「悄悄多一个 import」。
  */
 const ROOMS = {
+  "yaml-block-scalar": {
+    // YAML 块标量跳过器：纯函数，供 foreign-presets / preset-format / ui 共用，零外部依赖。
+    file: "yaml-block-scalar.mjs",
+    allowed: [],
+    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
+  },
   "preset-format": {
     file: "preset-format.mjs",
-    allowed: [],
+    allowed: ["./yaml-block-scalar.mjs"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "loop-guard": {
@@ -55,7 +61,7 @@ const ROOMS = {
     // C709：第三方 preset 的可选接管 —— 扫描 / 抽取 / 换引擎 / 筛选全是纯函数，只有 scan 读盘。
     // 它不许认识引擎：换出来的只是**文本行**，落层由 user-patch 决定。
     file: "foreign-presets.mjs",
-    allowed: ["node:fs", "node:path"],
+    allowed: ["node:fs", "node:path", "./yaml-block-scalar.mjs"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "offline-tool-guard": {
@@ -607,8 +613,8 @@ export const tests = {
     // 契约最终路径集合：11 个房间（顺序无关）
     t.eq(
       Object.keys(ROOMS).sort(),
-      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "offline-tool-guard", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "zstd-log"],
-      "房间集合必须与契约 38 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
+      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "offline-tool-guard", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "yaml-block-scalar", "zstd-log"],
+      "房间集合必须与契约 39 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
     );
     // 判据自检
     t.eq(roomPathViolations({ world: { file: "worldx.mjs" } }), ["world: file=worldx.mjs（契约要求 world.mjs）"], "file 名不符必须被检出");

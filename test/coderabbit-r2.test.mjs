@@ -106,7 +106,11 @@ tests["CR2-03 bundle patch 清单严格按 package.json dsh.bundle.patch 声明�
     nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ name: "p" }));
     const errs = [];
     t.eq(listBundlePatchFiles(dir, (m) => errs.push(m)).length, 0, "未声明 dsh.bundle.patch 不得自动枚举");
-    t.includes(errs[0] ?? "", "未声明 dsh.bundle.patch");
+    t.eq(errs.length, 0, "未声明 patch 按 DSH 0.3 语义视为空列表，不报错/不阻止接管");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ name: "p", dsh: { bundle: { patch: 42 } } }));
+    const badErrs = [];
+    t.eq(listBundlePatchFiles(dir, (m) => badErrs.push(m)).length, 0);
+    t.includes(badErrs[0] ?? "", "必须是文件路径或路径数组", "声明类型错误仍必须报告");
     nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ name: "p", dsh: { bundle: { patch: ["presets/b.yml", "a.yml"] } } }));
     t.eq(listBundlePatchFiles(dir).map((f) => nodePath.basename(f)), ["b.yml", "a.yml"], "按声明顺序返回");
   } finally {
@@ -137,6 +141,11 @@ tests["CR2-04 用户层冲突按解析后 ID 过滤引号定义；根布局不�
   t.ok(typeof docMap.layoutError === "string", "文档标记后是顶层映射也必须拒绝，不能拼成序列+映射非法 YAML");
   const seqMap = planHomePatch(profilePatch, "- id: preset-old\n  config: {}\nconfig: {}\n", { foreignRows: [{ id: "preset-hub", text: "- id: preset-hub\n  config: {}" }] });
   t.ok(typeof seqMap.layoutError === "string", "已有序列后的顶格映射行必须拒绝");
+  const docEmpty = planHomePatch(profilePatch, "---\n  []\n", { foreignRows: [{ id: "preset-hub", text: "- id: preset-hub\n  config: {}" }] });
+  t.eq(docEmpty.layoutError, undefined, "文档头后的缩进空列表应识别为根节点并替换");
+  t.ok(docEmpty.next.startsWith("---\n"), "文档头保留");
+  t.eq(/^\s*\[\]\s*$/m.test(docEmpty.next), false, "空列表被替换而非在后面拼第二根");
+  t.includes(docEmpty.next, "- id: preset-hub");
   const comments = planHomePatch(profilePatch, "# 注释\n[]\n", { foreignRows: [{ id: "preset-hub", text: "- id: preset-hub\n  config: {}" }] })
   t.eq(comments.layoutError, undefined, "带注释的空列表是合法根布局");
   t.eq(comments.next.includes("[]"), false, "追加托管条目前必须移除空 flow list，避免生成非法 YAML");

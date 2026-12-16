@@ -237,25 +237,30 @@ add(
 {
   let drift = false;
   let checked = false;
+  let layoutError = null;
   try {
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     if (nodeFs.existsSync(homePatch) && findShadowedUserPresets(profileText).length > 0) {
       checked = true;
       const homeText = nodeFs.readFileSync(homePatch, "utf8");
-      drift = planHomePatch(profileText, homeText, { foreignRows: extractForeignRows(homeText) }).needed;
+      const plan = planHomePatch(profileText, homeText, { foreignRows: extractForeignRows(homeText) });
+      layoutError = typeof plan?.layoutError === "string" && plan.layoutError !== "" ? plan.layoutError : null;
+      drift = plan.needed === true;
     }
-  } catch {
-    /* 读不出按未采集处理 */
+  } catch (error) {
+    layoutError = `规划机器级 patch 失败：${String(error?.message ?? error)}`;
   }
   add(
     "机器级层与用户层一致（未漂移）",
-    !drift ? "ok" : "warn",
+    layoutError !== null ? "warn" : !drift ? "ok" : "warn",
     checked === false
       ? "没有需要复核的机器级层登记（用户层未遮蔽）"
-      : drift
-        ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
-        : "home 层与用户层一致（只差 compaction 成员）",
+      : layoutError !== null
+        ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
+        : drift
+          ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
+          : "home 层与用户层一致（只差 compaction 成员）",
   );
 }
 

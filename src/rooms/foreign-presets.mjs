@@ -32,6 +32,9 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 
+import { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent } from "./yaml-block-scalar.mjs";
+export { createBlockScalarTracker, isBlockScalarHeader, blockScalarHeaderIndent };
+
 /** 我们自己，永不扫描（否则会把自己的四个 preset 当成「第三方」）。 */
 const SELF_PACKAGE = "dsh-gokifu-compact";
 
@@ -118,10 +121,27 @@ export function extractPresetBlocks(text) {
   // comment/blank/scalar 正文都标记为 skip；它们既不触发新条目，也不结束当前块。
   const tracker = createBlockScalarTracker();
   const skip = lines.map((line) => tracker.skipLine(line));
+  // 只接受真正属于补丁条目的 preset：顶层序列条目（列 0）或顶层 `insert` 序列的直接子项。
+  // 普通插件 config 列表里缩进 4 格的 `- id: preset-example` 不是补丁预设，不能提升到机器层。
+  const isAllowedEntry = (index, indent) => {
+    if (indent === 0) return true;
+    for (let j = index - 1; j >= 0; j -= 1) {
+      if (skip[j]) continue;
+      const raw = lines[j];
+      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+      const lead = trimStartLength(raw);
+      if (lead >= indent) continue;
+      if (lead !== 0) return false;
+      const content = raw.slice(lead).trim();
+      return /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(content);
+    }
+    return false;
+  };
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
     const parsed = parsePresetEntryLine(lines[i]);
     if (parsed === null) continue;
+    if (!isAllowedEntry(i, parsed.indent)) continue;
     const indent = parsed.indent;
     let j = i + 1;
     for (; j < lines.length; j += 1) {
@@ -130,7 +150,19 @@ export function extractPresetBlocks(text) {
       if (lead <= indent) break;
     }
     const blockLines = lines.slice(i, j);
-    out.push({ id: parsed.id, indent, lines: blockLines, text: blockLines.join(LF) });
+    // inserted=true 表示这是 `insert:` 的子项（重新插入）；顶层行是覆盖/更新。
+    let parentInsert = false;
+    if (indent > 0) {
+      for (let k = i - 1; k >= 0; k -= 1) {
+        if (skip[k]) continue;
+        const raw = lines[k];
+        if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+        if (trimStartLength(raw) >= indent) continue;
+        parentInsert = trimStartLength(raw) === 0 && /^(?:-\s+)?(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/.test(raw.trim());
+        break;
+      }
+    }
+    out.push({ id: parsed.id, indent, inserted: parentInsert, lines: blockLines, text: blockLines.join(LF) });
     i = j - 1;
   }
   return out;
@@ -158,156 +190,6 @@ export function hasNativeCompaction(blockText) {
  *   · 序列项裸标量 `- |`（返回 0）
  * 支持 `|2-` / `|-2` 两种指示符顺序与行尾注释。不是块标量头返回 null。
  */
-const BLOCK_SCALAR_VALUE_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
-const BLOCK_SCALAR_KEY_RE = /^(?:[A-Za-z0-9_.-]+|'[^']*'|"[^"]*")\s*:/;
-
-/**
- * 线性识别节点属性 token（`!tag` / `&anchor`，必须空白分隔），返回剩余正文起点。
- * 旧正则 `(?:[!&]\S*\s*)+` 允许 `\S*` 吞掉下一组且不要求空白，半匹配失败会指数回溯。
- */
-function skipNodePropertyTokens(text) {
-  let pos = 0;
-  let count = 0;
-  while (pos < text.length) {
-    if (count > 0) {
-      const beforeWs = pos;
-      while (pos < text.length && /\s/.test(text[pos])) pos += 1;
-      if (pos >= text.length) break;
-      if (pos === beforeWs) break;
-    }
-    const ch = text[pos];
-    if (ch !== "!" && ch !== "&") break;
-    pos += 1;
-    while (pos < text.length && !/\s/.test(text[pos])) pos += 1;
-    count += 1;
-  }
-  return { pos, count, end: pos >= text.length };
-}
-
-/** 去掉可选的节点属性前缀后，整段是否正好是一个 YAML 块标量头。 */
-function isBlockScalarValueAfterProps(text) {
-  const parsed = skipNodePropertyTokens(text);
-  if (parsed.end) return false;
-  return BLOCK_SCALAR_VALUE_RE.test(text.slice(parsed.pos));
-}
-
-/** 整段是否只由节点属性 token 与可选行尾注释组成（换行后再写 `|`/`>` 的父键行）。 */
-function isNodePropertiesOnly(text) {
-  const parsed = skipNodePropertyTokens(text);
-  if (parsed.count === 0) return false;
-  if (parsed.end) return true;
-  return text[parsed.pos] === "#";
-}
-
-export function blockScalarHeaderIndent(content) {
-  const text = String(content ?? "");
-  if (text === "") return null;
-  const { rest, pos } = splitSeqPrefix(text);
-  // YAML 块标量头允许节点属性前缀（tag/anchor）：`suffix: !!str |-`、`- !!str |`、`&a !!str |`。
-  if (isBlockScalarValueAfterProps(rest)) return 0;
-  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
-  if (keyMatch === null) return null;
-  const afterKey = rest.slice(keyMatch[0].length).replace(/^\s*/, "");
-  return isBlockScalarValueAfterProps(afterKey) ? pos : null;
-}
-
-function splitSeqPrefix(content) {
-  let pos = 0;
-  for (;;) {
-    const m = /^-\s+/.exec(content.slice(pos));
-    if (m === null) break;
-    pos += m[0].length;
-  }
-  return { pos, rest: content.slice(pos) };
-}
-
-/** 属性行（例如 `suffix: !!str` / `- suffix: &a !!str`）后面另起一行写 `|` 时，正文边界取父键列。 */
-function blockScalarPropertyParentIndent(content) {
-  const text = String(content ?? "");
-  if (text === "" || text.startsWith("#")) return null;
-  const { pos, rest } = splitSeqPrefix(text);
-  if (isNodePropertiesOnly(rest)) return 0;
-  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
-  if (keyMatch === null) return null;
-  return isNodePropertiesOnly(rest.slice(keyMatch[0].length).replace(/^\s*/, "")) ? pos : null;
-}
-
-/** 映射键行（`suffix:` / `- suffix:`，值在后续行）的键列相对行首偏移；不是空值键返回 null。 */
-function emptyMappingKeyColumn(content) {
-  const { pos, rest } = splitSeqPrefix(String(content ?? ""));
-  const keyMatch = BLOCK_SCALAR_KEY_RE.exec(rest);
-  if (keyMatch === null) return null;
-  const afterKey = rest.slice(keyMatch[0].length);
-  return /^[ \t]*(?:#.*)?$/.test(afterKey) ? pos : null;
-}
-
-/**
- * 逐行块标量跳过器：识别普通同行头、节点属性换行后再写 `|`/`>`，以及其正文范围。
- * 返回 `skipLine(line) === true` 表示该行属于块标量头/正文，不得当成 YAML 成员扫描。
- */
-export function createBlockScalarTracker() {
-  let skipIndent = -1;
-  let pendingBoundary = null;
-  let pendingKeyIndent = null;
-  return {
-    skipLine(line) {
-      if (line.trim() === "") return true;
-      const lead = trimStartLength(line);
-      const content = line.slice(lead);
-      if (skipIndent >= 0) {
-        if (lead > skipIndent) return true;
-        skipIndent = -1;
-      }
-      if (content.startsWith("#")) return true;
-      // `suffix:` 后紧跟同列的 `&a` / `|` / 正文：边界应沿用**父键**的列，而不是属性 token 所在列。
-      if (pendingKeyIndent !== null) {
-        if (lead > pendingKeyIndent) {
-          if (isBlockScalarValueAfterProps(content)) {
-            skipIndent = pendingKeyIndent;
-            pendingKeyIndent = null;
-            pendingBoundary = null;
-            return true;
-          }
-          if (blockScalarPropertyParentIndent(content) !== null) {
-            pendingBoundary = pendingKeyIndent;
-            pendingKeyIndent = null;
-            return true;
-          }
-        }
-        pendingKeyIndent = null;
-      }
-      if (pendingBoundary !== null) {
-        if (isBlockScalarValueAfterProps(content)) {
-          skipIndent = pendingBoundary;
-          pendingBoundary = null;
-          return true;
-        }
-        pendingBoundary = null;
-      }
-      const scalarIndent = blockScalarHeaderIndent(content);
-      if (scalarIndent !== null) {
-        skipIndent = lead + scalarIndent;
-        return true;
-      }
-      const propertyParent = blockScalarPropertyParentIndent(content);
-      if (propertyParent !== null) {
-        pendingBoundary = lead + propertyParent;
-        return true;
-      }
-      const keyColumn = emptyMappingKeyColumn(content);
-      if (keyColumn !== null) {
-        pendingKeyIndent = lead + keyColumn;
-      }
-      return false;
-    },
-  };
-}
-
-/** 行内容是否以 YAML 块标量（`|` / `>`）开头 —— 支持映射键、序列项映射键与 `|2-` / `|-2`。 */
-export function isBlockScalarHeader(content) {
-  return blockScalarHeaderIndent(content) !== null;
-}
-
 /** 块里是否已经是棋谱引擎（只认实际插件成员的 `name:` 行，注释/块标量里的字样不算）。 */
 export function hasEngineCompaction(blockText) {
   const lines = splitLines(blockText);
@@ -404,7 +286,6 @@ export function hasExternalAnchorReference(blockText) {
   const lines = splitLines(blockText);
   const tracker = createBlockScalarTracker();
   const anchors = new Set();
-  const aliases = [];
   for (const line of lines) {
     if (tracker.skipLine(line)) continue;
     const clean = stripYamlComment(line);
@@ -430,12 +311,56 @@ export function hasExternalAnchorReference(blockText) {
       if (before !== "" && !/[\s\[{,:;-]/.test(before)) continue;
       const m = /^[A-Za-z0-9_-]+/.exec(clean.slice(i + 1));
       if (m === null) continue;
-      if (ch === "&") anchors.add(m[0]);
-      else aliases.push(m[0]);
+      if (ch === "&") {
+        anchors.add(m[0]);
+      } else if (!anchors.has(m[0])) {
+        // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
+        return true;
+      }
       i += m[0].length;
     }
   }
-  return aliases.some((name) => !anchors.has(name));
+  return false;
+}
+
+/** 块内直接字段（相对 id 行的映射缩进）是否存在 config:；嵌套内容与块标量正文不算。 */
+export function hasDirectConfigField(blockText, idIndent = 0) {
+  const lines = splitLines(blockText);
+  const scalars = createBlockScalarTracker();
+  const skip = lines.map((line) => scalars.skipLine(line));
+  const contentLines = lines.slice(1);
+  const fieldIndent = idIndent + 2;
+  for (let i = 0; i < contentLines.length; i += 1) {
+    const raw = contentLines[i];
+    if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+    const lead = trimStartLength(raw);
+    const content = raw.slice(lead);
+    if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
+    if (lead === fieldIndent && /^config\s*:/.test(content)) return true;
+  }
+  return false;
+}
+
+function hasDirectDisabledTrue(blockText, idIndent = 0) {
+  const lines = splitLines(blockText);
+  const scalars = createBlockScalarTracker();
+  const skip = lines.map((line) => scalars.skipLine(line));
+  const contentLines = lines.slice(1);
+  const fieldIndent = idIndent + 2;
+  let disabledTrue = false;
+  for (let i = 0; i < contentLines.length; i += 1) {
+    const raw = contentLines[i];
+    if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+    const lead = trimStartLength(raw);
+    const content = raw.slice(lead);
+    if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
+    if (lead !== fieldIndent) continue;
+    const m = /^disabled\s*:\s*(.*)$/.exec(content);
+    if (m === null) continue;
+    const value = stripYamlComment(m[1]).trim().toLowerCase();
+    disabledTrue = value === "true";
+  }
+  return disabledTrue;
 }
 
 export function buildOverrideRow(block) {
@@ -471,10 +396,13 @@ export function listBundlePatchFiles(pkgDir, onError = null) {
     return files;
   }
   const bundle = manifest?.dsh?.bundle;
-  if (bundle === null || typeof bundle !== "object" || bundle.patch === undefined) {
-    note(`${manifestPath} 未声明 dsh.bundle.patch`);
+  // DSH 0.3 把未声明 dsh.bundle.patch 的 bundle 当作“没有补丁”（空列表），不是读取失败。
+  if (bundle === undefined || bundle === null) return files;
+  if (typeof bundle !== "object") {
+    note(`${manifestPath} 的 dsh.bundle 必须是对象`);
     return files;
   }
+  if (bundle.patch === undefined) return files;
   const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
   if (!Array.isArray(declared) || !declared.every((file) => typeof file === "string")) {
     note(`${manifestPath} 的 dsh.bundle.patch 必须是文件路径或路径数组`);
@@ -533,12 +461,14 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
         const native = hasNativeCompaction(block.text);
+        const hasConfig = hasDirectConfigField(block.text, block.indent);
+        const disabledTrue = hasDirectDisabledTrue(block.text, block.indent);
         let source = null;
         if (native) {
           source = { pkg: name, file, id: block.id, indent: block.indent, text: block.text };
           out.push(source);
         }
-        blocksSeen.push({ id: block.id, native, source });
+        blocksSeen.push({ id: block.id, native, source, inserted: block.inserted === true, hasConfig, disabledTrue });
       }
     }
   };
@@ -611,14 +541,16 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       scanPackage(name, fullPath);
     }
   }
-  // 宿主同 ID 后应用者胜出：后面还有同 ID 的非原生压缩块时，较早的原生候选不能算“唯一来源”。
-  const lastById = new Map();
-  for (const seen of blocksSeen) lastById.set(seen.id, seen);
-  for (const seen of blocksSeen) {
-    const last = lastById.get(seen.id);
-    if (seen.native && seen.source !== null && last !== undefined && last.native !== true) {
-      seen.source.shadowedByLater = true;
-    }
+  // 宿主同 ID 后应用者胜出，但**只对实际替换/移除原生压缩的后续操作**遮蔽较早候选：
+  //   · 重新插入（insert 子项）、带 config 的覆盖（config 整块替换）、disabled: true 覆盖 => 替换；
+  //   · 仅写 disabled:false/name 等未给 config 的部分更新 => DSH 0.3 保留原 config，原生压缩仍在。
+  for (let i = 0; i < blocksSeen.length; i += 1) {
+    const seen = blocksSeen[i];
+    if (!(seen.native && seen.source !== null)) continue;
+    const replacedLater = blocksSeen.slice(i + 1).some(
+      (later) => later.id === seen.id && later.native !== true && (later.inserted || later.hasConfig || later.disabledTrue),
+    );
+    if (replacedLater) seen.source.shadowedByLater = true;
   }
   return { sources: out, complete: errors.length === 0, errors };
 }

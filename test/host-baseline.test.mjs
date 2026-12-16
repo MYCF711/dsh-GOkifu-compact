@@ -138,10 +138,12 @@ tests["H2 注入面跟随父类：子类照抄 BasicCompactionEngine.inject，�
 };
 
 tests["H3 补丁快照：cordis.patch.yml 与 0.3.0-rc.3 四个被接管 preset 一致（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {
-  t.includes(PATCH, "- id: tool-document", "0.3 把 tool-office 改名为 tool-document");
-  t.includes(PATCH, "- id: tool-registry-ptc", "0.3 把 tool-executor-ptc 改名为 tool-registry-ptc");
-  t.notIncludes(PATCH, "dsh-tool-office", "0.2 的 tool-office 行不许留在 0.3 的 preset 覆盖里");
-  t.notIncludes(PATCH, "dsh-tool-executor-ptc", "0.2 的 tool-executor-ptc 行不许留在 0.3 的 preset 覆盖里");
+  t.includes(PATCH, "- id: tool-document", "0.3 的 tool-document 行仍存在");
+  t.includes(PATCH, "- id: tool-registry-ptc", "0.3 的 tool-registry-ptc 行仍存在");
+  t.includes(PATCH, "packageOf('@deepseek-ai/dsh-tool-document', ctx.baseUrl)", "新工具行仅在宿主存在新包时启用");
+  t.includes(PATCH, "packageOf('@deepseek-ai/dsh-tool-office', ctx.baseUrl)", "0.2 宿主通过条件禁用保留 tool-office");
+  t.includes(PATCH, "packageOf('@deepseek-ai/dsh-tool-registry-ptc', ctx.baseUrl)", "PTC 新工具行按宿主包存在启用");
+  t.includes(PATCH, "packageOf('@deepseek-ai/dsh-tool-executor-ptc', ctx.baseUrl)", "PTC 旧宿主通过条件禁用保留 tool-executor-ptc");
   t.ok(!/^\s*applyPatch:/m.test(PATCH), "0.3 已删除 tool-fs 的 applyPatch 配置键，写回会覆盖宿主新形状");
 };
 
