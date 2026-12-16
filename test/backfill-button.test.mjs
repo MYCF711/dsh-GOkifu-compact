@@ -732,3 +732,27 @@ tests["⑱ 补折提交前失败：常驻图 dirty 保留、不写脏节点 Mark
     t.eq((resident.foldMarks ?? []).length, 0, "常驻图不提前推进折痕");
   });
 };
+
+tests["⑲ 补折默认模型只读当前实例 DSH_PROFILE，不读其他 profile；非法值回落 desktop"] = async (t) => {
+  await withFixture("gokifu-backfill-profile-default-", async ({ home, engine }) => {
+    const webDir = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(webDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(webDir, "cordis.patch.yml"), "- id: agent-default-model\n  provider: web-provider\n  model: web-model\n");
+    const previous = process.env.DSH_PROFILE;
+    try {
+      process.env.DSH_PROFILE = "web";
+      const calls = [];
+      const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+      t.eq(report.ok, true, report.error);
+      t.eq(calls[0].agentOptions.provider, "web-provider", "必须读取当前实例 profile=web 的默认模型");
+      t.eq(calls[0].agentOptions.model, "web-model");
+      const { readDefaultModel } = await import("../src/rooms/offline-fold.mjs");
+      const fallback = readDefaultModel(home, "../web/../other");
+      t.eq(fallback.provider, "fixture-provider", "非法 profile 名必须回落 desktop，不能遍历其它 profile");
+      t.eq(fallback.model, "fixture-model");
+    } finally {
+      if (previous === undefined) delete process.env.DSH_PROFILE;
+      else process.env.DSH_PROFILE = previous;
+    }
+  }, { debts: ["debt", "web-debt"] });
+};

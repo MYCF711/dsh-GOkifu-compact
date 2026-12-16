@@ -262,8 +262,8 @@ export const TARGETS = Object.freeze([
   {
     file: "docs/research/00-蒸馏-对本插件的可执行结论.md",
     what: "§11.1 快照 · 全量测试",
-    re: /(最近实测 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: /(最近实测 \*\*)(\d+ passed \/ \d+ skipped \/ \d+ failed)(\*\*)/g,
+    want: (m, v) => `${m[1]}${v.passed} passed / ${v.skipped} skipped / ${v.failed} failed${m[3]}`,
   },
   // ⚠ **故意不同步「实测时间戳」**：`test/counts-baseline.json` 的 `passedAt` 由 `gate.mjs` 每次跑完
   //   都刷新（通过数没变也刷）。把它抄进文档 ⇒ 每跑一次门禁文档就变一次，`--check` 永远红、

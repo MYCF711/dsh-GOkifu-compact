@@ -168,7 +168,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
   const write = argv.includes("--write");
   // ★ C494：默认跟 DSH 走（`agent-default-model`），脚本不再自选模型
-  const dshDefault = readDefaultModel(home);
+  const dshDefault = readDefaultModel(home, process.env.DSH_PROFILE);
   const model = get("model", env.ARCHIVE_FOLD_MODEL ?? dshDefault.model ?? DEFAULT_MODELS[0]);
   console.log(`  模型来源：${env.ARCHIVE_FOLD_MODEL ? "环境变量 ARCHIVE_FOLD_MODEL" : dshDefault.model ? dshDefault.source : "内置兜底"}（${model}）`);
   const baseUrl = get("base", env.MAGPIE_BASE_URL ?? DEFAULT_BASE_URL);

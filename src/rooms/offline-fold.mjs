@@ -241,40 +241,36 @@ export function plainText(content, { reasoning = "keep", hostRole = "keep" } = {
  * @param {string} home DSH_HOME
  * @returns {{provider:string|null, model:string|null, source:string}}
  */
-export function readDefaultModel(home) {
-  const profilesDir = path.join(String(home ?? ""), "profiles");
-  let entries = [];
+export function readDefaultModel(home, profile = "") {
+  // 与 src/ui.mjs 的实例 profile 回落规则保持一致：合法 DSH_PROFILE 优先，否则回落 desktop。
+  const rawProfile = String(profile ?? "").trim();
+  const profileName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawProfile) ? rawProfile : "desktop";
+  const file = path.join(String(home ?? ""), "profiles", profileName, "cordis.patch.yml");
+  if (!fs.existsSync(file)) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
+  let lines;
   try {
-    entries = fs
-      .readdirSync(profilesDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name);
+    lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
   } catch {
-    return { provider: null, model: null, source: "no-profiles" };
+    return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   }
-  for (const name of entries) {
-    const file = path.join(profilesDir, name, "cordis.patch.yml");
-    if (!fs.existsSync(file)) continue;
-    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
-    let inBlock = false;
-    let provider = null;
-    let model = null;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (/^-\s*id:\s*agent-default-model/.test(trimmed)) {
-        inBlock = true;
-        continue;
-      }
-      if (inBlock && /^-\s*id:/.test(trimmed)) break;
-      if (!inBlock) continue;
-      const pm = /^\s*provider:\s*(.+)$/.exec(line);
-      if (pm !== null) provider = pm[1].trim().replace(/^["']|["']$/g, "");
-      const mm = /^\s*model:\s*(.+)$/.exec(line);
-      if (mm !== null) model = mm[1].trim().replace(/^["']|["']$/g, "");
+  let inBlock = false;
+  let provider = null;
+  let model = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^-\s*id:\s*agent-default-model/.test(trimmed)) {
+      inBlock = true;
+      continue;
     }
-    if (model !== null) return { provider, model, source: `profiles/${name}/cordis.patch.yml` };
+    if (inBlock && /^-\s*id:/.test(trimmed)) break;
+    if (!inBlock) continue;
+    const pm = /^\s*provider:\s*(.+)$/.exec(line);
+    if (pm !== null) provider = pm[1].trim().replace(/^["']|["']$/g, "");
+    const mm = /^\s*model:\s*(.+)$/.exec(line);
+    if (mm !== null) model = mm[1].trim().replace(/^["']|["']$/g, "");
   }
-  return { provider: null, model: null, source: "agent-default-model-not-found" };
+  if (model === null) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
+  return { provider, model, source: `profiles/${profileName}/cordis.patch.yml` };
 }
 
 /**

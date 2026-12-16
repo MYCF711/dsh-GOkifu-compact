@@ -855,8 +855,9 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     nodeFs.writeFileSync(p.graphFile, JSON.stringify(g, null, 1), "utf8");
     const deltaText = "unreadable-but-still-there\n";
     nodeFs.writeFileSync(p.deltaFile, deltaText, "utf8");
+    let failDeltaRead = true;
     const made = makePort({
-      failWhen: (op, args) => op === "readFileSync" && args[0] === p.deltaFile,
+      failWhen: (op, args) => failDeltaRead && op === "readFileSync" && args[0] === p.deltaFile,
     });
     const store = createPersistStore({ port: made.port, root });
     const loaded = store.load({ id: "s1", cwd: "D:/tmp/proj" });
@@ -867,19 +868,31 @@ tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"
     t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), false, "读取失败不得把 delta 挪成坏文件");
     t.eq(loaded.incomplete, true, "delta 未完整加载必须标记 incomplete");
 
-    // 两个 pruneStaleNodeDocs 入口（首次写树 / 稳态 tree 写）都不得按不完整图删除节点文档。
+    // 同会话第二次加载成功（G2）不得解除旧图 G1 的不完整保护；完整的 G2 仍可正常清理。
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "", "utf8");
+    const g2 = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(g2.incomplete, false, "健康 delta 加载为完整图 G2");
+    t.eq(g2.graph === loaded.graph, false, "G1/G2 是不同图实例");
+
+    // 两个 pruneStaleNodeDocs 入口（首次写树 / 稳态 tree 写）都不得按不完整图 G1 删除节点文档。
     const nodesDir = nodePath.join(p.dir, "nodes");
     nodeFs.mkdirSync(nodesDir, { recursive: true });
     const keep1 = nodePath.join(nodesDir, "n2.md");
     nodeFs.writeFileSync(keep1, "来自未加载 delta 的节点文档\n", "utf8");
     const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
     t.eq(first.ok, true, "首次 tree 写成功");
-    t.eq(nodeFs.existsSync(keep1), true, "首次 tree 写不得删除不完整图之外的文档");
+    t.eq(nodeFs.existsSync(keep1), true, "加载 G2 不得解除 G1 保护；首次 tree 写仍不得删除文档");
 
     const keep2 = nodePath.join(nodesDir, "n3.md");
     nodeFs.writeFileSync(keep2, "稳态 tree 写前新增的旧节点文档\n", "utf8");
     const second = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
-    t.eq(second.ok, true, "稳态 tree 写成功");
-    t.eq(nodeFs.existsSync(keep2), true, "稳态 tree 写也不得按不完整图清理文档");
+    t.eq(second.ok, true, "G1 稳态 tree 写成功");
+    t.eq(nodeFs.existsSync(keep2), true, "G1 稳态 tree 写也不得按不完整图清理文档");
+
+    const clean = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g2.graph, { tree: true });
+    t.eq(clean.ok, true, "完整 G2 tree 写成功");
+    t.eq(nodeFs.existsSync(keep1), false, "完整 G2 仍应按自己的图正常清理多余节点文档");
+    t.eq(nodeFs.existsSync(keep2), false, "完整 G2 稳态清理正常");
   });
 };

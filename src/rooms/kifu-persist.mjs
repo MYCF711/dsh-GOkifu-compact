@@ -133,7 +133,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     }
   };
   const base16 = (text) => sha(text).slice(0, 16);
-  const incompleteGraphs = new Set();
+  const incompleteGraphs = new WeakSet();
 
   /**
    * 读回一个会话的图（基线 + delta 重放 + 坏尾截断）。
@@ -204,8 +204,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         }
       }
       const incomplete = truncatedFrames > 0;
-      if (incomplete) incompleteGraphs.add(key);
-      else incompleteGraphs.delete(key);
+      if (incomplete) incompleteGraphs.add(graph);
       return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped };
     } catch (error) {
       // ★ C703（AB 甲组实测）：**文件不存在 ≠ 图损坏**。
@@ -257,6 +256,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         backupError = String(backupFailure?.message ?? backupFailure);
       }
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
+      incompleteGraphs.add(graph);
       return {
         graph,
         baseHash: undefined,
@@ -326,7 +326,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     const mustFull = full === true || needsFullRewrite.has(key);
     // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
     // repaired 护栏，确保两个 pruneStaleNodeDocs 调用点都跳过按图清理节点文档。
-    repaired = repaired === true || incomplete === true || incompleteGraphs.has(key);
+    repaired = repaired === true || incomplete === true || incompleteGraphs.has(graph);
     try {
       port.mkdirSync(p.dir, { recursive: true });
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。

@@ -2882,7 +2882,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let defaultModel = null;
       if (configuredRoute === null) {
         try {
-          defaultModel = readDefaultModel(resolveHome());
+          defaultModel = readDefaultModel(resolveHome(), process.env.DSH_PROFILE);
         } catch {
           defaultModel = null;
         }
@@ -3608,7 +3608,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 按钮本次显式选择优先；缺省才读全局摘要设置。覆盖值是局部常量，绝不回写 this.chess。
       const once = typeof provider === "string" && provider !== "" && typeof model === "string" && model !== "" ? { provider, model } : null;
       const chosen = once ?? this.#summaryTarget();
-      const dflt = readDefaultModel(home);
+      const dflt = readDefaultModel(home, process.env.DSH_PROFILE);
       const routed = routedTarget(session);
       const target0 = {
         provider: chosen?.provider ?? dflt.provider ?? routed?.provider,
