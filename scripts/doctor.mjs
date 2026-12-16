@@ -39,7 +39,7 @@ import { GRAPH_VERSION, fromJSON, countResolvedFailures, isTruncatedFinish } fro
 import { measureLedgerTimings } from "../src/rooms/ledger.mjs";
 import { inspectProfileInstall } from "./link-path.mjs";
 import { selectSessionLogs } from "./log-window.mjs";
-import { accumulateCacheUsage, createCacheUsage, summarizeCacheUsage } from "./cache-usage.mjs";
+import { summarizeCacheUsage } from "./cache-usage.mjs";
 // ★ W5/W-B（2026-11-01）：preset 发现复用 install.mjs 的两代兼容实现（与 UI 半的 findPresetFiles 同构），
 //   不再写死「旧 home 的某个固定 preset 目录/名字」—— 新版 DSH 没有 preset-bundles，旧 home 才走它。
 //   选 `./install.mjs` 而不是 `../src/ui.mjs`：doctor 是 CLI 侧脚本，install.mjs 就在同目录、
@@ -55,6 +55,7 @@ import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
 //   doctor 自己再写一遍"还欠多少"，迟早会和补账的口径打架。
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
+import { readProfileBundlesState } from "../src/rooms/profile-io.mjs";
 
 const asJson = process.argv.includes("--json");
 const home = process.env.DSH_HOME ?? nodePath.join(os.homedir(), ".dsh");
@@ -70,6 +71,30 @@ const sessionsRoot = nodePath.join(home, "sessions");
 
 const checks = [];
 const add = (name, status, detail) => checks.push({ name, status, detail });
+
+/* ★ 重构（C723）：profile 清单与 bundle patch 文本各读一次，多个检查项共享。
+   之前 C94 / C96 / C95 各自 JSON.parse(profile/package.json)、各自 readFileSync(cordis.patch.yml)，
+   同一个 profile 读 4 次清单、同一批 patch 读 2 次；读取语义还和 UI 不一致（根对象/坏 JSON）。 */
+const profileBundlesCache = new Map();
+function bundlesOfProfile(profileDir) {
+  const key = String(profileDir);
+  if (!profileBundlesCache.has(key)) profileBundlesCache.set(key, readProfileBundlesState(key));
+  return profileBundlesCache.get(key).bundles;
+}
+const patchTextCache = new Map();
+function cachedPatchText(file) {
+  const key = String(file);
+  if (!patchTextCache.has(key)) {
+    let text = null;
+    try {
+      if (nodeFs.statSync(key).isFile()) text = nodeFs.readFileSync(key, "utf8");
+    } catch {
+      text = null;
+    }
+    patchTextCache.set(key, text);
+  }
+  return patchTextCache.get(key);
+}
 
 /**
  * ★ C464：**一次运行只解一次图**。doctor 有 9 个块各自 `loadSessionGraph()`，
@@ -930,7 +955,6 @@ mark('节点文档一致');
    但用户看到「同一个插件，有的模式记忆行为不一样」时必须能查到原因。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
   const native = [];
   const seen = new Set();
   let scanned = 0;
@@ -949,36 +973,24 @@ mark('节点文档一致');
       /* 读不出机器级 patch 时按未接管处理 */
     }
   }
-  if (nodeFs.existsSync(pkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        if (name.includes("gokifu")) continue; // 自己的 patch 不参与
-        // ★ 1.21.0：preset 不只在包根的 `cordis.patch.yml` 里 —— `dsh-ops` 那种写法把 preset
-        //   单独放在 `presets/*.patch.yml`（真机：`presets/ops-ptc.patch.yml:85-86` 声明了
-        //   compaction-basic）。只扫包根会漏掉它 ⇒ 用户看 doctor 也不知情。
-        const pkgDir = nodePath.join(profileDir, "node_modules", name);
-        for (const patch of listBundlePatchFiles(pkgDir)) {
-          let text;
-          try {
-            text = nodeFs.readFileSync(patch, "utf8");
-          } catch {
-            continue;
-          }
-          scanned += 1;
-          for (const block of extractPresetBlocks(text)) {
-            if (!hasNativeCompaction(block.text)) continue;
-            const label = `${name}:${block.id}`;
-            if (seen.has(label)) continue;
-            seen.add(label);
-            const expectedText = buildOverrideRow(block)?.text?.trim() ?? null;
-            native.push({ id: block.id, label, expectedText });
-          }
-        }
+  for (const name of bundlesOfProfile(profileDir)) {
+    if (name.includes("gokifu")) continue; // 自己的 patch 不参与
+    // ★ 1.21.0：preset 不只在包根的 `cordis.patch.yml` 里 —— `dsh-ops` 那种写法把 preset
+    //   单独放在 `presets/*.patch.yml`（真机：`presets/ops-ptc.patch.yml:85-86` 声明了
+    //   compaction-basic）。只扫包根会漏掉它 ⇒ 用户看 doctor 也不知情。
+    const pkgDir = nodePath.join(profileDir, "node_modules", name);
+    for (const patch of listBundlePatchFiles(pkgDir)) {
+      const text = cachedPatchText(patch);
+      if (text === null) continue;
+      scanned += 1;
+      for (const block of extractPresetBlocks(text)) {
+        if (!hasNativeCompaction(block.text)) continue;
+        const label = `${name}:${block.id}`;
+        if (seen.has(label)) continue;
+        seen.add(label);
+        const expectedText = buildOverrideRow(block)?.text?.trim() ?? null;
+        native.push({ id: block.id, label, expectedText });
       }
-    } catch {
-      /* 读不出 profile 清单不影响其它检查 */
     }
   }
   const overridden = native.filter(
@@ -1017,11 +1029,7 @@ mark('节点文档一致');
     if (nodeFs.existsSync(profilesRoot)) {
       for (const entry of nodeFs.readdirSync(profilesRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        const pkgFile = nodePath.join(profilesRoot, entry.name, "package.json");
-        if (!nodeFs.existsSync(pkgFile)) continue;
-        let pkg;
-        try { pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8")); } catch { continue; }
-        const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
+        const bundles = bundlesOfProfile(nodePath.join(profilesRoot, entry.name));
         for (const name of bundles) {
           for (const known of COMPETING) {
             if (!known.match.test(name)) continue;
@@ -1051,27 +1059,17 @@ mark('第三方 preset');
    被替掉的那个插件等于静默禁用。若撞的是我们的 `gokifu-ui`，设置页/`/gokifu/api` 会消失。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
   const owners = new Map();
   let scanned = 0;
-  if (nodeFs.existsSync(pkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
-        for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
-          const id = m[1];
-          if (!owners.has(id)) owners.set(id, []);
-          if (!owners.get(id).includes(name)) owners.get(id).push(name);
-        }
-      }
-    } catch {
-      /* 读不出清单不影响其它检查 */
+  for (const name of bundlesOfProfile(profileDir)) {
+    const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
+    if (text === null) continue;
+    scanned += 1;
+    // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
+    for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
+      const id = m[1];
+      if (!owners.has(id)) owners.set(id, []);
+      if (!owners.get(id).includes(name)) owners.get(id).push(name);
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
@@ -1102,26 +1100,16 @@ mark('insert id');
    live 目前每个 preset 只有一个 owner；这条检查是为了将来出现第二个 owner 时能立刻看见。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
   const owners = new Map();
   let scanned = 0;
-  if (nodeFs.existsSync(pkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
-          const id = m[1];
-          if (!owners.has(id)) owners.set(id, []);
-          if (!owners.get(id).includes(name)) owners.get(id).push(name);
-        }
-      }
-    } catch {
-      /* 读不出清单不影响其它检查 */
+  for (const name of bundlesOfProfile(profileDir)) {
+    const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
+    if (text === null) continue;
+    scanned += 1;
+    for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
+      const id = m[1];
+      if (!owners.has(id)) owners.set(id, []);
+      if (!owners.get(id).includes(name)) owners.get(id).push(name);
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);

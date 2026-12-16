@@ -58,7 +58,7 @@ import { fileURLToPath } from "node:url";
 // ★ A2-1（2026-10-30）：preset 块格式的唯一定义在 R13 的 preset-format 子房间（src/rooms/）。
 //   旧写法 import "../scripts/install.mjs" 是本仓库唯一的反向依赖（R-A 红点）。
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
-import { readProfileBundles, readProfileBundlesState, readTextOrNull } from "./rooms/profile-io.mjs";
+import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
 import { parseEngineBlock, renderEngineBlock, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
@@ -92,16 +92,14 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome, FOREIGN_MARKER } from "./rooms/user-patch.mjs";
+import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome } from "./rooms/user-patch.mjs";
 import {
   scanForeignPresetSourcesDetailed,
   selectForeignPresets,
   buildOverrideRows,
-  blockScalarHeaderIndent,
   createBlockScalarTracker,
 } from "./rooms/foreign-presets.mjs";
 
-/** 与 engine.mjs 的 Config 保持一致的默认值（页面用来显示「默认」）。 */
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
 export const DEFAULTS = Object.freeze(configDefaults());
 
@@ -142,10 +140,6 @@ export function resolveHome() {
   if (typeof env === "string" && env.length > 0) return env;
   return nodePath.join(nodeOs.homedir(), ".dsh");
 }
-
-/** 读 profile 的 `dsh.profile.bundles[]`；任何异常都当成「没有」（发现函数不许抛）。 */
-
-/** 读文本；不存在 / 不是文件 / 读失败 ⇒ null（发现函数不许抛）。 */
 
 /**
  * 找 preset 文件，**两代兼容**（W4，2026-11-01）。
@@ -675,8 +669,16 @@ function todayAggregate(home = resolveHome()) {
  * 缺省 / 非法一律回落 `desktop` —— **保持向后兼容**（老的调用方根本不带这个字段）。
  */
 function profileFromRequest(body, fallback = "desktop") {
-  const raw = typeof body?.profile === "string" ? body.profile.trim() : "";
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw) ? raw : fallback;
+  return resolveProfileName(body?.profile, fallback);
+}
+
+/** 取根 realm 里由引擎挂出的桥（`backfill-subagent` / `backfill` 两处共用；异常按缺失处理）。 */
+function engineBridge() {
+  try {
+    return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -705,17 +707,14 @@ function health(home = resolveHome(), presets = findPresetFiles(home), profile =
   // singleInstance：**在这份声明里**没有 compaction-basic（作用域是 preset 内部，不是全局）。
   const withOurs = presets.filter((p) => p.text.includes(ENTRY_ID));
   const withNative = withOurs.filter((p) => /^\s*- id: compaction-basic\s*$/m.test(p.text));
-  const profilePkgFile = nodePath.join(profileDir, "package.json");
   let profileOk = false;
   let inBundles = false;
-  if (nodeFs.existsSync(profilePkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(profilePkgFile, "utf8"));
-      profileOk = Boolean(pkg.dependencies?.[PKG_NAME]) || nodeFs.existsSync(nodePath.join(profileDir, "node_modules", PKG_NAME));
-      inBundles = (pkg.dsh?.profile?.bundles ?? []).includes(PKG_NAME);
-    } catch {
-      /* profile/package.json 读不出/坏 JSON ⇒ 保持 false（health 是自检，不许抛） */
-    }
+  const packageState = readProfilePackageState(profileDir);
+  if (packageState.ok) {
+    const pkg = packageState.pkg;
+    profileOk = Boolean(pkg.dependencies?.[PKG_NAME]) || nodeFs.existsSync(nodePath.join(profileDir, "node_modules", PKG_NAME));
+    const bundlesState = bundlesStateFromPackage(pkg);
+    inBundles = bundlesState.ok && bundlesState.bundles.includes(PKG_NAME);
   }
   return {
     profile: profileName,
@@ -1791,8 +1790,8 @@ export function scheduleHomePatchHeal(ctx) {
   homePatchHealScheduled = true;
   if (String(process.env.DSH_GOKIFU_NO_HEAL ?? "") === "1") return;
   if (isTestRuntime()) return;
-  const home = String(process.env.DSH_HOME ?? "").trim() !== "" ? process.env.DSH_HOME : nodePath.join(nodeOs.homedir(), ".dsh");
-  const profile = String(process.env.DSH_PROFILE ?? "desktop");
+  const home = resolveHome();
+  const profile = resolveProfileName(process.env.DSH_PROFILE ?? "");
   // 启动时先算一次：需要的话在日志里说清「下次启动生效」，其余情况完全安静。
   let pending = false;
   /** 第三方 preset 覆盖行（exit 钩子里还要用，必须在这里声明）。 */
@@ -1975,9 +1974,9 @@ function applyInner(ctx) {
         // desktop，向后兼容）。若宿主显式给出了 DSH_PROFILE，则面板/保存只允许操作该实例 profile，
         // 防止一个实例的页面去改另一个 profile 的暂存配置。
         const envProfile = String(process.env.DSH_PROFILE ?? "").trim();
-        const boundProfile = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(envProfile) ? envProfile : "desktop";
+        const boundProfile = resolveProfileName(envProfile);
         const rawRequested = typeof body?.profile === "string" ? body.profile.trim() : "";
-        const requestedValid = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawRequested);
+        const requestedValid = isSafeProfileName(rawRequested);
         const profileName = profileFromRequest(body, boundProfile);
         if (
           requestedValid &&
@@ -2076,13 +2075,7 @@ function applyInner(ctx) {
           //   用户的设计 = 「补折**点一下派个子代理去补折**，可以用免费模型」。
           //   客户端发 `action:"backfill-subagent", summarizationProvider, summarizationModel`，
           //   这里把它接到引擎桥的 `runBackfillWithModel({provider, model})`（一次 startActivation，无定时器）。
-          const bridge = (() => {
-            try {
-              return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
-            } catch {
-              return null;
-            }
-          })();
+          const bridge = engineBridge();
           if (bridge === null || typeof bridge.runBackfillWithModel !== "function") {
             return sendJson(res, 503, {
               ok: false,
@@ -2126,13 +2119,7 @@ function applyInner(ctx) {
           // ★ C216「补做收尾」：归档那一刻**没压完**的会话，账是欠着的（宿主的压缩只对 idle agent 有效，
           //   归档会话没有 agent）。这条路把它补齐：取消归档 → resume → 收尾折叠 → 原样归档回去。
           //   dryRun:true 只报清单（不 resume、不调模型），面板上先看一眼再动手。
-          const bridge = (() => {
-            try {
-              return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
-            } catch {
-              return null;
-            }
-          })();
+          const bridge = engineBridge();
           if (bridge === null || typeof bridge.closeoutNow !== "function") {
             return sendJson(res, 503, {
               ok: false,

@@ -22,12 +22,11 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, sha, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
   messageText,
-  injectionKind,
   intentFromAssistantText,
   parseArgs,
   touchedPaths,
@@ -50,8 +49,8 @@ import { createFsPort, createPersistStore, graphRoot, sessionPaths } from "./roo
 import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
-import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, toolDigestLine } from "./rooms/offline-fold.mjs";
-import { findSessionLog, findSessionLogExact, sessionLogMatchesId, listSessionLogs, readSessionEvents, streamSessionEvents, buildSessionLogIndexDetailed, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
+import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage } from "./rooms/offline-fold.mjs";
+import { findSessionLog, findSessionLogExact, sessionLogMatchesId, listSessionLogs, streamSessionEvents, buildSessionLogIndexDetailed, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
 import { annotateManualCompactError } from "./rooms/manual-compact.mjs";

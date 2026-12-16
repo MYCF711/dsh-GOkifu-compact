@@ -1,5 +1,5 @@
 {
-  "total": 2300,
+  "total": 2301,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -168,7 +168,7 @@
     "preset-wiring.test.mjs": 0,
     "privacy-audit.test.mjs": 19,
     "probe-compaction-wiring.test.mjs": 3,
-    "profile-io.test.mjs": 4,
+    "profile-io.test.mjs": 5,
     "progress-index.test.mjs": 2,
     "prompt-bleed.test.mjs": 6,
     "query-recall-pilot.test.mjs": 36,
@@ -260,8 +260,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2684,
-  "passedAt": "2026-12-16T11:29:04.540Z",
+  "passed": 2685,
+  "passedAt": "2026-12-16T11:54:03.000Z",
   "skipped": 25,
   "failed": 6
 }

@@ -15,10 +15,7 @@
  */
 import nodeFs from "node:fs";
 import nodePath from "node:path";
-import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-
-const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 // ★ C498：多帧解码已搬进 src/rooms/zstd-log.mjs（插件进程也要读日志），这里只做转发
 // ★ C651：`export { X } from "…"` **只转发、不建本地绑定** —— 而 `main()` 自己要用它。
 //   所以必须先 `import` 再 `export`（纯 re-export 那句让 CLI 一跑就 ReferenceError）。
@@ -87,7 +84,7 @@ export function imageStats(text) {
   return { images, maxImageTokens: images * 1024 };
 }
 
-/** 在 DSH_HOME 下按会话 id 前缀找/** 在 DSH_HOME 下按会话 id 前缀找 `session.v4.jsonl.zstd`。 */
+/** 在 DSH_HOME 下按会话 id 前缀找 `session.v4.jsonl.zstd`。 */
 export function findSessionFile(home, prefix) {
   const root = nodePath.join(home, "sessions");
   if (!nodeFs.existsSync(root)) return null;

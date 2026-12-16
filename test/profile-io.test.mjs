@@ -7,7 +7,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
-import { readProfileBundles, readProfileBundlesState, readTextOrNull } from "../src/rooms/profile-io.mjs";
+import { isSafeProfileName, readProfileBundles, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "../src/rooms/profile-io.mjs";
 
 export const tests = {};
 
@@ -95,6 +95,39 @@ tests["C716 readProfileBundlesState：已出现的 dsh/profile 节点必须是�
     const empty = readProfileBundlesState(dir);
     t.eq(empty.ok, true, "显式 bundles: [] 合法");
     t.eq(empty.bundles.length, 0, "显式空数组为空清单");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+tests["C723 profile 名与 package.json 读取共用同一实现：trim 后校验、缺文件/坏 JSON 不抛"] = (t) => {
+  t.eq(isSafeProfileName("desktop"), true, "普通名字合法");
+  t.eq(isSafeProfileName("web-2.beta_1"), true, "允许数字/._-");
+  t.eq(isSafeProfileName("../escape"), false, "路径穿越非法");
+  t.eq(isSafeProfileName(""), false, "空串非法");
+  t.eq(resolveProfileName(" web "), "web", "两侧空白 trim 后使用");
+  t.eq(resolveProfileName("../escape"), "desktop", "非法值回落 desktop");
+  t.eq(resolveProfileName("", "web"), "web", "空值使用调用方 fallback");
+  t.eq(resolveProfileName(null, "web"), "web", "非字符串使用 fallback");
+
+  const dir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "profile-io-package-"));
+  try {
+    const missing = readProfilePackageState(dir);
+    t.eq(missing.ok, false, "缺 package.json 判失败");
+    t.eq(missing.missing, true, "缺文件要带 missing 标记");
+    t.eq(missing.pkg, null, "失败时不返回半截对象");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), "{ 坏", "utf8");
+    const bad = readProfilePackageState(dir);
+    t.eq(bad.ok, false, "坏 JSON 不抛");
+    t.includes(bad.reason, "不是合法 JSON", "给出坏 JSON 原因");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), "[]", "utf8");
+    const rootBad = readProfilePackageState(dir);
+    t.eq(rootBad.ok, false, "根数组判坏");
+    t.includes(rootBad.reason, "根必须是非空对象", "根原因保持与 C715 一致");
+    nodeFs.writeFileSync(nodePath.join(dir, "package.json"), JSON.stringify({ name: "p", dsh: { profile: { bundles: ["a"] } } }), "utf8");
+    const ok = readProfilePackageState(dir);
+    t.eq(ok.ok, true, "正常对象可读");
+    t.eq(ok.pkg.name, "p", "返回解析后的原始 package 对象");
   } finally {
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }

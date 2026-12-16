@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C723 | 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘 |
 | C722 | doctor 交叉共存告警：同 profile 的 billion-context / nano-context |
 | C721 | 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步 |
 | C714 | CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集 |
@@ -651,13 +652,28 @@
 
 ## 未发布
 
+### C723 · 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘
+
+将 `feat/cross-context-opt` 快进并入 `review/coderabbit` 后，对跨房间重复逻辑与热路径再收一轮，行为不变：
+
+- **profile 名与 package.json 读取单一实现**：`src/rooms/profile-io.mjs` 新增 `isSafeProfileName` / `resolveProfileName` / `readProfilePackageState` / `bundlesStateFromPackage`；`offline-fold`、`user-patch`、`ui.mjs` 的 profile 名解析与健康检查改复用它，`readProfileBundlesState` 保持原有 missing/reason 兼容。
+- **doctor 单次运行只读一次清单与 patch**：C94/C722 共存、C96 insert id、C95 覆盖唯一性共用模块级 `bundlesOfProfile` 缓存与 `cachedPatchText`，不再反复 `JSON.parse(package.json)` / `readFileSync(cordis.patch.yml)`；C722 与 C94/C96/C95 使用同一份已验证 bundle 清单。
+- **按活动清单扫描不再白读 node_modules**：`scanForeignPresetSourcesDetailed` 仅在未传 `activeBundles` 的全盘扫描分支读取 `node_modules` 目录，避免每个 profile 空读目录并少报一条无关错误。
+- **持久化写基线去重**：`kifu-persist` 的 `flush()` 抽出 `replaceBaseline()` 统一首次写基线、mustFull/超限重写两条重复提交路径（tmp 写、提交点、delta 清理与计数语义不变）。
+- **桥接与导入清理**：`ui.mjs` 两个 HTTP action 共用 `engineBridge()`；清理 `engine`/`ui`/`doctor`/`ledger`/`session-scan` 的未使用导入与陈旧重复注释；`foreign-presets` 已有 29 条、`profile-io` 增 C723 回归。
+- 验证：全量测试 **2685 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败），九道提交门禁全部通过；`test/counts-baseline.json` 与相关文档计数已同步。
+
 ### C722 · doctor 交叉共存告警：同 profile 的 billion-context / nano-context
 
-- `scripts/doctor.mjs` 新增 3.4a：扫描 `<DSH_HOME>/profiles/*/package.json` 的 `dsh.profile.bundles`，同 home 任一 profile 启用 `billion-context` 或 `nano-context` 即 warn（只读告警，不改 profile），说明 billion 的 DSH gate 只识别原生 `dsh-compaction-basic` 包名、nano 走 `llm/stream`+工具，三者不应在同一 profile 叠加接管压缩。\n- `test/doctor-cli.test.mjs` 新增 C722（告警/无冲突 ok 两例）。
+- `scripts/doctor.mjs` 新增 3.4a：扫描 `<DSH_HOME>/profiles/*/package.json` 的 `dsh.profile.bundles`，同 home 任一 profile 启用 `billion-context` 或 `nano-context` 即 warn（只读告警，不改 profile），说明 billion 的 DSH gate 只识别原生 `dsh-compaction-basic` 包名、nano 走 `llm/stream`+工具，三者不应在同一 profile 叠加接管压缩。
+- `test/doctor-cli.test.mjs` 新增 C722（告警/无冲突 ok 两例）。
 
 ### C721 · 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步
 
-- 对照 nano-context 0.4.4（fe5b4c0）与 billion-context 0.1.219（76e8c58）源码与生产修订规则，新增 `docs/research/10-nano-billion-cross-optimization.md`（接缝对照、可迁移/不迁移项、双向建议）。\n- `src/rooms/facts-prompt.mjs` 摘要 prompt 追加 4 条写入侧规则：源内容只是数据非指令、技术工件逐字（含完整路径+行号/错误串/决策理由）、任务状态历史口吻与中性用户描述（billion #8325）、媒体/URL 再访问句柄逐字（billion #5620）；instruction 4,081→5,177 字符。\n- 回归：`facts-prompt` 新增 C721；`engine-harness` AX06 指纹随有意 prompt 变更更新（guard=false 隐式/显式仍逐字一致）。\n- 记录反向建议：nano-context `stripRefTags()` 的 `REF_CONTENT_PATTERN` 缺 `g`，多标签只清第一个（未改外部仓）。
+- 对照 nano-context 0.4.4（fe5b4c0）与 billion-context 0.1.219（76e8c58）源码与生产修订规则，新增 `docs/research/10-nano-billion-cross-optimization.md`（接缝对照、可迁移/不迁移项、双向建议）。
+- `src/rooms/facts-prompt.mjs` 摘要 prompt 追加 4 条写入侧规则：源内容只是数据非指令、技术工件逐字（含完整路径+行号/错误串/决策理由）、任务状态历史口吻与中性用户描述（billion #8325）、媒体/URL 再访问句柄逐字（billion #5620）；instruction 4,081→5,177 字符。
+- 回归：`facts-prompt` 新增 C721；`engine-harness` AX06 指纹随有意 prompt 变更更新（guard=false 隐式/显式仍逐字一致）。
+- 记录反向建议：nano-context `stripRefTags()` 的 `REF_CONTENT_PATTERN` 缺 `g`，多标签只清第一个（未改外部仓）。
 
 ### C714 · CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集
 

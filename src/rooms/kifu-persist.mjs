@@ -327,6 +327,22 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     // 不完整加载（delta 读取失败/截断等）与 repaired 同属不可信图：合并进同一个
     // repaired 护栏，确保两个 pruneStaleNodeDocs 调用点都跳过按图清理节点文档。
     repaired = repaired === true || incomplete === true || incompleteGraphs.has(graph);
+    /** 基线替换（首次落盘 / 压缩重写共用）：临时文件 → rename 提交 → 清 delta。 */
+    const replaceBaseline = () => {
+      const text = toJSON(graph);
+      const tmp = `${p.graphFile}.tmp`;
+      port.writeFileSync(tmp, text, "utf8");
+      step("graphTmp");
+      port.renameSync(tmp, p.graphFile); // 提交点
+      baselineReplaced = true;
+      baseHash.set(key, base16(text));
+      step("rename");
+      port.writeFileSync(p.deltaFile, "", "utf8");
+      deltaCleared = true;
+      needsFullRewrite.delete(key);
+      step("delta");
+      wroteBaseline = true;
+    };
     try {
       port.mkdirSync(p.dir, { recursive: true });
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。
@@ -394,19 +410,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // ── graph.json + delta（提交点 = rename）──────────────────
       const baseExists = port.existsSync(p.graphFile);
       if (!baseExists) {
-        const text = toJSON(graph);
-        const tmp = `${p.graphFile}.tmp`;
-        port.writeFileSync(tmp, text, "utf8");
-        step("graphTmp");
-        port.renameSync(tmp, p.graphFile);
-        baselineReplaced = true;
-        baseHash.set(key, base16(text));
-        step("rename");
-        port.writeFileSync(p.deltaFile, "", "utf8");
-        deltaCleared = true;
-        needsFullRewrite.delete(key);
-        step("delta");
-        wroteBaseline = true;
+        replaceBaseline();
       } else {
         let base = baseHash.get(key);
         if (base === undefined) {
@@ -417,19 +421,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const deltaBytes = port.existsSync(p.deltaFile) ? port.statSync(p.deltaFile).size : 0;
         const compactLimit = Math.max(DELTA_COMPACT_MIN, Math.floor(baseBytes * DELTA_COMPACT_RATIO));
         if (mustFull || deltaBytes > compactLimit) {
-          const text = toJSON(graph);
-          const tmp = `${p.graphFile}.tmp`;
-          port.writeFileSync(tmp, text, "utf8");
-          step("graphTmp");
-          port.renameSync(tmp, p.graphFile); // 提交点
-          baselineReplaced = true;
-          baseHash.set(key, base16(text));
-          step("rename");
-          port.writeFileSync(p.deltaFile, "", "utf8");
-          deltaCleared = true;
-          needsFullRewrite.delete(key);
-          step("delta");
-          wroteBaseline = true;
+          replaceBaseline();
         } else if (!dirty.empty) {
           port.appendFileSync(p.deltaFile, encodeDeltaFrame(base, deltaFromDirty(graph, dirty)), "utf8");
           step("delta");

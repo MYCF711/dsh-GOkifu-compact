@@ -21,6 +21,7 @@
 
 import nodeFs from "node:fs";
 import nodePath from "node:path";
+import { isSafeProfileName } from "./profile-io.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -152,8 +153,7 @@ export function profileExistsUnderHome(home, name) {
   if (
     typeof home !== "string" ||
     home === "" ||
-    typeof name !== "string" ||
-    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
+    !isSafeProfileName(name) ||
     name.includes("..")
   ) {
     return false;

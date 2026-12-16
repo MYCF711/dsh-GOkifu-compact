@@ -367,15 +367,6 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
   const noteError = (message) => {
     errors.push(String(message));
   };
-  let pkgs = [];
-  try {
-    pkgs = nodeFs.readdirSync(nm, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === "ENOENT" && activeBundles === null) {
-      return { sources: out, complete: true, errors };
-    }
-    noteError(`无法读取 ${nm}：${String(error?.message ?? error)}`);
-  }
   /** 处理一个包目录（`pkgName` 是展示用的全名，scoped 包要带 `@scope/` 前缀）。 */
   const scanPackage = (name, pkgDir) => {
     for (const file of listBundlePatchFiles(pkgDir, noteError)) {
@@ -427,6 +418,17 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       scanPackage(name, pkgDir);
     }
   } else {
+    // 只有全盘扫描才需要 node_modules 目录清单；按 activeBundles 扫描时不再预览整个目录
+    // （原先无条件 readdirSync，既白读目录，又在 nm 缺失时多报一条与活动清单无关的错误）。
+    let pkgs = [];
+    try {
+      pkgs = nodeFs.readdirSync(nm, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        return { sources: out, complete: true, errors };
+      }
+      noteError(`无法读取 ${nm}：${String(error?.message ?? error)}`);
+    }
     for (const entry of pkgs) {
       const fullPath = nodePath.join(nm, entry.name);
       if (!isDirectoryEntry(fullPath, entry)) continue;

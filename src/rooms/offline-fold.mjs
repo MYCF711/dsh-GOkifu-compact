@@ -21,6 +21,7 @@ import { FACT_KINDS, SUBJECTS, guardModelOutput } from "./fact-guard.mjs";
 //   在线（keeper）与离线（本文件的 collectFoldValueFacts）**只有一份**。
 import { extractValueFacts, resultKindForValueFacts } from "./tool-value-facts.mjs";
 import { classify } from "./verify.mjs";
+import { resolveProfileName } from "./profile-io.mjs";
 
 /** CJK 判定（与 ledger 的字符分类同口径）。 */
 const CJK_RE = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -243,8 +244,7 @@ export function plainText(content, { reasoning = "keep", hostRole = "keep" } = {
  */
 export function readDefaultModel(home, profile = "") {
   // 与 src/ui.mjs 的实例 profile 回落规则保持一致：合法 DSH_PROFILE 优先，否则回落 desktop。
-  const rawProfile = String(profile ?? "").trim();
-  const profileName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawProfile) ? rawProfile : "desktop";
+  const profileName = resolveProfileName(profile);
   const file = path.join(String(home ?? ""), "profiles", profileName, "cordis.patch.yml");
   if (!fs.existsSync(file)) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   let lines;
