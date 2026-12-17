@@ -258,6 +258,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return map;
     })();
     const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, idBySeq });
+    if (messages.length === 0) {
+      // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
+      console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);
+      if (maxChunks > 1) break;
+      continue;
+    }
     // ★ C491：**记录真正覆盖的区间**。预算只装得下尾部若干条消息，
     //   若把 `seqEnd` 写成整个欠账区间的末尾，等于宣称"这段都压过了" —— 剩下的就再也看不见了。
     // ★ C491：**没有可做区间就别写**。真机踩过：`--session` 强制重跑一个已结清的会话，

@@ -93,7 +93,7 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome } from "./rooms/user-patch.mjs";
+import { acquireHomePatchLock, healHomePatch, planHomePatch, isTestRuntime, otherProfilesDefiningPresetUnderHome, profileExistsUnderHome } from "./rooms/user-patch.mjs";
 import { findCompactionPluginMembers } from "./rooms/yaml-block-scalar.mjs";
 import {
   scanForeignPresetSourcesDetailed,
@@ -1707,6 +1707,19 @@ export function assertProfilePresetTargetsIndependent(home, profile, presets) {
 
 export function saveConfig(patch, options = {}) {
   const home = options.home ?? resolveHome();
+  // 与 apply-pending-preset / 退出钩子共用 home 级锁：发布暂存期间应用脚本不能替换实时 preset，
+  // 也避免另一端按旧实时状态覆盖本次刚保存的新暂存。
+  const lock = acquireHomePatchLock(nodePath.join(home, "cordis.patch.yml"));
+  if (!lock.ok) throw new Error(`无法获取 home patch 锁（${lock.reason}${lock.detail ? `：${lock.detail}` : ""}）；未保存配置`);
+  try {
+    return saveConfigUnlocked(patch, options);
+  } finally {
+    lock.release?.();
+  }
+}
+
+function saveConfigUnlocked(patch, options = {}) {
+  const home = options.home ?? resolveHome();
   const profile = typeof options.profile === "string" && options.profile.trim() !== "" ? options.profile.trim() : "desktop";
   const { patch: clean, skipped } = sanitizePatch(patch);
   if (skipped.length > 0 && options.strictKeys !== false) {
@@ -2830,7 +2843,20 @@ export function planForeignRows(home, profile = "desktop", options = {}) {
     };
   }
   const { selected, unknown, ambiguous } = selectForeignPresets(spec, scan.sources);
-  const { rows, skipped } = buildOverrideRows(selected);
+  const built = buildOverrideRows(selected);
+  // 机器级 patch 按 id 全 profile 生效：若其它 profile 的用户层定义同名自定义 preset，
+  // 把本 profile 的第三方覆盖写进 home 层会整项替换对方配置。拒绝该 ID（双方都关闭时由归属
+  // profile 退出重算清掉旧行；任何持有者退出都会过滤冲突行）。
+  const rows = [];
+  const skipped = [...built.skipped];
+  for (const row of built.rows) {
+    const others = otherProfilesDefiningPresetUnderHome(home, profile, row.id);
+    if (others.length > 0) {
+      skipped.push({ id: row.id, reason: `其它 profile 定义了同名预设（${others.join(", ")}），不生成跨 profile 覆盖` });
+      continue;
+    }
+    rows.push(row);
+  }
   return { spec, rows, unknown, ambiguous, skipped };
 }
 

@@ -1785,7 +1785,13 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   const headSeqs = coveredStart === null ? [] : foldableSeqs.filter((s) => s < coveredStart);
   const uncoveredHead = headSeqs.length;
   const tailSeqs = coveredEnd === null ? foldableSeqs : foldableSeqs.filter((s) => s > coveredEnd);
-  const uncoveredTail = tailSeqs.length;
+  // 日志内尚未处理的可折消息与日志根本没覆盖到的尾部要区分：
+  // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
+  // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
+  const logEndedBeforeRangeEnd = Number.isFinite(coveredEnd) && coveredEnd < rangeEnd;
+  const uncoveredTail = tailSeqs.length > 0
+    ? tailSeqs.length
+    : logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - coveredEnd) : 0;
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
@@ -1801,8 +1807,10 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
     return Number.isFinite(s) && s >= coveredStart && s <= coveredEnd;
   });
   const coveredEvents = coveredSeqs.length;
-  const uncoveredTailStart = tailSeqs.length > 0 ? Math.min(...tailSeqs) : undefined;
-  const uncoveredTailEnd = tailSeqs.length > 0 ? Math.max(...tailSeqs) : undefined;
+  const uncoveredTailStart = tailSeqs.length > 0
+    ? Math.min(...tailSeqs)
+    : logEndedBeforeRangeEnd ? coveredEnd + 1 : undefined;
+  const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
   return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
 }
 

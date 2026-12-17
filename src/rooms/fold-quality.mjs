@@ -257,7 +257,7 @@ export function sanitizeSummaryIds(text, graph, range) {
 // lookbehind 直接跳过，避免 `scheme*` 在每个下标重复扫描导致 O(n²)。
   // 全角标点直接作为 URL 终止符纳入否定类：否则同一行的多个 URL 会被贪心并成一个 token，
   // 截断只留下第一个，后面 URL 内的 n9999 就失去保护。
-  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\u3000-\u303f\uff00-\uffef]+|(?<![A-Za-z0-9._-])www\.[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
+  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+|(?<![A-Za-z0-9._-])www\.[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+)/gi;
   // 用可控制扫描位置的 exec 循环：如果 URL 因未配对右括号被截断，下一次从实际保留的
   // URL 末尾继续找后续链接（matchAll 会跳到原始匹配末尾，漏掉被一并吞进 raw token 的第二条链接）。
   uriRe.lastIndex = 0;
@@ -273,7 +273,7 @@ export function sanitizeSummaryIds(text, graph, range) {
     let token = rawMatch;
     // 中文括注/句读（如 `https://…/n123（对应节点 n999）`）不属于 URL：遇全角标点立即截断，
     // 否则括注里的 n999 会被当成 URL 内容而跳过保护检查。
-    const cjkStop = token.search(/[\u3000-\u303f\uff00-\uffef]/);
+    const cjkStop = token.search(/[\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]/);
     if (cjkStop >= 0) token = token.slice(0, cjkStop);
     // 保留 URL 内部配对的圆括号/方括号（如 Foo_(bar)、[::1]），只去掉句尾未配对的右括号。
     while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
@@ -301,7 +301,7 @@ export function sanitizeSummaryIds(text, graph, range) {
     const actualUrlEnd = matchIndex + token.length;
     // 标签紧贴 URL 时（如 `URL:https://example.com/n123`），整段 token 以标签开头但不是 URI 本体；
     // 仅保护标签后实际保留的 URL 部分，避免把 `URL:` 当 scheme 后反而丢掉内部地址。
-    const labeled = /^(?:URL|url|Link|link):(?=(?:https?:\/\/|www\.))/.exec(token);
+    const labeled = /^(?:URL|Link):(?=(?:https?:\/\/|www\.))/i.exec(token);
     if (labeled !== null) {
       protectedRanges.push([matchIndex + labeled[0].length, actualUrlEnd]);
     } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {

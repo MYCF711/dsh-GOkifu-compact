@@ -343,15 +343,17 @@ tests["R8 日志里已经写了当前事件：seq 过滤保证只回放历史，
     const { Engine } = await loadEngine();
     const sid = "b4dd527c-already-logged";
     // 宿主 append 先写日志再广播 ⇒ 回调里读到的日志很可能已经包含当前事件（seq 10）
-    const current = userMessageEvent(10, "接管后的新问题");
-    writeLog(home, sid, [...oldEvents(), current]);
+    const loggedCurrent = userMessageEvent(10, "日志里已写入的旧版本正文");
+    const current = userMessageEvent(10, "实时收到的接管后新问题");
+    t.ok(loggedCurrent.data.content[0].text !== current.data.content[0].text, "日志事件与实时事件正文必须可区分");
+    writeLog(home, sid, [...oldEvents(), loggedCurrent]);
     const ctx = makeCtx();
     const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
     await ctx.emitRaw("session/event", sessionStub(sid, 11), current);
     const g = engine.graphs.get(sid);
     const users = nodeList(g).filter((n) => n.kind === "user");
     t.eq(users.map((n) => n.seq).join(","), "2,6,10", "当前事件只算一次（回放不管它，落账算一次）");
-    t.eq(users[2].text, "接管后的新问题", "落在图上的是当前事件本身");
+    t.eq(users[2].text, "实时收到的接管后新问题", "落在图上的是实时事件正文，不是日志里同 seq 的旧副本");
     clearFlushTimers(engine);
   });
 };

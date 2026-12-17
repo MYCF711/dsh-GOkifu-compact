@@ -45,6 +45,7 @@ import {
   markNodeDeleted,
   markOrderAppend,
   invalidateGraphCaches,
+  GRAPH_COMPAT_VERSION,
 } from "./kifu-model.mjs";
 
 /** 预算指标文件名（键集合冻结，见契约 §2.9）。 */
@@ -279,9 +280,16 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let cleanupMarkerMatches = false;
     let staleBaseSeen = false;
     let deltaDamagedThisLoad = false;
+    let deltaCleanupFailed = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
+      let baselineVersion = null;
+      try { baselineVersion = JSON.parse(text)?.version ?? null; } catch { baselineVersion = null; }
       let graph = fromJSON(text);
+      // 磁盘基线版本是降级兼容状态的权威来源：新进程加载 v3 基线后必须记住仍需全量重写回 v1，
+      // 即便本进程尚未新增交接，清除最后一项交接后的首次落盘也必须降回 v1，不能依赖 idle 全量写。
+      if (baselineVersion === GRAPH_COMPAT_VERSION) rollbackCompatBaseline.add(key);
+      else if (baselineVersion === 1) rollbackCompatBaseline.delete(key);
       let partialDeltaGraph = null;
       if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
@@ -341,10 +349,19 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
               deltaDropped = graphUnreadableReason;
               warn(`chess-context: delta 尾部有坏帧，但${graphUnreadableReason}，本次只加载好前缀并禁止破坏性清理`);
             } else {
-              // 截到最后一个好帧（防止后续追加接在半帧后面）
+              // 截到最后一个好帧（防止后续追加接在半帧后面）。清理写入失败不能退回原基线：
+              // 已验证并应用的好帧（如 n2）保留在内存图中，标记为不可自动追加/待恢复，由持久层上报清理错误。
               const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
-              port.writeFileSync(p.deltaFile, good, "utf8");
-              warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
+              try {
+                port.writeFileSync(p.deltaFile, good, "utf8");
+                warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
+              } catch (cleanupError) {
+                deltaCleanupFailed = true;
+                graphUnreadable = true;
+                graphUnreadableReason = `delta 尾部截断清理写入失败（保留已应用好帧并阻止追加）：${String(cleanupError?.message ?? cleanupError)}`;
+                deltaDropped = graphUnreadableReason;
+                warn(`chess-context: ${graphUnreadableReason}`);
+              }
             }
           } else if (staleBase) {
             // 基线已重写留下的旧帧不是坏帧、也不代表历史缺失（重命名成功但清理 delta 失败时会见到）：
@@ -352,8 +369,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             // 保证重载后仍可继续补折并在下一次全量提交时清空 delta。
             staleBaseSeen = true;
             const keep = frames.map((f) => encodeDeltaFrame(base, f)).join("");
-            port.writeFileSync(p.deltaFile, keep, "utf8");
-            warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
+            try {
+              port.writeFileSync(p.deltaFile, keep, "utf8");
+              warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
+            } catch (cleanupError) {
+              // 旧基线帧未能清掉：保留已应用帧，阻止追加并在下一次提交全量重写。
+              deltaCleanupFailed = true;
+              graphUnreadable = true;
+              graphUnreadableReason = `旧基线 delta 帧清理写入失败（保留已应用帧并阻止追加）：${String(cleanupError?.message ?? cleanupError)}`;
+              deltaDropped = graphUnreadableReason;
+              warn(`chess-context: ${graphUnreadableReason}`);
+            }
           }
           if (markError === null) {
             graphUnreadable = false;
@@ -414,7 +440,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         }
       }
       rememberLoadedGraph(graph, key, { deltaUnreadable: graphUnreadable, reason: graphUnreadableReason });
-      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped, deltaUnreadable: graphUnreadable };
+      return { graph, baseHash: base, repaired: false, repairedReason: null, truncatedFrames, incomplete, deltaDropped, deltaUnreadable: graphUnreadable, deltaCleanupFailed };
     } catch (error) {
       // ★ C703（AB 甲组实测）：**文件不存在 ≠ 图损坏**。
       //   旧行为把新会话也标成 `repaired` ⇒ 引擎给它打一行「棋谱读不出或版本不符」，并把会话永久放进
@@ -1221,7 +1247,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     nodesPendingMd.delete(key);
     unreadableBySession.delete(key);
     historyPendingOnDisk.delete(key);
-    clearHistoryIncompleteMarker(key);
+    // forget 只清本进程内存状态：`.history-incomplete` 是磁盘保护标记，只有修复后的基线
+    // 成功提交并由 flush/load 核对后才可清除；在这里删会让下一次加载把截断历史当完整。
   }
 
   return {

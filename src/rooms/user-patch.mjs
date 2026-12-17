@@ -107,6 +107,37 @@ function parsePresetRowId(line) {
 }
 
 
+/** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
+function inspectPresetBlockId(blockLines) {
+  const first = String(blockLines[0] ?? "");
+  const prefix = /^[ \t]*-[ \t]*/.exec(first);
+  if (prefix === null) return { foundKey: false, id: null };
+  const keyIndent = prefix[0].length;
+  for (let i = 0; i < blockLines.length; i += 1) {
+    let content;
+    if (i === 0) {
+      content = first.slice(keyIndent);
+    } else {
+      const raw = String(blockLines[i] ?? "");
+      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+      const lead = (/^[ \t]*/.exec(raw) ?? [""])[0].length;
+      if (lead !== keyIndent) continue;
+      content = raw.slice(lead);
+    }
+    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(content);
+    if (m === null) continue;
+    const id = parsePresetRowId(`- id:${m[1]}`);
+    // 只有看起来确实在声明 preset-* 却无法可靠解码时才视为不确定；普通 patch 条目（id: gokifu-compact/keep-me）忽略。
+    const presetLike = id === null && /^[ \t]*["']?preset-/.test(m[1]);
+    return { foundKey: true, id, presetLike };
+  }
+  return { foundKey: false, id: null, presetLike: false };
+}
+
+function parsePresetBlockId(blockLines) {
+  return inspectPresetBlockId(blockLines).id;
+}
+
 /** 把 YAML 文本切成顶层行块（每个 `- ` 开头的行是一个块的起点）。 */
 export function splitTopLevelBlocks(text) {
   const LF = String.fromCharCode(10);
@@ -136,10 +167,14 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
   const { blocks } = splitTopLevelBlocks(profilePatchText);
   const out = [];
   const failures = [];
+  let unresolved = false;
   for (const block of blocks) {
-    const first = block.lines[0] ?? "";
-    const id = parsePresetRowId(first);
-    if (id === null) continue;
+    const inspected = inspectPresetBlockId(block.lines);
+    const id = inspected.id;
+    if (id === null) {
+      if (inspected.foundKey && inspected.presetLike) unresolved = true;
+      continue;
+    }
     if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
     const blockText = block.lines.join(String.fromCharCode(10));
     if (hasExternalAnchorReference(blockText)) continue; // 复制到 home 层会丢失块外锚点定义，整条跳过自愈
@@ -153,6 +188,7 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
   }
   // 数组保持旧调用方契约；失败详情挂在不可枚举属性上，供 planHomePatch 保留已有登记。
   Object.defineProperty(out, "failures", { value: failures, enumerable: false });
+  if (unresolved) Object.defineProperty(out, "unresolvedPreset", { value: true, enumerable: false });
   return out;
 }
 
@@ -313,7 +349,7 @@ function rowsInSection(text, marker, stopMarker = null) {
   if (body.endsWith("\n")) body = body.slice(0, -1);
   const rows = [];
   for (const block of splitTopLevelBlocks(body).blocks) {
-    const id = parsePresetRowId(block.lines[0] ?? "");
+    const id = parsePresetBlockId(block.lines);
     if (id === null) continue;
     const protectedLine = protectedKeepScalarLines(block.lines);
     let end = block.lines.length;
@@ -343,6 +379,31 @@ function extractSelfRows(homeText) {
  * 安全核对 `<home>/profiles/<name>` 是否存在：用于发现已移除/改名的归属 profile 留下的孤儿覆盖。
  * 名字含路径穿越时按不存在处理；读到异常时保守认为存在（宁可不删）。
  */
+/** 共享 DSH_HOME 下哪些其它 profile 的用户层 patch 定义了该 preset ID（阻止机器级覆盖顶掉对方自定义预设）。 */
+export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
+  if (typeof home !== "string" || home === "" || typeof id !== "string" || id === "" || !isSafeProfileName(currentProfile)) return [];
+  let entries;
+  try {
+    entries = nodeFs.readdirSync(nodePath.join(home, "profiles"), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const names = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isSafeProfileName(entry.name) || entry.name === currentProfile) continue;
+    let text;
+    try {
+      text = nodeFs.readFileSync(nodePath.join(home, "profiles", entry.name, "cordis.patch.yml"), "utf8");
+    } catch {
+      continue;
+    }
+    for (const block of splitTopLevelBlocks(text).blocks) {
+      if (parsePresetBlockId(block.lines) === id) { names.push(entry.name); break; }
+    }
+  }
+  return names.sort();
+}
+
 export function profileExistsUnderHome(home, name) {
   if (
     typeof home !== "string" ||
@@ -364,12 +425,23 @@ export function profileExistsUnderHome(home, name) {
 
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
+  if (rows.unresolvedPreset === true) {
+    // 用户层存在无法可靠解析 ID 的条目：无法证明不会与已有托管行/新覆盖同 ID 冲突，
+    // 不生成新计划、保留原机器级 patch（含已有托管段）。
+    return {
+      needed: false,
+      next: homePatchText ?? "",
+      ids: [],
+      layoutError: "用户层 patch 含无法可靠解析 ID 的条目，拒绝重写机器级覆盖并保留原有托管行",
+      selfHealFailures: Array.isArray(rows.failures) ? rows.failures : [],
+    };
+  }
   const profile = typeof extra?.profile === "string" && extra.profile.trim() !== "" ? extra.profile.trim() : "desktop";
   // 用户层已定义的 preset ID：第三方默认块不得再落一条同 ID 行覆盖用户配置
   // （宿主按 id 整值替换，后一条会把用户块里的 persona / 工具配置整段顶掉）。
   const userIds = new Set();
   for (const block of splitTopLevelBlocks(profilePatchText).blocks) {
-    const id = parsePresetRowId(block.lines[0] ?? "");
+    const id = parsePresetBlockId(block.lines);
     if (id !== null) userIds.add(id);
   }
   const requestedForeignBase = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));

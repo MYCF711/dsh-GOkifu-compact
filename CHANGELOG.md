@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C739 | CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日… |
 | C738 | CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固 |
 | C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
 | C736 | CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固 |
@@ -666,6 +667,16 @@
 # 更新记录
 
 ## 未发布
+
+### C739 · CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日志解析加固
+
+逐项处理 fork PR #2 第二十四轮全量审查（review `6385369989`）：
+
+- **跨 profile 与锁**：`foreignPresets` 生成 home 覆盖前检查其它 profile 是否定义同 ID 自定义 preset，冲突项跳过并记录原因，持有者退出重算时清理旧冲突行；`saveConfig` 与暂存应用共用 home patch 锁。
+- **持久化与降级**：`load` 记录 v3 基线并在首次回退落盘清除交接标记；坏尾/旧基线 delta 清理失败时保留已应用帧并禁止继续追加；`forget` 不再删除不完整历史标记；`UPDATING`/`README` 明确降级前备份与 v3 检查流程。
+- **补账与折痕**：`fold-quality` 的 URL 识别支持大小写与全角字母、只以全角标点分隔；归档补折空候选跳过模型调用；尾部缺口与日志未覆盖终点保留原欠账范围；待补历史期间派生游标标 `provisionalFrom`。
+- **YAML/日志**：`preset-format` 完整解码 YAML 键、支持缺 config 成员插入、只迁移解码值严格等于旧根入口的 name；`user-patch` 支持条目后续行 id 并拒绝解析失败的冲突覆盖；zstd 记录首条非空行有效性用于孤立结果归属校验。
+- 新增 `coderabbit-r24-fixes` 回归并同步既有测试契约；全量测试 **2780 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C738 · CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固
 

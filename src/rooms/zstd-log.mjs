@@ -400,6 +400,7 @@ function createStreamStats() {
     error: null,
     sessionHeaders: 0,
     foreignSessionHeader: false,
+    firstNonEmptyLine: null,
   };
   if (typeof zlib.zstdDecompressSync !== "function") {
     // I14：缺解压 API 不能把每一帧都算成坏帧/空日志。
@@ -435,9 +436,11 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     try {
       event = JSON.parse(raw);
     } catch {
+      if (out.firstNonEmptyLine === null) out.firstNonEmptyLine = "invalid";
       out.badLines += 1;
       return; /* 坏行跳过（统计留给调用方判断历史是否完整） */
     }
+    if (out.firstNonEmptyLine === null) out.firstNonEmptyLine = "valid";
     out.events += 1;
     if (event !== null && typeof event === "object" && event.type === "session") {
       out.sessionHeaders += 1;

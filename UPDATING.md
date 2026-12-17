@@ -109,6 +109,15 @@ dsh plugin --profile <p> add dsh-gokifu-compact@latest
 ```bash
 # ① 先停止所有共享该 DSH_HOME 的 DSH 宿主（确认全部进程已退出、退出钩子写入已结束，避免再次写托管段）
 
+# ①b 备份并检查棋谱基线版本（v3 基线不能直接交给旧版）
+cp -a <DSH_HOME>/chess-context/sessions <DSH_HOME>/chess-context/sessions.bak-before-downgrade-$(date +%s)
+grep -RlE '"version"[[:space:]]*:[[:space:]]*3' <DSH_HOME>/chess-context/sessions/*/graph.json || true
+#    若上面有任何命中：停止降级！版本 3 基线含旧版不认识的交接持久化字段，旧版会拒绝加载，
+#    并在备份后挪走原基线、下一次落盘用新图占原路径，等于整张现役棋谱失联。
+#    必须先用新版完成/清空待结算交接（historyHandoffs），确认 graph.json 已全量重写回 version 1，
+#    且不再有 `"version": 3` 命中后再执行下面步骤；不要手工修改 version 绕过校验。
+#    若无法回到 v1，只能保留新版运行，或用上面刚做的会话备份按兼容恢复流程人工处理后再启动旧版。
+
 # ② 清理机器级 patch 托管段（不随降级/卸载自动撤销）
 #    编辑 <DSH_HOME>/cordis.patch.yml：从第一个 `# gokifu-compact:` 段头删到文件末尾，
 #    包括 `# gokifu-compact: 自动登记…` 与 `# gokifu-compact: 第三方 preset 覆盖…` 两段；
@@ -126,10 +135,11 @@ dsh plugin --profile <p> add dsh-gokifu-compact@<旧版本>
 git revert <sha>
 ls <DSH_HOME>/chess-context/migrate-backups/    # 迁移/修复脚本的备份都在这里
 
-# ⑤ 启动宿主，确认旧版本加载的是用户层原配置
+# ⑤ 启动宿主，确认旧版本加载的是用户层原配置，并检查日志中没有「棋谱读不出/版本不符」或基线被隔离
 ```
 
-> **回滚不会回滚 `graph.json`**：新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
+> **回滚不会回滚 `graph.json`**：旧版通常忽略未知字段，但 **version 3 基线会被旧版拒绝加载并隔离**，
+> 因此降级前必须按第 ①b 步备份并核对不存在 version 3 基线；不要只改版本号绕过校验。
 > 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手 —— 那是唯一的现场。
 > 机器级托管段由插件退出钩子写入、下次启动生效；如果退出时锁超时等导致未更新，日志会说明需要重试，回滚前按第 ② 步直接检查磁盘文件。
 

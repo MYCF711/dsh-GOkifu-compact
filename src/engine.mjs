@@ -1590,7 +1590,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           });
           // 与主回放相同的会话头身份校验：必须原始首条记录就是匹配会话头，且没有第二个头；
           // 错放副本即使 seq/callId 恰好相同也不能结算本会话。
-          if (firstWasSessionHeader && stats.foreignSessionHeader !== true
+          // 首条非空行本身必须是有效 JSON 且是首个会话头；首行坏行之后才出现 session 头不能确认归属。
+          if (firstWasSessionHeader && stats.firstNonEmptyLine === "valid" && stats.foreignSessionHeader !== true
               && headers.length === 1 && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
         } catch {
           entry = null;

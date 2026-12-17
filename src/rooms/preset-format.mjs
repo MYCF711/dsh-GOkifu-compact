@@ -53,10 +53,53 @@ function memberFieldIndentOf(lines, start, end, foundIndent, inBlockScalar) {
 function directDisabledState(lines, start, end, fieldIndent, inBlockScalar) {
   let state = null;
   const readKey = (content) => {
-    const m = /^(?:disabled|'disabled'|"disabled")\s*:(.*)$/.exec(content);
-    if (m !== null) return m[1];
-    const escaped = /^"(?:\\u0064|\\x64|d)isabled"\s*:(.*)$/.exec(content);
-    return escaped === null ? null : escaped[1];
+    // 完整解码 YAML 键（单引号/双引号转义/裸键）后再判断 disabled；
+    // 例如 "disa\u0062led" 必须与裸键 disabled 同义，不能只识别少数预置转义。
+    if (content.startsWith('"')) {
+      let value = "";
+      let i = 1;
+      let closed = false;
+      while (i < content.length) {
+        const ch = content[i];
+        if (ch === '"') { closed = true; i += 1; break; }
+        if (ch !== "\\") { value += ch; i += 1; continue; }
+        const esc = content[i + 1];
+        const simple = { '"': '"', "\\": "\\", "/": "/", n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", "0": "\0", a: "\x07", v: "\x0b", e: "\x1b", " ": " ", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+        if (Object.prototype.hasOwnProperty.call(simple, esc)) { value += simple[esc]; i += 2; continue; }
+        const widths = { x: 2, u: 4, U: 8 };
+        const width = widths[esc];
+        if (width !== undefined) {
+          const hex = content.slice(i + 2, i + 2 + width);
+          if (!new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
+          const cp = Number.parseInt(hex, 16);
+          if (cp > 0x10ffff) return null;
+          value += String.fromCodePoint(cp);
+          i += 2 + width;
+          continue;
+        }
+        return null;
+      }
+      if (!closed) return null;
+      const m = /^\s*:(.*)$/.exec(content.slice(i));
+      return value === "disabled" && m !== null ? m[1] : null;
+    }
+    if (content.startsWith("'")) {
+      let value = "";
+      let i = 1;
+      let closed = false;
+      while (i < content.length) {
+        if (content[i] === "'") {
+          if (content[i + 1] === "'") { value += "'"; i += 2; continue; }
+          closed = true; i += 1; break;
+        }
+        value += content[i]; i += 1;
+      }
+      if (!closed) return null;
+      const m = /^\s*:(.*)$/.exec(content.slice(i));
+      return value === "disabled" && m !== null ? m[1] : null;
+    }
+    const m = /^disabled\s*:(.*)$/.exec(content);
+    return m === null ? null : m[1];
   };
   for (let i = start; i < end; i += 1) {
     if (inBlockScalar[i]) continue;
@@ -553,7 +596,13 @@ export function parseEngineBlock(text) {
     ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
     : { indent, raw, rawStartLine, rawEndLine, config, commentLines: [], configError };
   Object.defineProperty(result, "rawMeta", {
-    value: { configHeaderLine: configHeaderLine < 0 ? -1 : configHeaderLine - first, configFieldIndent, configFieldOffsets },
+    value: {
+      configHeaderLine: configHeaderLine < 0 ? -1 : configHeaderLine - first,
+      configFieldIndent,
+      configFieldOffsets,
+      directFieldIndent,
+      memberMissingConfig: configError === null && configHeaderLine < 0,
+    },
     enumerable: false,
   });
   return result;
@@ -568,6 +617,33 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
     return { ok: false, error: "缺少引擎块原文元数据，无法只替换编辑字段" };
   }
   const meta = parsed.rawMeta;
+  if (meta.memberMissingConfig === true && Number.isInteger(meta.directFieldIndent) && meta.directFieldIndent >= 0) {
+    // 引擎成员确实没有直接 config 键：在成员字段列追加 config 块及本次编辑字段。
+    // 若原解析存在结构错误（如无法解码的已有 config 键），memberMissingConfig 为 false，仍走下方拒绝分支。
+    const entryLines = String(parsed.raw ?? "").replace(/\r\n/g, "\n").split("\n");
+    while (entryLines.length > 0 && entryLines.at(-1).trim() === "") entryLines.pop();
+    const keyIndent = " ".repeat(meta.directFieldIndent);
+    const fieldIndent = " ".repeat(meta.directFieldIndent + 2);
+    const addedFields = [];
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      const keyText = /^[A-Za-z0-9_.-]+$/.test(key) ? key : JSON.stringify(key);
+      const note = KEY_COMMENTS[key];
+      const pad = " ".repeat(Math.max(1, 20 - key.length));
+      addedFields.push(`${fieldIndent}${keyText}: ${formatScalar(value)}${note ? `${pad}# ${note}` : ""}`);
+    }
+    entryLines.push(`${keyIndent}config:`, ...addedFields);
+    const addedRaw = entryLines.join("\n");
+    const reparsedAdded = parseEngineBlock(addedRaw);
+    if (reparsedAdded === null || reparsedAdded.configError) {
+      return { ok: false, error: `新增引擎 config 块后无法重新解析：${reparsedAdded?.configError ?? "块丢失"}` };
+    }
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      if (JSON.stringify(reparsedAdded.config[key]) !== JSON.stringify(value)) {
+        return { ok: false, error: `新增配置字段 ${key} 校验不一致` };
+      }
+    }
+    return { ok: true, raw: addedRaw };
+  }
   if (meta.configHeaderLine < 0 || meta.configFieldIndent < 0) {
     return { ok: false, error: "引擎块没有可安全更新的 config 映射" };
   }
@@ -653,6 +729,33 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
   return { ok: true, raw: newRaw };
 }
 
+/** 解码单/双引号 YAML 标量；无法完整解码时返回 null（保守不改写）。 */
+function decodeYamlQuotedValue(quote, raw) {
+  const body = raw.slice(1, -1);
+  if (quote === "'") return body.replace(/''/g, "'");
+  let out = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch !== "\\") { out += ch; continue; }
+    const esc = body[i + 1];
+    const simple = { '"': '"', "\\": "\\", "/": "/", n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", "0": "\0", a: "\x07", v: "\x0b", e: "\x1b", " ": " ", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+    if (Object.prototype.hasOwnProperty.call(simple, esc)) { out += simple[esc]; i += 1; continue; }
+    const widths = { x: 2, u: 4, U: 8 };
+    const width = widths[esc];
+    if (width !== undefined) {
+      const hex = body.slice(i + 2, i + 2 + width);
+      if (!new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
+      const cp = Number.parseInt(hex, 16);
+      if (cp > 0x10ffff) return null;
+      out += String.fromCodePoint(cp);
+      i += 1 + width;
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
+
 /** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */
 function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = () => false) {
   let fieldIndent = null;
@@ -726,8 +829,10 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
       const tail = text.slice(k + 1);
       if (!/^[ \t]*(?:#.*)?$/.test(tail)) return { status: "error" };
       const comment = /^[ \t]*#/.test(tail) ? ` ${tail.trim()}` : "";
-      const current = quote === "'" ? quoted.slice(0, k + 1) : null;
-      if (current === currentNew && tail.trim() === "") return { status: "none" };
+      const scalarText = scanLine === i ? quoted.slice(0, k + 1) : text.slice(0, k + 1);
+      const decoded = decodeYamlQuotedValue(quote, scalarText);
+      // 只迁移值严格等于旧入口 dsh-gokifu-compact 的 name；其它模块名与已迁移项原样保留。
+      if (decoded !== PKG_NAME) return { status: "none" };
       lines.splice(i, closeLine - i + 1, `${prefix}'${PKG_NAME}/engine'${comment}`);
       return { status: "changed" };
     }
@@ -742,7 +847,11 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
         if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
         end += 1;
       }
-      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+      let endTrim = end;
+      while (endTrim > i + 1 && lines[endTrim - 1].trim() === "") endTrim -= 1;
+      const contentLines = lines.slice(i + 1, endTrim).map((line) => line.replace(/^[ \t]+/, ""));
+      const blockValue = contentLines.join(plain.startsWith(">") ? " " : "\n").trimEnd();
+      if (blockValue !== PKG_NAME) return { status: "none" };
       lines.splice(i, end - i, `${prefix}'${PKG_NAME}/engine'${comment}`);
       return { status: "changed" };
     }
@@ -769,9 +878,7 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
       if ((/^\s*/.exec(next) ?? [""])[0].length > lead) return { status: "error" };
       break;
     }
-    if (plain === currentNew || plain === `"${PKG_NAME}/engine"`) {
-      if (comment === "") return { status: "none" };
-    }
+    if (plain !== PKG_NAME) return { status: "none" };
     lines[i] = `${prefix}'${PKG_NAME}/engine'${comment}`;
     return { status: "changed" };
   }

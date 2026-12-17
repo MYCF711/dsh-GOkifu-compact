@@ -241,7 +241,7 @@ tests["CR3-04 preset 文本：只抽顶层/insert 直接子项；锚点按出现
     "      - id: gokifu-compact",
     "      name: fake/engine",
     "- id: gokifu-compact # keep-id",
-    "  name: dsh-gokifu-compact/engine # old",
+    "  name: dsh-gokifu-compact # old",
     "  config:",
     "    maxTokens: 4096 # keep-config",
     "",

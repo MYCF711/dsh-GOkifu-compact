@@ -107,15 +107,15 @@ tests["R18-03 preset-format：引号 config/id、多行引号 name、CRLF+分隔
 
   const oldName = [
     "- id: gokifu-compact",
-    '  name: "old',
-    '    continuation"',
+    '  name: "dsh-gokifu-compact"',
     "  config:",
     "    maxTokens: 4096",
   ].join("\n");
   const rewritten = rewriteEngineName(oldName);
-  t.ok(typeof rewritten === "string", "多行引号 name 能完整迁移");
+  t.ok(typeof rewritten === "string", "旧包根入口 name 能完整迁移");
   t.includes(rewritten, "name: 'dsh-gokifu-compact/engine'", "换成新入口名");
-  t.eq(rewritten.includes("continuation"), false, "旧续行/闭引号不能残留在新值下面");
+  const otherMultiline = oldName.replace('name: "dsh-gokifu-compact"', 'name: "other\n    continuation"');
+  t.eq(rewriteEngineName(otherMultiline), null, "多行且解码值不是旧根入口的 name 保持不动");
 
   const block = renderEngineBlock({ maxTokens: 100 });
   const eolBlock = block.replace(/\n/g, "\r\n");
@@ -342,8 +342,9 @@ tests["R18-09 generateBundlePatch：提供可复用的完整生成入口并做�
     },
   };
   const generated = generateBundlePatch(fakeAsar, { presetNames: ["standard"] });
-  t.eq(generated.entries.length, 1, "按指定 preset 生成条目");
+  t.eq(JSON.stringify(generated.entries.map((entry) => entry.id ?? entry.presetId ?? entry.name)), JSON.stringify(["preset-standard"]), "按指定 preset 生成且仅生成该条目");
   t.includes(generated.patch, "- insert:", "返回完整 patch 文本");
+  t.includes(generated.patch, "id: preset-standard", "生成 patch 包含指定条目");
   t.includes(generated.patch, "id: gokifu-compact", "真实转换已执行");
   t.eq(Array.isArray(generated.problems), true, "自检结果随入口返回");
   t.eq(generated.problems.some((item) => String(item).includes("缺 preset-ptc 覆盖")), true, `入口自检必须点出缺少的官方 preset 覆盖：${JSON.stringify(generated.problems)}`);

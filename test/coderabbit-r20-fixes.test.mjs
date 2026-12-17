@@ -33,7 +33,7 @@ tests["R20-01 preset-format：多引擎成员只改 name 值并保留锚点/注�
     "      config:",
     "        alias: *eng",
     "    - id: gokifu-compact",
-    "      name: 'old-package/engine'",
+    "      name: 'dsh-gokifu-compact'",
     "      config:",
     "        maxTokens: 10",
   ].join("\n");

@@ -310,7 +310,11 @@ export function specifiersOf(text) {
   // 静态 import/export 可跨行（命名列表换行），但只匹配真实的声明形态：
   // 默认/命名/命名空间子句都限制在标识符、逗号、花括号与 `as` 之中，
   // 不再用 `[^;]*?` 横跨引号/字符串，避免把 `" from '../scripts/x'"` 这种字符串例句当依赖。
-  const ident = String.raw`[\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*`;
+  // Unicode 标识符本身，以及 JS 标识符中的 \uXXXX / \u{...} 转义（默认导入名与命名空间别名都要识别）。
+  const unicodeEscape = String.raw`\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})`;
+  const identStart = String.raw`(?:[\p{ID_Start}_$]|${unicodeEscape})`;
+  const identContinue = String.raw`(?:[\p{ID_Continue}$\u200C\u200D]|${unicodeEscape})`;
+  const ident = `${identStart}${identContinue}*`;
   // token 级空白/注释：单个外层量词覆盖三类片段，避免相邻 ws 量词在长行上回溯 O(n²)。
   const ws = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
   const named = String.raw`\{[^};]*\}`;

@@ -502,7 +502,10 @@ export function observeEvent(g, event, state) {
         // 复用较早状态节点得到的实时起点是确定的，不能被标记为临时并回放覆盖。
         const fromCursor = state.lastNodeId ?? null;
         if ((state.rehydratePending === true || Number(g.historyPending) > 0)
-            && (fromCursor === null || g.nodes?.[fromCursor] === undefined)) {
+            && (state.lastNodeFromGraph === true || fromCursor === null || g.nodes?.[fromCursor] === undefined)) {
+          // 历史仍待补全：从（可能不完整的）图推导出的游标即使当前指向图上节点，也可能是错位边界；
+          // 标记为临时起点，日志补回后按实际前驱重绑。实时 step/end 已确定的游标
+          // （lastNodeFromGraph=false，包括置换到较早节点）保持确定，不被误标。
           g.edges[edgeId].provisionalFrom = true;
         }
         const callKey = block.id ?? edgeId;

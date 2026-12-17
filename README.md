@@ -253,7 +253,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 
 | 质量基线 | 值 |
 |---|---|
-| 全量测试 | `node test/run.mjs` → **2777 passed / 25 skipped / 6 failed（2026-12-17 UTC 实测；以当次输出为准）**（时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
+| 全量测试 | `node test/run.mjs` → **2780 passed / 25 skipped / 6 failed（2026-12-17 UTC 实测；以当次输出为准）**（时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
 | 越界审计 | **0 条**（扫 26 个 `src/**/*.mjs` · **6 条规则** · 豁免 1 条） |
 | 文档索引 | **148 个文件 · 未索引 0** |
 | 文档数字同步 | **9 份文档 / 20 处锚点**全一致 |
@@ -372,6 +372,12 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 ```bash
 # ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
 
+# ①b 备份会话数据并检查基线版本
+cp -a <DSH_HOME>/chess-context/sessions <DSH_HOME>/chess-context/sessions.bak-before-downgrade-$(date +%s)
+grep -RlE '"version"[[:space:]]*:[[:space:]]*3' <DSH_HOME>/chess-context/sessions/*/graph.json || true
+#     有命中就不得直接降级：v3 基线会被旧版拒绝并隔离。先用新版清空待结算交接并全量重写回
+#     version 1，复核无 v3 后再继续；不要手工修改 version 绕过校验。无法回 v1 时保留新版运行。
+
 # ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
 #    先确认所有共享该 DSH_HOME 的实例都已停止；若其它 profile 仍依赖该共享覆盖，先隔离 DSH_HOME 或协调处理。
 #    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
@@ -386,7 +392,8 @@ dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
 # ④ 启动宿主，确认旧版本加载的是用户层原配置
 ```
 
-回滚**不会**回滚 `graph.json` —— 新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
+回滚**不会**回滚 `graph.json` —— 旧版通常忽略未知字段，但 **version 3 基线会被旧版拒绝加载并隔离**，
+所以必须按第 ①b 步先备份、核对并确认已回到 version 1 后再降级；不要只改版本号绕过校验。
 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手。
 机器级覆盖是退出时写、下次启动生效；回滚后必须按上面第 ② 步直接检查 `<DSH_HOME>/cordis.patch.yml` 确认旧覆盖行已移除，不能只看面板保存值或插件版本。
 

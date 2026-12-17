@@ -151,14 +151,18 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     Number.isFinite(tailEnd) &&
     tailStart > 0 &&
     tailEnd >= tailStart;
-  const gapEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
+  // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
+  const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
+  const gapEvents = headGapEvents + tailGapExtra;
+  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
     : explicitTailGap ? tailStart : 1;
   const gapEnd = headGapEvents > 0
     ? Number(gapHead.end ?? gapHead.to)
     : explicitTailGap ? tailEnd : NaN;
-  const hasGap = gapEvents > 0;
+  const hasGap = headGapEvents > 0 || explicitTailGap;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -191,7 +195,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
   };
 }
@@ -242,6 +246,7 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
   const list = Array.isArray(items) ? [...items] : [];
   // ★ C520：排序要算上**前段缺口**。C519 之后 `tail` 可能已经是 0，而 `gapEvents` 还有上万 ——
   //   只按 tail 排，这些会话会永远排在最后，永远轮不到（等于没修）。
+  // 与 debtOfGraph 同一去重口径：gapEvents 已是独立于 tail 的额外缺口，不再与 tail 重复计。
   const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0);
   list.sort((a, b) => weight(b) - weight(a));
   const capped = Math.max(0, Number(limit) || 0);

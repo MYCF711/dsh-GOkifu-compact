@@ -197,16 +197,16 @@ tests["CR2-06 sanitizeSummaryIds 不篡改 URL/URI 内的 n123/e456，只抹未�
   graph.nodes = {
     n1: { id: "n1", kind: "user", seq: 1, text: "目标", constraints: [] },
     n2: { id: "n2", kind: "agent", seq: 2, text: "答案", constraints: [] },
+    n3: { id: "n3", kind: "agent", seq: 9, text: "未来节点", constraints: [] },
   };
-  graph.order = ["n1", "n2"];
+  graph.order = ["n1", "n2", "n3"];
   graph.edges = {};
-  const result = sanitizeSummaryIds("见 https://example.com/n123/e456 以及 n1 和 n999 与 e77", graph, { start: 1, end: 2 });
-  t.includes(result.text, "https://example.com/n123/e456", "URL 内 token 不得被替换");
-  t.includes(result.text, "n1", "存在的节点保留");
-  t.eq(result.text.includes("n999"), false, "不存在的节点必须被替换");
-  t.eq(result.text.includes("n?"), true, "未知节点替换为 n?");
-  t.eq(result.text.includes("e?"), true, "未知边替换为 e?");
+  const result = sanitizeSummaryIds("见 https://example.com/n123/e456 以及 n1、n2、n3、n999 与 e77", graph, { start: 1, end: 2 });
+  t.eq(result.text, "见 https://example.com/n123/e456 以及 n1、n2、n?、n? 与 e?", "整段输出：URL 原样保留，范围内 n1/n2 保留，范围外 n3 与未知 n999/e77 替换");
   t.eq(result.removed.includes("n123"), false, "URL 内 n123 不计入移除列表");
+  t.eq(result.removed.includes("n1"), false, "有效 n1 不计入移除");
+  t.eq(result.removed.includes("n3"), true, "已知但超出范围的 n3 计入移除");
+  t.eq(result.removed.includes("n999"), true, "未知 n999 计入移除");
 };
 
 tests["CR2-07 persist：未成功读到的 delta 禁止覆盖基线；恢复后合并 dirty 再全量提交"] = (t) => {

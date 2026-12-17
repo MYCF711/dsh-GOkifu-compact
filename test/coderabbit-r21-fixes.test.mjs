@@ -29,9 +29,15 @@ tests["R21-01 历史交接只持久化白名单字段，去掉 args 且不再截
   const serialized = JSON.stringify(clean);
   t.eq(serialized.includes("PRIVATE-CONTENT"), false, "完整工具实参不得写入棋谱交接记录");
   t.eq(serialized.includes("/private/secret.txt"), false, "私有路径也不得写入交接记录");
-  t.eq(Object.prototype.hasOwnProperty.call(clean[0], "args"), false, "交接项只保留最小白名单字段");
-  t.eq(clean[0].readShaped, true, "保留显式读形判定 true");
-  t.eq(clean[1].readShaped, false, "保留显式读形判定 false（与缺省丢失区分）");
+  const allowedKeys = ["edgeId", "callId", "name", "readShaped"];
+  for (const [index, item] of clean.slice(0, 4).entries()) {
+    t.eq(item.edgeId, `e${index}`, `第 ${index} 条 edgeId`);
+    t.eq(item.callId, `c${index}`, `第 ${index} 条 callId`);
+    t.eq(item.name, "write_file", `第 ${index} 条name`);
+    t.eq(item.readShaped, index % 2 === 0, `第 ${index} 条 readShaped`);
+    t.eq(Object.keys(item).every((key) => allowedKeys.includes(key)), true, `第 ${index} 条只含白名单字段：${Object.keys(item).join(",")}`);
+    t.eq(Object.keys(item).length, 4, `第 ${index} 条包含全部四个白名单字段`);
+  }
   const edgeOnly = normalizeHistoryHandoffs([{ edgeId: "e9", args: { token: "x" } }]);
   t.eq(JSON.stringify(edgeOnly), JSON.stringify([{ edgeId: "e9" }]), "无 callId 的边只留 edgeId");
 };
@@ -149,8 +155,9 @@ tests["R21-05 引擎块按解码后的引号键读取 config，非法键报 conf
     "",
   ].join("\n");
   const rewritten = rewriteEngineNamesDetailed(blockWithExample);
-  t.eq(rewritten.changed, true, "真实引擎名仍会迁移");
-  t.includes(rewritten.text, "          name: 'dsh-gokifu-compact'", "块标量正文中的引擎示例不被改写");
+  t.eq(rewritten.ok, true, "块标量示例不影响结构化定位");
+  t.eq(rewritten.changed, false, "真实引擎已是新入口，块标量中的旧入口示例不迁移");
+  t.eq(rewritten.text, null, "无需改动时返回 null 原文不变");
 };
 
 tests["R21-06 foreignPresets 拒绝映射值，普通标量续行拼成完整选择"] = (t) => {

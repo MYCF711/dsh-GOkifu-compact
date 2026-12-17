@@ -449,6 +449,10 @@ tests["CR3F-10 UI/profile 与 apply-pending：目录别名共享物理 preset �
 
     const pendingText = desktop.text.replace("maxTokens: 8192", "maxTokens: 4096");
     writePendingWithMeta(desktop.file, pendingText);
+    const pendingPath = `${desktop.file}.pending`;
+    const metaPath = `${desktop.file}.pending.meta.json`;
+    const pendingBefore = nodeFs.readFileSync(pendingPath, "utf8");
+    const metaBefore = nodeFs.readFileSync(metaPath, "utf8");
     let checkErr = null;
     try { assertProfilePresetTargetsIndependent(home, "desktop", [{ file: desktop.file }]); } catch (e) { checkErr = e; }
     t.ok(checkErr !== null, "apply-pending 复用的隔离检查必须发现别名");
@@ -457,13 +461,17 @@ tests["CR3F-10 UI/profile 与 apply-pending：目录别名共享物理 preset �
     t.ok(blocked.status !== 0, `冲突时脚本必须以非零退出（不能把未应用当成功）：${blocked.stdout}`);
     t.includes(`${blocked.stdout}\n${blocked.stderr}`, "共享同一物理文件", "脚本输出冲突原因");
     t.eq(nodeFs.readFileSync(desktop.file, "utf8"), desktop.text, "冲突时实时文件不变");
-    t.eq(nodeFs.existsSync(`${desktop.file}.pending`), true, "冲突时保留 .pending");
+    t.eq(nodeFs.existsSync(pendingPath), true, "冲突时保留 .pending");
+    t.eq(nodeFs.readFileSync(pendingPath, "utf8"), pendingBefore, "冲突时 .pending 原始字节不变");
+    t.eq(nodeFs.existsSync(metaPath), true, "冲突时保留 .pending.meta.json");
+    t.eq(nodeFs.readFileSync(metaPath, "utf8"), metaBefore, "冲突时 meta 原始字节不变");
 
     nodeFs.unlinkSync(webDir);
     const applied = spawnSync(process.execPath, [script, "--write", "--home", home, "--profile", "desktop"], { encoding: "utf8" });
     t.eq(applied.status, 0, `独立目标脚本成功：${applied.stderr}`);
     t.eq(nodeFs.readFileSync(desktop.file, "utf8"), pendingText, "独立目标正常应用 pending");
-    t.eq(nodeFs.existsSync(`${desktop.file}.pending`), false, "应用后移除 pending");
+    t.eq(nodeFs.existsSync(pendingPath), false, "应用后移除 pending");
+    t.eq(nodeFs.existsSync(metaPath), false, "应用后同时移除 pending.meta.json");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
