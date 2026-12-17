@@ -27,3 +27,4 @@ reviews:
     - "!node_modules/**"
     - "!test/.harness/**"
     - "!evidence/**"
+    - "!docs/**"
