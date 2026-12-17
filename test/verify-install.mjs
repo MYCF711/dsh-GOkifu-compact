@@ -419,6 +419,14 @@ function mergeClauseIntervals(intervals) {
     else {
       const c = compareVersion(item.lower, cur.upper);
       connected = c < 0 || (c === 0 && (cur.upperInclusive || item.lowerInclusive));
+      if (!connected && cur.upperInclusive && item.lowerInclusive) {
+        // semver 中没有 `X.Y.Z` 与 `X.Y.(Z+1)-0` 之间的合法版本：两个区间在版本集合上相邻。
+        const upper = parseVersion(cur.upper);
+        const lower = parseVersion(item.lower);
+        connected = upper !== null && lower !== null
+          && upper.pre.length === 0 && lower.pre.length === 1 && lower.pre[0] === "0"
+          && lower.major === upper.major && lower.minor === upper.minor && lower.patch === upper.patch + 1;
+      }
     }
     if (!connected) { merged.push({ ...item }); continue; }
     if (cur.upper === null) continue;
@@ -530,7 +538,7 @@ export function evaluateManifest(manifest, options = {}) {
     }
   }
   return {
-    ok: peersMissing.length === 0 && rangeProblems.length === 0 && enginesProblems.length === 0,
+    ok: peersMissing.length === 0 && rangeProblems.length === 0 && enginesProblems.length === 0 && hostVersion !== null,
     hostVersion,
     peersMissing,
     rangeProblems,
@@ -596,10 +604,12 @@ export function verifyInstall(options = {}) {
         gate.metadataWarnings.join("；"),
         "warn",
       );
+    } else if (hostVersion === null) {
+      add("范围在标准 semver 下也成立（声明面没有洞）", false, "宿主版本未知，跳过；不能把未执行的严格 semver 检查当作通过", "warn");
     } else if (!gate.ok) {
       add("范围在标准 semver 下也成立（声明面没有洞）", false, "未核对：peer/engines 前置检查未通过", "warn");
     } else {
-      add("范围在标准 semver 下也成立（声明面没有洞）", true, hostVersion === null ? "宿主版本未知，跳过" : `host=${hostVersion}`);
+      add("范围在标准 semver 下也成立（声明面没有洞）", true, `host=${hostVersion}`);
     }
   } else {
     // 包不在时也把这 7 条显式判红 —— 检查项数量恒定（18），门禁才好比对；

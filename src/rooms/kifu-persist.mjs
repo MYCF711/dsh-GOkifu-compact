@@ -279,7 +279,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let deltaDamagedThisLoad = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
-      const graph = fromJSON(text);
+      let graph = fromJSON(text);
       if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       const base = base16(text);
@@ -312,7 +312,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         //   基线坏了是基线的事，delta 坏了只是 delta 的事 —— 分开处理。
         try {
           const { frames, badTail, staleBase } = decodeDeltaFrames(dtext, base);
-          for (const f of frames) applyDelta(graph, f);
+          // 先在独立副本上验证整批 delta 可应用；任何一帧抛错都不能把部分修改带进基线。
+          const trial = fromJSON(text);
+          for (const f of frames) applyDelta(trial, f);
+          graph = trial;
           let markError = null;
           if (badTail) {
             truncatedFrames = 1;
@@ -345,6 +348,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             graphUnreadableReason = null;
           }
         } catch (deltaError) {
+          graph = fromJSON(text); // 丢弃失败批次可能留下的任何部分修改
           deltaDamagedThisLoad = true;
           // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
           // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
@@ -526,6 +530,14 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    */
   function recoverUnreadableDelta(key, graph, p) {
     try {
+      const activeIncompleteMarker = () => {
+        if (!hasHistoryIncompleteMarker(p)) return false;
+        try {
+          const parsed = JSON.parse(port.readFileSync(p.historyIncompleteFile, "utf8"));
+          if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "") return false;
+        } catch { /* 非法标记仍视为有效的不完整保护 */ }
+        return true;
+      };
       let baseText;
       try {
         baseText = port.readFileSync(p.graphFile, "utf8");
@@ -547,7 +559,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         }
       }
       let frames = [];
-      let incomplete = false;
+      // 上一次恢复已经把坏 delta 隔离成功并写过标记时，重试读不到 delta 并不是“干净”。
+      // 磁盘标记与常驻图保护共同决定 incomplete，避免 ENOENT 重试意外解除保护。
+      let incomplete = activeIncompleteMarker();
       let replayError = null;
       try {
         const decoded = decodeDeltaFrames(deltaText, base16(baseText));
@@ -560,7 +574,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (replayError !== null) {
         // 隔离坏 delta 前必须先持久化历史不完整标记；标记写不了就保留原 delta，不做破坏性移动。
         try {
-          markHistoryIncomplete(p);
+          if (!activeIncompleteMarker()) markHistoryIncomplete(p);
         } catch (error) {
           return { ok: false, error: `delta 无法重放，且历史不完整标记写入失败（保留原 delta）：${String(error?.message ?? error)}` };
         }
@@ -580,7 +594,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         for (const frame of frames) applyDelta(disk, frame);
       } catch (error) {
         try {
-          markHistoryIncomplete(p);
+          if (!activeIncompleteMarker()) markHistoryIncomplete(p);
         } catch (markError) {
           return { ok: false, error: `delta 重放失败，且历史不完整标记写入失败（保留原 delta）：${String(markError?.message ?? markError)}` };
         }
@@ -594,8 +608,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       if (incomplete) {
         // badTail 尚未移动原文件，但仍会在后续全量提交时清空 delta；标记必须成功后才能继续。
+        // 已经存在的有效标记不重复覆盖（重试 ENOENT 场景下它是唯一留存的不完整证据）。
         try {
-          markHistoryIncomplete(p);
+          if (!activeIncompleteMarker()) markHistoryIncomplete(p);
         } catch (error) {
           return { ok: false, error: `delta 只读到不完整前缀，且历史不完整标记写入失败：${String(error?.message ?? error)}` };
         }
@@ -695,7 +710,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const mappedDirtyEdges = new Set([...dirty.edges].map(mapEdge));
       const mappedDelNodes = dirty.delNodes.filter((id) => !collisionNodeIds.has(id)).map(mapNode);
       const mappedDelEdges = dirty.delEdges.filter((id) => !collisionEdgeIds.has(id)).map(mapEdge);
-      const mappedOrderAppend = dirty.orderAppend.filter((id) => !collisionNodeIds.has(id)).map(mapNode);
+      // 碰撞重映射后的本地节点要保留在追加位置的末尾；只有「本地新建后又删除」且没有
+      // 重映射目标的碰撞 ID 才跳过，不能把重映射后的新节点整条丢掉。
+      const mappedOrderAppend = dirty.orderAppend
+        .filter((id) => !(collisionNodeIds.has(id) && !nodeRemap.has(id)))
+        .map(mapNode);
       const mappedOrderDrop = dirty.orderDrop.filter((id) => !collisionNodeIds.has(id)).map(mapNode);
       const delNodeSet = new Set(mappedDelNodes);
       const delEdgeSet = new Set(mappedDelEdges);

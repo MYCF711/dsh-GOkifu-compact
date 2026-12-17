@@ -426,7 +426,7 @@ tests["C694 应用脚本必须真实存在（文案指向的路径不许是幽�
 
 tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset 按指定 profile 应用且缺省仍为 desktop"] = (t) => {
   const clientSrc = nodeFs.readFileSync(CLIENT, "utf8");
-  t.includes(clientSrc, "applyPendingCommands(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\", saved.home)", "提示命令必须带本次保存的 profile/home 并分 shell 生成");
+  t.includes(clientSrc, "applyPendingCommands(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\", saved.home, state?.platform)", "提示命令必须带本次保存的 profile/home 并按宿主平台分 shell 生成");
   const sep = String.fromCharCode(92); // 源码不写反斜杠路径字面量，避免隐私路径扫描误报
   const winHome = `C:${sep}Users${sep}A B${sep}.dsh`;
   const cmds = T.applyPendingCommands("web", winHome);

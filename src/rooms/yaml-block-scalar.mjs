@@ -207,6 +207,7 @@ export function isBlockScalarPropertyLine(line) {
  * 按 YAML 层级定位 preset 块里真正的 `config.plugins` 序列成员（只返回成员里 `- id:` 行及其
  * 紧邻同级 `name:` 行的行号，不解析值）。`config.metadata.examples`、`persona.suffix` 块标量
  * 等嵌套示例即使长得一模一样也不会被当成真实插件成员。
+ * 支持一个文件里包含多个顶层 preset：逐个顶层序列项解析后合并成员位置。
  * 若传入的是独立的成员片段（没有 `preset-*` 顶层条目，例如单测直接调 swapCompaction），
  * 返回 `structured:false`，调用方可沿用旧的片段模式。
  * @param {string[]} inputLines
@@ -229,8 +230,8 @@ export function findCompactionPluginMembers(inputLines) {
     const key = m[1] ?? (m[2] !== undefined ? m[2].replace(/''/g, "'") : m[3].replace(/\\(["\\])/g, "$1"));
     return { key, rest: body.slice(m[0].length) };
   };
-  const nextVisible = (from) => {
-    for (let i = from; i < lines.length; i += 1) {
+  const nextVisible = (from, upper = lines.length) => {
+    for (let i = from; i < upper; i += 1) {
       if (isBlockedLine(i)) continue;
       const t = lines[i].trim();
       if (t === "" || t.startsWith("#")) continue;
@@ -238,8 +239,8 @@ export function findCompactionPluginMembers(inputLines) {
     }
     return -1;
   };
-  const nextNonBlank = (from) => {
-    for (let i = from; i < lines.length; i += 1) {
+  const nextNonBlank = (from, upper = lines.length) => {
+    for (let i = from; i < upper; i += 1) {
       const t = lines[i].trim();
       if (t === "" || t.startsWith("#")) continue;
       return i;
@@ -252,99 +253,61 @@ export function findCompactionPluginMembers(inputLines) {
   const firstLine = lines[firstIndex];
   const rootIndent = leadOf(firstLine);
   const firstContent = contentOf(firstLine);
-  const standaloneRootDash = /^-[ \t]*(?:#.*)?$/.test(firstContent);
-  const firstDash = standaloneRootDash ? null : /^-[ \t]+(.*)$/.exec(firstContent);
-  if (!standaloneRootDash && firstDash === null) return { structured: false, members: [] };
-  // 序列项首键实际列：`- id` 为 +2，`-  id`（短横后多空格）则为 +3；单独 `-` 的字段列取下一真实行。
-  let fieldIndent;
-  if (standaloneRootDash) {
-    const child = nextNonBlank(firstIndex + 1);
-    if (child < 0 || leadOf(lines[child]) <= rootIndent || isBlockedLine(child)) return { structured: false, members: [] };
-    fieldIndent = leadOf(lines[child]);
-  } else {
-    fieldIndent = rootIndent + ((/^-[ \t]*/.exec(firstContent) ?? ["- "])[0].length);
-  }
-  const firstEntry = firstDash === null ? null : parseKey(firstDash[1]);
-  let rootId = firstEntry?.key === "id" ? scalarValue(firstEntry.rest) : "";
-  let configIndex = firstEntry?.key === "config" && !/^\s*[\[{]/.test(firstEntry.rest) ? firstIndex : -1;
-  for (let i = nextVisible(firstIndex + 1); i >= 0; i = nextVisible(i + 1)) {
-    const lead = leadOf(lines[i]);
-    if (lead <= rootIndent) break;
-    if (lead !== fieldIndent) continue;
-    const entry = parseKey(contentOf(lines[i]));
-    if (rootId === "" && entry?.key === "id") rootId = scalarValue(entry.rest);
-    if (configIndex < 0 && entry?.key === "config" && !/^\s*[\[{]/.test(entry.rest)) configIndex = i;
-  }
-  // 首键可以是 name/group，id 在后面；不是 preset-* 的普通序列项仍按非结构化处理。
-  if (!/^preset-[A-Za-z0-9._-]+$/.test(rootId)) return { structured: false, members: [] };
-  if (configIndex < 0) return { structured: true, members: [] };
-
-  const configIndent = fieldIndent;
-  let configChildIndent = null;
-  let pluginsIndex = -1;
-  for (let i = nextVisible(configIndex + 1); i >= 0; i = nextVisible(i + 1)) {
-    const lead = leadOf(lines[i]);
-    if (lead <= configIndent) break;
-    const entry = parseKey(contentOf(lines[i]));
-    if (entry === null) continue;
-    if (configChildIndent === null) configChildIndent = lead;
-    if (lead !== configChildIndent) continue;
-    if (entry.key === "plugins") {
-      if (/^\s*[\[{]/.test(entry.rest)) return { structured: true, members: [] };
-      pluginsIndex = i;
-      break;
+  const rootIsSeq = /^-[ \t]*(?:#.*)?$/.test(firstContent) || /^-[ \t]+/.test(firstContent);
+  if (!rootIsSeq) return { structured: false, members: [] };
+  // 找到同一顶层缩进下的所有序列项范围；只解析 preset-* 条目。
+  const roots = [];
+  for (let cursor = firstIndex; cursor >= 0 && cursor < lines.length; ) {
+    const raw = lines[cursor];
+    if (isBlockedLine(cursor)) break;
+    const content = contentOf(raw);
+    if (leadOf(raw) !== rootIndent) break;
+    if (!/^-[ \t]*(?:#.*)?$/.test(content) && !/^-[ \t]+/.test(content)) break;
+    let end = lines.length;
+    for (let j = cursor + 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === "" || lines[j].trim().startsWith("#")) continue;
+      if (isBlockedLine(j)) continue;
+      if (leadOf(lines[j]) <= rootIndent) { end = j; break; }
     }
+    roots.push({ start: cursor, end });
+    cursor = nextVisible(end);
   }
-  if (pluginsIndex < 0) return { structured: true, members: [] };
-
+  let structured = false;
   const members = [];
-  /** 扫描一个 plugins 序列；group 成员的 config 以序列声明时递归其真实子插件。 */
-  const scanSequence = (headerIndex, headerIndent) => {
-    // 序列项本身可以是块标量头（例如 `- suffix: |-2`）：它是结构行而非正文，必须按原始缩进参与
-    // 边界判断；正文里的伪造 `- id:` 缩进更深，不会与 seqIndent 相等。
-    const first = nextNonBlank(headerIndex + 1);
+  const scanSequence = (headerIndex, headerIndent, upperEnd) => {
+    const first = nextNonBlank(headerIndex + 1, upperEnd);
     if (first < 0) return;
     const seqIndent = leadOf(lines[first]);
-    // YAML 序列既可比键多缩进，也可与键同列；同列时必须是 `-` 项，不能是下一个映射键。
     if (seqIndent < headerIndent) return;
     if (!lines[first].slice(seqIndent).startsWith("-")) return;
-    for (let i = first; i >= 0; ) {
+    for (let i = first; i >= 0 && i < upperEnd; ) {
       const raw = lines[i];
       const lead = leadOf(raw);
       if (lead < seqIndent) break;
-      if (lead === seqIndent && !raw.slice(lead).startsWith("-")) break; // 同列映射键结束本序列
-      if (lead !== seqIndent) {
-        i = nextNonBlank(i + 1);
-        continue;
-      }
-      // 组成员的直接字段才决定 id/group/config；首键可能是 group: true，不能要求 id 必须在首行。
-      // 成员列同样取本项短横后的实际首键列（兼容 `-  id:` 的额外空格与单独 `-` 项）。
+      if (lead === seqIndent && !raw.slice(lead).startsWith("-")) break;
+      if (lead !== seqIndent) { i = nextNonBlank(i + 1, upperEnd); continue; }
       const itemContent = raw.slice(lead);
       const standaloneDash = /^-[ \t]*(?:#.*)?$/.test(itemContent);
       let memberFieldIndent = seqIndent + ((/^-[ \t]*/.exec(itemContent) ?? ["- "])[0].length);
       if (standaloneDash) {
-        let child = nextNonBlank(i + 1);
-        while (child >= 0 && isBlockedLine(child)) child = nextNonBlank(child + 1);
-        if (child < 0 || leadOf(lines[child]) <= seqIndent) {
-          i = nextNonBlank(i + 1);
-          continue;
-        }
+        let child = nextNonBlank(i + 1, upperEnd);
+        while (child >= 0 && isBlockedLine(child)) child = nextNonBlank(child + 1, upperEnd);
+        if (child < 0 || leadOf(lines[child]) <= seqIndent) { i = nextNonBlank(i + 1, upperEnd); continue; }
         memberFieldIndent = leadOf(lines[child]);
       }
       const fields = [];
       const firstRest = standaloneDash ? "" : itemContent.replace(/^-[ \t]*/, "");
       const firstEntry = standaloneDash ? null : parseKey(firstRest);
       if (firstEntry !== null) fields.push({ key: firstEntry.key, rest: firstEntry.rest, index: i });
-      let itemEnd = i + 1;
-      for (; itemEnd < lines.length; itemEnd += 1) {
-        const line = lines[itemEnd];
+      for (let j = i + 1; j < upperEnd; j += 1) {
+        const line = lines[j];
         if (line.trim() === "" || line.trim().startsWith("#")) continue;
-        if (isBlockedLine(itemEnd)) continue;
+        if (isBlockedLine(j)) continue;
         const lineLead = leadOf(line);
         if (lineLead <= seqIndent) break;
         if (lineLead === memberFieldIndent) {
           const entry = parseKey(contentOf(line));
-          if (entry !== null) fields.push({ key: entry.key, rest: entry.rest, index: itemEnd });
+          if (entry !== null) fields.push({ key: entry.key, rest: entry.rest, index: j });
         }
       }
       let idField = null;
@@ -356,19 +319,63 @@ export function findCompactionPluginMembers(inputLines) {
         if (field.key === "name" && nameIndex === null) nameIndex = field.index;
         if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
         if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
-        if (field.key === "config" && /^\s*(?:[!&]\S+\s+)*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
+        if (field.key === "config" && /^\s*(?:[!&]\S+(?:\s+|$))*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
       }
       if (idField !== null) {
-        const idIndex = idField.index;
-        members.push({ startIndex: i, idIndex, nameIndex, fieldIndent: memberFieldIndent });
-        if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent);
+        members.push({ startIndex: i, idIndex: idField.index, nameIndex, fieldIndent: memberFieldIndent, id: scalarValue(idField.rest) });
+        if (isGroup && configLineIndex >= 0) scanSequence(configLineIndex, memberFieldIndent, upperEnd);
       }
-      i = nextNonBlank(i + 1);
-      if (i >= 0 && leadOf(lines[i]) < seqIndent) break;
+      i = nextNonBlank(i + 1, upperEnd);
+      if (i >= 0 && i < upperEnd && leadOf(lines[i]) < seqIndent) break;
     }
   };
-  scanSequence(pluginsIndex, configChildIndent);
-  // 去重并按 id 位置排序（递归扫描可能先加外层 group，再加内层子插件）。
+  for (const root of roots) {
+    const firstIndexHere = root.start;
+    const firstLineHere = lines[firstIndexHere];
+    const firstContentHere = contentOf(firstLineHere);
+    const standaloneRootDash = /^-[ \t]*(?:#.*)?$/.test(firstContentHere);
+    const firstDash = standaloneRootDash ? null : /^-[ \t]+(.*)$/.exec(firstContentHere);
+    let fieldIndent;
+    if (standaloneRootDash) {
+      const child = nextNonBlank(firstIndexHere + 1, root.end);
+      if (child < 0 || leadOf(lines[child]) <= rootIndent || isBlockedLine(child)) continue;
+      fieldIndent = leadOf(lines[child]);
+    } else {
+      fieldIndent = rootIndent + ((/^-[ \t]*/.exec(firstContentHere) ?? ["- "])[0].length);
+    }
+    const firstEntry = firstDash === null ? null : parseKey(firstDash[1]);
+    let rootId = firstEntry?.key === "id" ? scalarValue(firstEntry.rest) : "";
+    let configIndex = firstEntry?.key === "config" && !/^\s*[\[{]/.test(firstEntry.rest) ? firstIndexHere : -1;
+    for (let i = nextVisible(firstIndexHere + 1, root.end); i >= 0; i = nextVisible(i + 1, root.end)) {
+      const lead = leadOf(lines[i]);
+      if (lead <= rootIndent) break;
+      if (lead !== fieldIndent) continue;
+      const entry = parseKey(contentOf(lines[i]));
+      if (rootId === "" && entry?.key === "id") rootId = scalarValue(entry.rest);
+      if (configIndex < 0 && entry?.key === "config" && !/^\s*[\[{]/.test(entry.rest)) configIndex = i;
+    }
+    if (!/^preset-[A-Za-z0-9._-]+$/.test(rootId)) continue;
+    structured = true;
+    if (configIndex < 0) continue;
+    const configIndent = fieldIndent;
+    let configChildIndent = null;
+    let pluginsIndex = -1;
+    for (let i = nextVisible(configIndex + 1, root.end); i >= 0; i = nextVisible(i + 1, root.end)) {
+      const lead = leadOf(lines[i]);
+      if (lead <= configIndent) break;
+      const entry = parseKey(contentOf(lines[i]));
+      if (entry === null) continue;
+      if (configChildIndent === null) configChildIndent = lead;
+      if (lead !== configChildIndent) continue;
+      if (entry.key === "plugins") {
+        if (/^\s*[\[{]/.test(entry.rest)) { pluginsIndex = -1; break; }
+        pluginsIndex = i;
+        break;
+      }
+    }
+    if (pluginsIndex >= 0) scanSequence(pluginsIndex, configChildIndent, root.end);
+  }
+  if (!structured) return { structured: false, members: [] };
   const unique = [];
   const seen = new Set();
   for (const member of members) {
@@ -435,7 +442,7 @@ export function hasExternalAnchorReference(blockText) {
         else if (ch === "'") { quoteState.quote = null; nodeStart = false; justClosedQuote = true; }
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if ((ch === '"' || ch === "'") && nodeStart) {
         quoteState.quote = ch;
         atLineStart = false;
         justClosedQuote = false;

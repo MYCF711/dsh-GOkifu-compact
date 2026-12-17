@@ -83,8 +83,16 @@ function parsePresetRowId(line) {
         continue;
       }
       if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
-        value += raw[i + 1];
-        i += 1;
+        const rest = raw.slice(i + 1);
+        const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", '"': '"', "/": "/", "\\": "\\" };
+        if (simple[rest[0]] !== undefined) { value += simple[rest[0]]; i += 1; continue; }
+        const width = rest[0] === "x" ? 2 : rest[0] === "u" ? 4 : rest[0] === "U" ? 8 : 0;
+        const hex = width > 0 ? rest.slice(1, 1 + width) : "";
+        if (width === 0 || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
+        const code = Number.parseInt(hex, 16);
+        if (code > 0x10ffff) return null;
+        value += String.fromCodePoint(code);
+        i += width + 1;
         continue;
       }
       if (ch === quote) break;

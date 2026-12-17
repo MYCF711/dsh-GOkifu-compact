@@ -1325,7 +1325,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           // 只修复历史缺失造成的临时起点（空起点或已不存在的节点）；已正确记录的实时前驱
           // 可能来自 step/end 的合法状态置换，不能按节点时间顺序覆盖。
           const fromMissing = currentFrom === null || g.nodes?.[currentFrom] === undefined;
-          if (fromMissing && currentFrom !== expectedFrom) {
+          const provisional = edge.provisionalFrom === true;
+          if ((fromMissing || provisional) && currentFrom !== expectedFrom) {
             edge.from = expectedFrom;
             markEdgeDirty(g, edgeId);
             changed += 1;
@@ -1791,6 +1792,33 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         } else if (logWrongIdentity) {
           this.ctx.logger?.warn?.(`chess-context: 历史日志头身份不匹配或缺失，拒绝回放并保留待补状态（${candidates.join(", ")}）`);
         } else if (chosenLog !== null && !logReadError) {
+          let useSnapshotInsteadOfPrefix = false;
+          if (deferSnapshotForLocalLog && !chosenCoversBoundary) {
+            // 恢复成功后的补历史先本地日志；但本地日志只能证明是前缀时，宿主完整快照更权威，
+            // 先尝试快照，拿不到有效事件才回放本地前缀并继续保留待补。
+            snapshot = this.#historyFromSnapshot(session, cutoff);
+            if (snapshot === null && hasSnapshotApi) snapshotApiFailed = true;
+            if (snapshot !== null && snapshot.length > 0) {
+              ({ replayed, changed } = this.#replayHistoryIntoGraph(
+                g,
+                st,
+                cutoff,
+                (take) => {
+                  for (const event of snapshot) {
+                    if (take(event) === false) break;
+                  }
+                },
+                { preserveCursor: wasPending, recoverOrphanEvent: findOrphanEvent },
+              ));
+              source = "session.snapshotEvents";
+              logStream = null;
+              logHeaderState = "none";
+              logWrongIdentity = false;
+              chosenCoversBoundary = true;
+              useSnapshotInsteadOfPrefix = true;
+            }
+          }
+          if (!useSnapshotInsteadOfPrefix) {
           source = chosenLog;
           // 第二遍：只从同一份字节缓冲逐条流式喂给回放，并再次校验文件头身份、坏帧/坏行与事件计数；
           // 两遍读同一 Buffer，期间磁盘文件被改写/归档也不会混入不同内容。
@@ -1837,6 +1865,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             { preserveCursor: wasPending, recoverOrphanEvent: findOrphanEvent },
           ));
           if (replayPassMismatch) throw new Error("历史日志两遍回放内容校验不一致");
+          }
         }
       }
       if (source === null && deferSnapshotForLocalLog && !retryThrottled) {
@@ -1923,6 +1952,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (g.historyOrphans !== undefined) delete g.historyOrphans;
         if (g.historyBoundary !== undefined) delete g.historyBoundary;
         if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
+        for (const [edgeId, edge] of Object.entries(g.edges ?? {})) {
+          if (edge?.provisionalFrom !== true) continue;
+          delete edge.provisionalFrom;
+          markEdgeDirty(g, edgeId);
+        }
         if (wasPending && replayed === 0) this.#flush(session, { full: true });
       }
       if (wasPending && replayed > 0 && Array.isArray(g.order)) {

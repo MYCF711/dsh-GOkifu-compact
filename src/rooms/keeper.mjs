@@ -495,6 +495,12 @@ export function observeEvent(g, event, state) {
           sig: actionSignature(block.name, args),
           evidence: { start: event.seq, end: event.seq },
         });
+        // 历史尚不完整时实时流建立的边，其起点可能只是临时边界（例如首个实时事件
+        // 只有工具结果/调用时接到错误的历史游标）。标记它，补齐历史后只重绑这些边，
+        // 不碰合法置换产生的正常实时前驱。
+        if (state.rehydratePending === true || Number(g.historyPending) > 0) {
+          g.edges[edgeId].provisionalFrom = true;
+        }
         const callKey = block.id ?? edgeId;
         state.pendingEdges.set(callKey, edgeId);
         // ★ AX-04：结算时要看**实参**才能区分「github 读形（GET/HEAD）」与「写形（POST/PATCH…）」——

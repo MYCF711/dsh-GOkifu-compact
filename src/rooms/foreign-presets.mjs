@@ -75,6 +75,21 @@ function trimStartLength(line) {
  * @returns {Array<{id:string, indent:number, text:string, lines:string[]}>}
  */
 /** 解析一行上的 YAML 字符串标量（允许单/双引号、行尾注释），返回 null 表示引号未闭合等非法形状。 */
+function decodeYamlDoubleEscape(raw, start) {
+  // start 指向反斜杠后的字符；返回 {text,next} 或 null。
+  const ch = raw[start];
+  const simple = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+  if (Object.prototype.hasOwnProperty.call(simple, ch)) return { text: simple[ch], next: start + 1 };
+  const widths = { x: 2, u: 4, U: 8 };
+  const width = widths[ch];
+  if (width === undefined || start + width >= raw.length + 0 && start + width > raw.length) return null;
+  const hex = raw.slice(start + 1, start + 1 + width);
+  if (hex.length !== width || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const code = Number.parseInt(hex, 16);
+  if (!Number.isFinite(code) || code > 0x10ffff) return null;
+  try { return { text: String.fromCodePoint(code), next: start + 1 + width }; } catch { return null; }
+}
+
 function parseYamlScalarRest(rawRest) {
   const raw = String(rawRest ?? "").replace(/^[ \t]+/, "");
   if (raw === "" || raw.startsWith("#")) return "";
@@ -89,9 +104,12 @@ function parseYamlScalarRest(rawRest) {
         i += 1;
         continue;
       }
-      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
-        value += raw[i + 1];
-        i += 1;
+      if (quote === '"' && ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        const decoded = decodeYamlDoubleEscape(raw, i + 1);
+        if (decoded === null) return null;
+        value += decoded.text;
+        i = decoded.next - 1;
         continue;
       }
       if (ch === quote) break;
@@ -105,11 +123,34 @@ function parseYamlScalarRest(rawRest) {
   return (hash >= 0 ? raw.slice(0, hash) : raw).trim();
 }
 
+/** 从条目块里读取直接映射字段 id（YAML 解码后），支持 id 不在首行、name 在 id 前等字段顺序。 */
+function blockDirectPresetId(blockLines, indent, keyIndent) {
+  for (let i = 0; i < blockLines.length; i += 1) {
+    let content;
+    if (i === 0) {
+      const first = String(blockLines[0] ?? "");
+      const prefix = /^[ \t]*-[ \t]*/.exec(first);
+      if (prefix === null) return null;
+      content = first.slice(prefix[0].length);
+    } else {
+      const raw = String(blockLines[i] ?? "");
+      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+      if (trimStartLength(raw) !== keyIndent) continue;
+      content = raw.slice(keyIndent);
+    }
+    const entry = directMappingEntry(content);
+    if (entry === null || entry.key !== "id") continue;
+    const id = parseYamlScalarRest(entry.rest);
+    if (id !== null && /^preset-[A-Za-z0-9._-]+$/.test(id)) return id;
+  }
+  return null;
+}
+
 /** 若该行是 `- id: preset-*` 条目行，按 YAML 标量语义返回 id（忽略引号与行尾注释）。 */
 function parsePresetEntryLine(line) {
-  const m = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:(.*)$/.exec(String(line ?? ""));
+  const m = /^([ \t]*)(-[ \t]+)((?:id|'id'|"id")[ \t]*:.*)$/.exec(String(line ?? ""));
   if (m === null) return null;
-  const rawId = parseYamlScalarRest(m[3]);
+  const rawId = parseYamlScalarRest(m[3].slice(m[3].indexOf(":") + 1));
   if (rawId === null || !/^preset-[A-Za-z0-9._-]+$/.test(rawId)) return null;
   return { indent: m[1].length, keyIndent: m[1].length + m[2].length, id: rawId };
 }
@@ -176,10 +217,11 @@ export function extractPresetBlocks(text) {
   }
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
-    const parsed = parsePresetEntryLine(lines[i]);
-    if (parsed === null) continue;
-    if (parsed.indent !== 0 && !allowedInsertChildren.has(i)) continue;
-    const indent = parsed.indent;
+    const startMatch = /^([ \t]*)(-[ \t]+)\S/.exec(lines[i]);
+    if (startMatch === null) continue;
+    const indent = startMatch[1].length;
+    if (indent !== 0 && !allowedInsertChildren.has(i)) continue;
+    const keyIndent = indent + startMatch[2].length;
     let j = i + 1;
     for (; j < lines.length; j += 1) {
       if (skip[j]) continue;
@@ -187,6 +229,8 @@ export function extractPresetBlocks(text) {
       if (lead <= indent) break;
     }
     const blockLines = lines.slice(i, j);
+    const id = blockDirectPresetId(blockLines, indent, keyIndent);
+    if (id === null) continue;
     // inserted=true 表示这是 `insert:` 的子项（重新插入）；顶层行是覆盖/更新。
     let parentInsert = false;
     if (indent > 0) {
@@ -199,7 +243,7 @@ export function extractPresetBlocks(text) {
         break;
       }
     }
-    out.push({ id: parsed.id, indent, keyIndent: parsed.keyIndent, inserted: parentInsert, startLine: i, lines: blockLines, text: blockLines.join(LF) });
+    out.push({ id, indent, keyIndent, inserted: parentInsert, startLine: i, lines: blockLines, text: blockLines.join(LF) });
     i = j - 1;
   }
   return out;
@@ -527,6 +571,20 @@ function directFieldNodes(lines, fieldIndent) {
         end += 1;
       }
       while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+    } else {
+      // 多行裸标量（plain scalar）的续行缩进更深，属于同一个直接字段节点；一并保留完整范围。
+      let scan = i + 1;
+      let lastContent = -1;
+      while (scan < lines.length) {
+        const next = lines[scan];
+        if (next.trim() === "") { scan += 1; continue; }
+        if (trimStartLength(next) <= fieldIndent) break;
+        const nextKind = scalars.skipLineKind(next);
+        if (nextKind.blockScalar && !nextKind.propertyLine) { incomplete = true; return { nodes, incomplete: true }; }
+        lastContent = scan;
+        scan += 1;
+      }
+      if (lastContent >= 0) end = lastContent + 1;
     }
     nodes.set(entry.key, { start: i, end });
   }

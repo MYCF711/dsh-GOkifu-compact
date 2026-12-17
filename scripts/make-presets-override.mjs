@@ -250,6 +250,15 @@ const HOST_COMPAT_GUARD_PACKAGES = new Set([
   "@deepseek-ai/dsh-tool-executor-ptc",
 ]);
 
+const HOST_COMPAT_NAME_RE = /^(\s*)name:\s*'([^']+)'\s*(?:#.*)?$/;
+
+/** 生成端与验证端共用：该工具行是否已紧跟一条 disabled 字段（无论 true 还是条件守卫）。 */
+function hasFollowingDisabledField(lines, index) {
+  const m = HOST_COMPAT_NAME_RE.exec(lines[index] ?? "");
+  if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) return false;
+  return /^\s*disabled\s*:/.test(lines[index + 1] ?? "");
+}
+
 /** 给官方 preset 中受版本差异影响的工具行补上条件禁用（保留官方既有行与 !!js 表达式不变）。 */
 export function addHostCompatGuards(configBlock) {
   const lines = String(configBlock).split("\n");
@@ -257,10 +266,9 @@ export function addHostCompatGuards(configBlock) {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     out.push(line);
-    const m = /^(\s*)name:\s*'([^']+)'\s*(?:#.*)?$/.exec(line);
+    const m = HOST_COMPAT_NAME_RE.exec(line);
     if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
-    const next = lines[i + 1] ?? "";
-    if (/^\s*disabled\s*:/.test(next)) continue;
+    if (hasFollowingDisabledField(lines, i)) continue;
     const indent = m[1];
     out.push(`${indent}disabled: !!js "!ctx.get('pluginPackages')?.packageOf('${m[2]}', ctx.baseUrl)"`);
   }
@@ -341,15 +349,25 @@ export function validateBundlePatch(text, officialTexts) {
     "gm",
   );
   const guardCount = (text.match(guardRe) ?? []).length;
-  const expectedGuards = officialTexts.reduce(
-    (n, t) => n + (t.match(new RegExp(`^\\s*name:\\s*'(?:${guardPattern})'\\s*$`, "gm")) ?? []).length,
-    0,
-  );
-  if (guardCount !== expectedGuards) {
-    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方受影响工具行 ${expectedGuards} 条`);
+  const officialGuardCount = officialTexts.reduce((n, t) => n + (t.match(guardRe) ?? []).length, 0);
+  let expectedNewGuards = 0;
+  for (const source of officialTexts) {
+    const sourceLines = String(source).split("\n");
+    for (let i = 0; i < sourceLines.length; i += 1) {
+      const m = HOST_COMPAT_NAME_RE.exec(sourceLines[i]);
+      if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
+      if (!hasFollowingDisabledField(sourceLines, i)) expectedNewGuards += 1;
+    }
   }
-  if (actualJs - guardCount !== officialJs) {
-    problems.push(`官方 !!js 表达式 ${actualJs - guardCount} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；兼容守卫 ${guardCount} 条另计）`);
+  // 输出里的守卫总数 = 官方原文已有的守卫（原样保留）+ 生成端本次按需插入的守卫；
+  // 已有 `disabled: true` 的官方工具行不插入新守卫，不能计入期望值。
+  const expectedGuards = officialGuardCount + expectedNewGuards;
+  if (guardCount !== expectedGuards) {
+    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方既有守卫 ${officialGuardCount} 条 + 本次应新增 ${expectedNewGuards} 条`);
+  }
+  const insertedGuardCount = Math.max(0, guardCount - officialGuardCount);
+  if (actualJs - insertedGuardCount !== officialJs) {
+    problems.push(`官方 !!js 表达式 ${actualJs - insertedGuardCount} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；本次新增兼容守卫 ${insertedGuardCount} 条另计）`);
   }
   return problems;
 }

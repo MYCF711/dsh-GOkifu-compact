@@ -278,7 +278,8 @@ function renameLegacyId(text) {
     if (dashField) {
       if (!LEGACY_ENGINE_IDS.has(dashField[2])) continue;
       const dashIndent = dashField[1].length;
-      const fieldIndent = dashIndent + (/^\s*-[ \t]*/.exec(raw) ?? ["- "])[0].length;
+      // 正则匹配前缀本身已包含成员的前导空白，直接取前缀长度，不能重复加 dashIndent。
+      const fieldIndent = (/^\s*-[ \t]*/.exec(raw) ?? ["- "])[0].length;
       if (!memberHasEngineName(i, dashIndent, fieldIndent)) continue;
       const comment = /\s+(#.*)$/.exec(raw)?.[1];
       lines[i] = `${dashField[1]}- id: ${ENTRY_ID}${comment ? " " + comment : ""}${cr}`;

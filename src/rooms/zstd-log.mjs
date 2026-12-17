@@ -79,9 +79,8 @@ function zstdFrameEnd(b, start) {
     // RFC 8878：三类块的 Block_Size 都不能超过 Block_Maximum_Size（上限 128 KiB）。
     // 不校验的话，损坏块头里的超大块长会把后面的完整帧整个吞进一个伪帧，重新同步也找不到它们。
     if (blockSize > 128 * 1024) return -1;
-    if (blockType === 1 && blockSize === 0) return -1;
     if (blockType === 0 || blockType === 2) cur += blockSize; // raw / compressed
-    else cur += 1; // RLE
+    else cur += 1; // RLE（零长度 RLE 仍消耗 1 字节负载，不应按坏块拒绝）
     if (cur > b.length) return -1;
     if (lastBlock === 1) break;
   }
@@ -145,6 +144,43 @@ export function scanZstdFrames(buf) {
 }
 
 /**
+ * 逐帧解码并支持「暂定边界」恢复：结构扫描只对正常帧可信；若某帧解压失败，
+ * 说明它的块长度可能已损坏并吞掉了后面的完整帧，此时从失败起点之后重新同步魔数，
+ * 尝试后续帧边界。正常帧绝不扫描其负载里的 magic。
+ * 回调收到 { start, end, skippable, raw?, bad? }；返回 false 提前停止。
+ */
+function iterateRecoveredZstdFrames(b, onFrame) {
+  let cursor = 0;
+  while (cursor < b.length) {
+    if (isFrameMagicAt(b, cursor)) {
+      const end = zstdFrameEnd(b, cursor);
+      if (end > cursor && end <= b.length) {
+        if (isSkippableMagicAt(b, cursor)) {
+          if (onFrame({ start: cursor, end, skippable: true }) === false) return;
+          cursor = end;
+          continue;
+        }
+        let raw = null;
+        let decompressed = false;
+        try {
+          raw = zlib.zstdDecompressSync(b.subarray(cursor, end));
+          decompressed = true;
+        } catch { /* 落到下面按坏帧重新同步 */ }
+        if (decompressed) {
+          if (onFrame({ start: cursor, end, skippable: false, raw }) === false) return;
+          cursor = end;
+          continue;
+        }
+      }
+    }
+    if (onFrame({ start: cursor, end: -1, skippable: false, bad: true }) === false) return;
+    const next = findNextFrameMagic(b, cursor + 1);
+    if (next < 0) break;
+    cursor = next;
+  }
+}
+
+/**
  * 把多帧 zstd 拆成逐帧解压后的文本。
  *
  * 宿主把会话写成一串**首尾相接的 zstd 帧**（真机单个文件 9,236 帧），
@@ -159,21 +195,17 @@ export function decodeMultiFrameZstd(buf) {
     return { text: "", frames: 0, okFrames: 0, badFrames: 0, hasZstd: false, unsupported: true, error: ZSTD_UNSUPPORTED_MESSAGE };
   }
   const b = buf;
-  const scan = scanZstdFrames(b);
   const parts = [];
   let okFrames = 0;
-  let badFrames = scan.badFrames;
+  let badFrames = 0;
   let standardFrames = 0;
-  for (const frame of scan.frames) {
-    if (frame.skippable) continue;
+  iterateRecoveredZstdFrames(b, (frame) => {
+    if (frame.bad) { badFrames += 1; return; }
+    if (frame.skippable) return;
     standardFrames += 1;
-    try {
-      parts.push(zlib.zstdDecompressSync(b.subarray(frame.start, frame.end)));
-      okFrames += 1;
-    } catch {
-      badFrames += 1;
-    }
-  }
+    parts.push(frame.raw);
+    okFrames += 1;
+  });
   return { text: Buffer.concat(parts).toString("utf8"), frames: standardFrames, okFrames, badFrames, hasZstd: true, unsupported: false, error: null };
 }
 
@@ -388,10 +420,6 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
   const buf = Buffer.isBuffer(input) ? input : Buffer.from(input ?? []);
   out.bytes = buf.length;
 
-  const scan = scanZstdFrames(buf);
-  // I15：损坏区间按实际消费范围计数；提前停止后（截止点/第二会话头）才出现的坏帧不计入实时回放。
-  const badPositions = Array.isArray(scan.badPositions) ? scan.badPositions : [];
-  let badCursor = 0;
   let carry = "";
   let decoder = new StringDecoder("utf8");
   let lastEnd = -1;
@@ -399,21 +427,6 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     decoder = new StringDecoder("utf8");
     carry = "";
   };
-  const countBadBefore = (boundary) => {
-    let sawBad = false;
-    while (badCursor < badPositions.length && badPositions[badCursor] < boundary) {
-      out.badFrames += 1;
-      badCursor += 1;
-      sawBad = true;
-    }
-    if (sawBad) {
-      // 损坏间隔同时切断未完成行与 UTF-8 解码状态；合法可跳过帧本身不会进入这里，仍保持连续拼接。
-      resetDecoderAndLine();
-      lastEnd = -1;
-    }
-  };
-  const standardFrames = scan.frames.filter((frame) => !frame.skippable);
-  out.frames = standardFrames.length;
   const feed = (line) => {
     if (out.stopped) return;
     const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
@@ -456,15 +469,22 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     }
     carry = out.stopped ? "" : joined.slice(idx);
   };
-  // 相邻有效帧之间复用同一个增量 UTF-8 解码器（合法可跳过帧不打断；损坏缺口在 countBadBefore 重置）。
-  for (const frame of scan.frames) {
-    if (out.stopped) break;
-    countBadBefore(frame.start);
+  // 正常帧按结构边界逐帧解压；只有解压失败才从失败起点之后重新同步后续完整帧。
+  // 相邻有效帧之间复用同一个增量 UTF-8 解码器；损坏缺口会重置解析状态。
+  iterateRecoveredZstdFrames(buf, (frame) => {
+    if (out.stopped) return false;
+    if (frame.bad) {
+      out.badFrames += 1;
+      resetDecoderAndLine();
+      lastEnd = -1;
+      return;
+    }
     if (frame.skippable) {
       // 只有与上一段连续时才推进边界；损坏缺口后的可跳过帧不能凭空建立连续关系。
       if (lastEnd === frame.start) lastEnd = frame.end;
-      continue;
+      return;
     }
+    out.frames += 1;
     out.processedFrames += 1;
     if (lastEnd !== frame.start) {
       if (lastEnd >= 0) resetDecoderAndLine();
@@ -473,27 +493,14 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
         carry = "";
       }
     }
-    let raw;
-    try {
-      raw = zlib.zstdDecompressSync(buf.subarray(frame.start, frame.end));
-      out.okFrames += 1;
-    } catch {
-      out.badFrames += 1;
-      resetDecoderAndLine();
-      lastEnd = -1;
-      continue; /* 损坏帧：跳过这一帧，但计数使调用方知道历史不完整 */
-    }
-    feedText(decoder.write(raw));
+    out.okFrames += 1;
+    feedText(decoder.write(frame.raw));
     lastEnd = frame.end;
-  }
+  });
   if (!out.stopped) {
-    // 先把尚未计入的尾部损坏区间算进来：有坏尾时不能把最后一条未换行的 carry 当成干净 EOF 记录。
-    const badBeforeTail = out.badFrames;
-    countBadBefore(Number.POSITIVE_INFINITY);
-    const corruptTail = out.badFrames > badBeforeTail;
+    // 损坏区间已在迭代回调中重置解码器与 carry，尾部半行不会当成干净 EOF 记录交付。
     feedText(decoder.end());
-    if (!corruptTail && carry.trim() !== "") feed(carry);
-    if (corruptTail) carry = "";
+    if (carry.trim() !== "") feed(carry);
   }
   return out;
 }

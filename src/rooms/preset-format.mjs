@@ -25,76 +25,168 @@ export const ENTRY_ID = "gokifu-compact";
  * 找到 `- id: compaction-basic` 那一块并整块替换（按缩进判断块边界）。
  * @returns 新文本；找不到返回 null
  */
-export function replaceCompactionBlock(text, blockLines) {
-  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  const scalarTracker = createBlockScalarTracker();
-  const kinds = lines.map((line) => scalarTracker.skipLineKind(line));
-  const inBlockScalar = kinds.map((kind, i) => kind.blockScalar && !isBlockScalarHeader(lines[i].trimStart()));
-  const startPattern = /^(\s*)- id: compaction-basic\s*(?:#.*)?$/;
-  const dashOnlyPattern = /^(\s*)-\s*(?:#.*)?$/;
-  const idFieldPattern = /^(\s*)id\s*:\s*compaction-basic\s*(?:#.*)?$/;
-  let start = -1;
-  let foundIndent = "";
-  for (let i = 0; i < lines.length; i += 1) {
-    if (inBlockScalar[i]) continue;
-    const m = startPattern.exec(lines[i]);
-    if (m) {
-      start = i;
-      foundIndent = m[1];
-      break;
-    }
-    const dash = dashOnlyPattern.exec(lines[i]);
-    if (!dash) continue;
-    // 单独 `-` 后接同成员字段 `id: compaction-basic`。
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (inBlockScalar[j]) continue;
-      if (lines[j].trim() === "" || /^\s*#/.test(lines[j])) continue;
-      const nextLead = (/^\s*/.exec(lines[j]) ?? [""])[0].length;
-      if (nextLead <= dash[1].length) break;
-      if (nextLead === dash[1].length + 2 && idFieldPattern.test(lines[j])) {
-        start = i;
-        foundIndent = dash[1];
-      }
-      break;
-    }
-    if (start >= 0) break;
-  }
-  if (start < 0) return null;
-  let end = lines.length;
+function memberRangeEnd(lines, start, foundIndent, inBlockScalar) {
   for (let i = start + 1; i < lines.length; i += 1) {
     if (inBlockScalar[i]) continue;
     const line = lines[i];
     if (line.trim().length === 0) continue;
     if (/^\s*#/.test(line)) continue;
     const lead = (/^\s*/.exec(line)[0] ?? "").length;
-    // 任何同列/更浅的真实 YAML 行（含同列 mapping key，如 metadata:）都结束当前成员块。
-    if (lead <= foundIndent.length) {
-      end = i;
-      break;
-    }
+    if (lead <= foundIndent) return i;
   }
-  // 保留原生成员直接声明的 disabled: true（用户禁用意意图不能在整体替换时丢失）。
-  let disabled = false;
+  return lines.length;
+}
+
+function memberFieldIndentOf(lines, start, end, foundIndent, inBlockScalar) {
   for (let i = start + 1; i < end; i += 1) {
     if (inBlockScalar[i]) continue;
     const line = lines[i];
     if (line.trim() === "" || /^\s*#/.test(line)) continue;
     const lead = (/^\s*/.exec(line)[0] ?? "").length;
-    if (lead !== foundIndent.length + 2) continue;
-    if (/^\s*disabled\s*:\s*true\s*(?:#.*)?$/.test(line)) { disabled = true; break; }
+    if (lead > foundIndent) return lead;
+    break;
   }
+  return foundIndent + 2;
+}
+
+/** 读取成员直接字段的 disabled 语义："true" / "false" / "unknown" / null。 */
+function directDisabledState(lines, start, end, fieldIndent, inBlockScalar) {
+  let state = null;
+  for (let i = start + 1; i < end; i += 1) {
+    if (inBlockScalar[i]) continue;
+    const line = lines[i];
+    if (line.trim() === "" || /^\s*#/.test(line)) continue;
+    const lead = (/^\s*/.exec(line)[0] ?? "").length;
+    if (lead !== fieldIndent) continue;
+    const m = /^disabled\s*:(.*)$/.exec(line.slice(lead));
+    if (m === null) continue;
+    let raw = m[1].trim();
+    if (raw === "" || raw.startsWith("#")) {
+      const nextIndex = (() => {
+        for (let j = i + 1; j < end; j += 1) {
+          if (inBlockScalar[j]) continue;
+          const next = lines[j];
+          if (next.trim() === "" || /^\s*#/.test(next)) continue;
+          return j;
+        }
+        return -1;
+      })();
+      if (nextIndex < 0) return "unknown";
+      const nextLead = (/^\s*/.exec(lines[nextIndex]) ?? [""])[0].length;
+      const nextText = lines[nextIndex].trim();
+      if (nextLead <= fieldIndent) return "unknown";
+      raw = nextText.replace(/\s+#.*$/, "");
+      if (!/^(true|false)$/.test(raw)) return "unknown";
+    } else {
+      const hash = raw.search(/[ \t]#/);
+      raw = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+      if (!/^(true|false)$/.test(raw)) return "unknown";
+    }
+    const current = raw === "true" ? "true" : "false";
+    if (state !== null && state !== current) return "unknown";
+    state = current;
+  }
+  return state;
+}
+
+function buildMemberReplacement(foundIndent, fieldIndent, disabledState, blockLines) {
   const replacement = blockLines.map((line) => foundIndent + line);
-  if (disabled) {
+  if (disabledState === "true") {
     const idAt = replacement.findIndex((line) => /^\s*-\s+id\s*:/.test(line));
-    replacement.splice(idAt >= 0 ? idAt + 1 : 0, 0, `${foundIndent}  disabled: true`);
+    replacement.splice(idAt >= 0 ? idAt + 1 : 0, 0, `${" ".repeat(fieldIndent)}disabled: true`);
   }
+  return replacement;
+}
+
+/**
+ * 找到 `- id: compaction-basic` 那一块并整块替换（按缩进判断块边界）。
+ * 若文本是结构化 preset，只替换真实 config.plugins 成员，绝不碰 metadata/块标量里的同名示例；
+ * 直接 disabled 字段无法确认时拒绝替换（返回 null）。
+ * @returns 新文本；找不到或无法安全确认返回 null
+ */
+export function replaceCompactionBlock(text, blockLines) {
+  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const scalarTracker = createBlockScalarTracker();
+  const kinds = lines.map((line) => scalarTracker.skipLineKind(line));
+  const inBlockScalar = kinds.map((kind, i) => kind.blockScalar && !isBlockScalarHeader(lines[i].trimStart()));
+  const structured = findCompactionPluginMembers(lines);
+  let start = -1;
+  let foundIndent = "";
+  let fieldIndent = -1;
+  if (structured.structured) {
+    const target = structured.members.find((member) => member.id === "compaction-basic");
+    if (target === undefined) return null;
+    start = target.startIndex;
+    foundIndent = (/^\s*/.exec(lines[start]) ?? [""])[0];
+    const end = memberRangeEnd(lines, start, foundIndent.length, inBlockScalar);
+    fieldIndent = target.fieldIndent ?? memberFieldIndentOf(lines, start, end, foundIndent.length, inBlockScalar);
+  } else {
+    const startPattern = /^(\s*)- id: compaction-basic\s*(?:#.*)?$/;
+    const dashOnlyPattern = /^(\s*)-\s*(?:#.*)?$/;
+    const idFieldPattern = /^(\s*)id\s*:\s*compaction-basic\s*(?:#.*)?$/;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (inBlockScalar[i]) continue;
+      const m = startPattern.exec(lines[i]);
+      if (m) { start = i; foundIndent = m[1]; break; }
+      const dash = dashOnlyPattern.exec(lines[i]);
+      if (!dash) continue;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (inBlockScalar[j]) continue;
+        if (lines[j].trim() === "" || /^\s*#/.test(lines[j])) continue;
+        const nextLead = (/^\s*/.exec(lines[j]) ?? [""])[0].length;
+        if (nextLead <= dash[1].length) break;
+        if (nextLead === dash[1].length + 2 && idFieldPattern.test(lines[j])) {
+          start = i;
+          foundIndent = dash[1];
+        }
+        break;
+      }
+      if (start >= 0) break;
+    }
+    if (start < 0) return null;
+    const end = memberRangeEnd(lines, start, foundIndent.length, inBlockScalar);
+    fieldIndent = memberFieldIndentOf(lines, start, end, foundIndent.length, inBlockScalar);
+  }
+  const end = memberRangeEnd(lines, start, foundIndent.length, inBlockScalar);
+  const disabledState = directDisabledState(lines, start, end, fieldIndent, inBlockScalar);
+  if (disabledState === "unknown") return null;
+  const replacement = buildMemberReplacement(foundIndent, fieldIndent, disabledState, blockLines);
   return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join(eol);
 }
 
 /** 逐成员替换文件中全部 `compaction-basic` 块；返回 { text, count }。 */
 export function replaceAllCompactionBlocks(text, blockLines) {
-  let current = text;
+  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
+  const source = String(text ?? "");
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const found = findCompactionPluginMembers(lines);
+  if (found.structured) {
+    const tracker = createBlockScalarTracker();
+    const inBlockScalar = lines.map((line) => {
+      const kind = tracker.skipLineKind(line);
+      return kind.blockScalar && !isBlockScalarHeader(line.trimStart());
+    });
+    const targets = found.members
+      .filter((member) => member.id === "compaction-basic")
+      .map((member) => {
+        const foundIndentText = (/^\s*/.exec(lines[member.startIndex]) ?? [""])[0];
+        const end = memberRangeEnd(lines, member.startIndex, foundIndentText.length, inBlockScalar);
+        const fieldIndent = member.fieldIndent ?? memberFieldIndentOf(lines, member.startIndex, end, foundIndentText.length, inBlockScalar);
+        const disabledState = directDisabledState(lines, member.startIndex, end, fieldIndent, inBlockScalar);
+        return { start: member.startIndex, end, foundIndent: foundIndentText, fieldIndent, disabledState };
+      });
+    if (targets.some((target) => target.disabledState === "unknown")) return { text: source, count: 0 };
+    const nextLines = lines.slice();
+    let count = 0;
+    for (const target of targets.sort((a, b) => b.start - a.start)) {
+      const replacement = buildMemberReplacement(target.foundIndent, target.fieldIndent, target.disabledState, blockLines);
+      nextLines.splice(target.start, target.end - target.start, ...replacement);
+      count += 1;
+    }
+    return { text: count > 0 ? nextLines.join(eol) : source, count };
+  }
+  let current = source;
   let count = 0;
   for (let guard = 0; guard < 1000; guard += 1) {
     const next = replaceCompactionBlock(current, blockLines);
@@ -299,6 +391,9 @@ export function parseEngineBlock(text) {
   const rawEndLine = end;
   const config = {};
   const keyStyles = {};
+  const configFieldOffsets = {};
+  let configHeaderLine = -1;
+  let configFieldIndent = -1;
   let configIndent = -1;
   let fieldIndent = -1;
   let configError = null;
@@ -331,6 +426,7 @@ export function parseEngineBlock(text) {
         break;
       }
       configIndent = lead;
+      configHeaderLine = i;
       continue;
     }
     if (lead <= configIndent) break;
@@ -389,13 +485,114 @@ export function parseEngineBlock(text) {
       break;
     }
     config[fieldName] = value;
+    if (configFieldIndent < 0) configFieldIndent = fieldIndent;
+    configFieldOffsets[fieldName] = i - first;
   }
   if (Object.keys(keyStyles).length > 0) {
     Object.defineProperty(config, KEY_STYLES, { value: keyStyles, enumerable: true });
   }
-  return configError === null
+  const result = configError === null
     ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
     : { indent, raw, rawStartLine, rawEndLine, config, commentLines: [], configError };
+  Object.defineProperty(result, "rawMeta", {
+    value: { configHeaderLine: configHeaderLine < 0 ? -1 : configHeaderLine - first, configFieldIndent, configFieldOffsets },
+    enumerable: false,
+  });
+  return result;
+}
+
+/**
+ * 只更新引擎块 config 里被编辑的字段，其余原文（成员外层字段如锚点 name、未编辑配置、
+ * 注释与缩进）逐字保留。无法确认值边界时返回 { ok:false, error }，调用方应拒绝暂存。
+ */
+export function patchEngineBlockConfigRaw(parsed, patch) {
+  if (!parsed || typeof parsed.raw !== "string" || !parsed.rawMeta) {
+    return { ok: false, error: "缺少引擎块原文元数据，无法只替换编辑字段" };
+  }
+  const meta = parsed.rawMeta;
+  if (meta.configHeaderLine < 0 || meta.configFieldIndent < 0) {
+    return { ok: false, error: "引擎块没有可安全更新的 config 映射" };
+  }
+  const lines = parsed.raw.replace(/\r\n/g, "\n").split("\n");
+  const replaceLine = (lineIndex, key, value) => {
+    const line = lines[lineIndex];
+    if (typeof line !== "string") return { ok: false, error: `找不到配置字段 ${key} 的原文行` };
+    const lead = (/^[ \t]*/.exec(line) ?? [""])[0];
+    const content = line.slice(lead.length);
+    const entry = parseMappingKeyContent(content);
+    if (entry === null || entry.invalidKey === true || entry.key !== key) {
+      return { ok: false, error: `配置字段 ${key} 的原文行无法安全解析` };
+    }
+    const rest = entry.rest;
+    const gap = (/^[ \t]*/.exec(rest) ?? [""])[0];
+    const afterGap = rest.slice(gap.length);
+    let comment = "";
+    if (/^['"]/.test(afterGap)) {
+      const quote = afterGap[0];
+      let i = 1;
+      let closed = false;
+      for (; i < afterGap.length; i += 1) {
+        const ch = afterGap[i];
+        if (quote === "'" && ch === "'" && afterGap[i + 1] === "'") { i += 1; continue; }
+        if (quote === '"' && ch === "\\") { i += 1; continue; }
+        if (ch === quote) { closed = true; break; }
+      }
+      if (!closed) return { ok: false, error: `配置字段 ${key} 的引号值未闭合` };
+      const tail = afterGap.slice(i + 1);
+      const cm = /^[ \t]*(?:#.*)?$/.exec(tail);
+      if (cm === null) return { ok: false, error: `配置字段 ${key} 的值后存在无法保留的内容` };
+      const hash = tail.indexOf("#");
+      if (hash >= 0) comment = tail.slice(hash).trimEnd();
+    } else {
+      const hash = afterGap.search(/[ \t]#/);
+      if (hash >= 0) comment = afterGap.slice(hash).trim();
+    }
+    const prefix = content.slice(0, content.length - rest.length);
+    lines[lineIndex] = `${lead}${prefix}${gap}${formatScalar(value)}${comment ? `  ${comment}` : ""}`;
+    return { ok: true };
+  };
+  const replacements = [];
+  const additions = [];
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (Object.prototype.hasOwnProperty.call(meta.configFieldOffsets, key)) {
+      const result = replaceLine(meta.configFieldOffsets[key], key, value);
+      if (!result.ok) return result;
+    } else {
+      const keyText = /^[A-Za-z0-9_.-]+$/.test(key) ? key : JSON.stringify(key);
+      const note = KEY_COMMENTS[key];
+      const pad = " ".repeat(Math.max(1, 20 - key.length));
+      additions.push(`${" ".repeat(meta.configFieldIndent)}${keyText}: ${formatScalar(value)}${note ? `${pad}# ${note}` : ""}`);
+    }
+  }
+  if (additions.length > 0) {
+    const fieldLines = Object.values(meta.configFieldOffsets);
+    const anchor = fieldLines.length > 0 ? Math.max(...fieldLines) : meta.configHeaderLine;
+    replacements.push({ index: anchor + 1, insert: additions });
+  }
+  // 从后往前应用，避免插入行改写尚待替换的行号。
+  const ordered = replacements.sort((a, b) => b.index - a.index);
+  if (ordered.length > 0) {
+    const seen = new Set();
+    for (const change of ordered) {
+      if (change.insert !== undefined) {
+        if (seen.has(change.index)) { lines.splice(change.index, 0, ...change.insert); }
+        else { seen.add(change.index); lines.splice(change.index, 0, ...change.insert); }
+      }
+    }
+  }
+  // 上面的 replacements 仅记录插入；字段替换已直接写入 lines。最后按解析结果核对每个被编辑字段。
+  const newRaw = lines.join("\n");
+  const reparsed = parseEngineBlock(newRaw);
+  if (reparsed === null || reparsed.configError) {
+    return { ok: false, error: `更新后的引擎块无法重新解析：${reparsed?.configError ?? "块丢失"}` };
+  }
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    const got = reparsed.config[key];
+    if (JSON.stringify(got) !== JSON.stringify(value)) {
+      return { ok: false, error: `更新后的配置字段 ${key} 校验不一致` };
+    }
+  }
+  return { ok: true, raw: newRaw };
 }
 
 /** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */

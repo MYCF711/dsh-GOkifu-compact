@@ -262,121 +262,158 @@ export function readDefaultModel(home, profile = "") {
   } catch {
     return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   }
-  let inBlock = false;
-  let blockIndent = 0;
-  let itemIndent = null;
-  let configIndent = null;
-  let fieldIndent = null;
   let provider = null;
   let model = null;
   const parseScalar = (raw) => {
-    const value = parseYamlScalar(raw);
-    return typeof value === "string" && value !== "" ? value.trim() : null;
+    const value = parseYamlScalar(String(raw ?? "").replace(/[ \t]*#.*$/, "").trim());
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
   };
   const scalars = createBlockScalarTracker();
-  // 先确定根列表（甚至整体缩进两格）的缩进列；只在该列识别 agent-default-model。
+  const kinds = lines.map((line) => scalars.skipLineKind(line));
+  const significant = (i) => !kinds[i]?.blockScalar && lines[i].trim() !== "" && !lines[i].trim().startsWith("#");
+  const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
+  // 找顶层根序列的 '-' 列：只在该列识别条目，绝不把嵌套 config/metadata 里同名结构当根项。
   let rootIndent = null;
-  {
-    const probe = createBlockScalarTracker();
-    for (const line of lines) {
-      if (probe.skipLine(line)) continue;
-      const t = line.trim();
-      if (t === "" || t.startsWith("#") || /^(?:---|\.\.\.)(?:\s+#.*)?$/.test(t)) continue;
-      if (t === "-" || /^-\s/.test(t)) {
-        rootIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!significant(i)) continue;
+    const t = lines[i].trim();
+    if (/^(?:---|\.\.\.)(?:\s+#.*)?$/.test(t)) continue;
+    if (t === "-" || /^-\s+/.test(t)) rootIndent = leadOf(lines[i]);
+    break;
+  }
+  /** 解析一行里的直接映射键（带引号键也解码），返回 key/rest。 */
+  const mappingEntry = (content) => {
+    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:(.*)$/.exec(content);
+    if (m === null) return null;
+    let key;
+    if (m[1] !== undefined) key = m[1];
+    else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+    else {
+      try { key = JSON.parse(`"${m[3]}"`); } catch { key = m[3]; }
+    }
+    return { key, rest: m[4] };
+  };
+  /** 解析 `{ provider: x, model: y }` 行内 flow 映射（键顺序任意，支持带引号值）。 */
+  const parseFlowConfig = (raw) => {
+    const text = String(raw ?? "").trim();
+    if (!text.startsWith("{") || !text.endsWith("}")) return null;
+    const body = text.slice(1, -1);
+    const out = new Map();
+    let quote = null;
+    let depth = 0;
+    let part = "";
+    const parts = [];
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i];
+      if (quote !== null) {
+        part += ch;
+        if (quote === '"' && ch === "\\") { part += body[i + 1] ?? ""; i += 1; continue; }
+        if (quote === "'" && ch === "'" && body[i + 1] === "'") { part += body[i + 1]; i += 1; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; part += ch; continue; }
+      if (ch === "[" || ch === "{") { depth += 1; part += ch; continue; }
+      if (ch === "]" || ch === "}") { depth -= 1; part += ch; continue; }
+      if (ch === "," && depth === 0) { parts.push(part); part = ""; continue; }
+      part += ch;
+    }
+    if (part.trim() !== "") parts.push(part);
+    for (const item of parts) {
+      const entry = mappingEntry(item.trim());
+      if (entry === null) continue;
+      out.set(entry.key, entry.rest.trim());
+    }
+    return out;
+  };
+  const rootItems = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!significant(i)) continue;
+    if (leadOf(lines[i]) !== rootIndent) continue;
+    if (!/^-(?:\s|$)/.test(lines[i].slice(rootIndent))) continue;
+    let end = i + 1;
+    for (; end < lines.length; end += 1) {
+      if (!significant(end)) continue;
+      if (leadOf(lines[end]) !== rootIndent) continue;
+      if (/^-(?:\s|$)/.test(lines[end].slice(rootIndent))) break;
+    }
+    rootItems.push({ start: i, end });
+    i = end - 1;
+  }
+  for (const item of rootItems) {
+    const firstRaw = lines[item.start];
+    const prefix = /^-[ \t]*/.exec(firstRaw.slice(rootIndent))?.[0] ?? "-";
+    let keyIndent = rootIndent + prefix.length;
+    const direct = [];
+    const firstContent = firstRaw.slice(keyIndent);
+    if (firstContent.trim() !== "" && !firstContent.trim().startsWith("#")) direct.push({ lineIndex: item.start, content: firstContent });
+    else {
+      for (let k = item.start + 1; k < item.end; k += 1) {
+        if (!significant(k)) continue;
+        keyIndent = leadOf(lines[k]);
         break;
       }
-      break;
     }
-  }
-  let pendingSplitItem = false;
-  for (const line of lines) {
-    // 块标量正文里的 `- id: agent-default-model` 只是文本，不是真实条目（其正文缩进常被当成更深层）。
-    if (scalars.skipLine(line)) continue;
-    const trimmed = line.trim();
-    const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
-    const idValueRe = /^id\s*:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/;
-    if (inBlock) {
-      if (trimmed === "" || trimmed.startsWith("#")) continue;
-      // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块；
-      // 独占一行的 `-` 或 `- id: other` 都必须先结束，不能绕过同级检查。
-      if (lead <= blockIndent) {
-        inBlock = false;
-        configIndent = null;
-        fieldIndent = null;
-        itemIndent = null;
+    for (let k = item.start + 1; k < item.end; k += 1) {
+      if (!significant(k)) continue;
+      if (leadOf(lines[k]) !== keyIndent) continue;
+      direct.push({ lineIndex: k, content: lines[k].slice(keyIndent) });
+    }
+    // id 可以位于任意字段顺序；只有直接映射层 id===agent-default-model 的条目才是目标。
+    let isTarget = false;
+    let configEntry = null;
+    let inlineConfig = null;
+    let itemProvider = null;
+    let itemModel = null;
+    for (const field of direct) {
+      const entry = mappingEntry(field.content);
+      if (entry === null) continue;
+      if (entry.key === "id") {
+        const id = parseScalar(entry.rest);
+        if (id === "agent-default-model") isTarget = true;
+      } else if (entry.key === "config") {
+        configEntry = { ...field, rest: entry.rest };
+      } else if (entry.key === "provider" || entry.key === "model") {
+        const rest = entry.rest.trim();
+        if (rest.startsWith("{")) inlineConfig = parseFlowConfig(rest);
+        // 旧布局：条目级直接字段（与 config 同级）
+        const val = parseScalar(entry.rest);
+        if (val !== null) { if (entry.key === "provider") itemProvider = val; else itemModel = val; }
       }
     }
-    if (!inBlock) {
-      // 根序列项 `-` 独占一行、`id: agent-default-model` 写在下一行（与 config 同级）也要识别。
-      if (rootIndent !== null && lead === rootIndent && /^-\s*(?:#.*)?$/.test(trimmed)) {
-        pendingSplitItem = true;
-        continue;
-      }
-      let targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
-      let startedFromSplit = null;
-      if (pendingSplitItem) {
-        pendingSplitItem = false;
-        if (rootIndent !== null && lead > rootIndent && idValueRe.test(trimmed)) {
-          targetRow = true;
-          startedFromSplit = lead;
-        } else if (trimmed === "" || trimmed.startsWith("#")) {
-          pendingSplitItem = true;
-          continue;
-        }
-      }
-      if (targetRow) {
-        inBlock = true;
-        blockIndent = startedFromSplit !== null ? rootIndent : lead;
-        itemIndent = startedFromSplit;
-        configIndent = null;
-        fieldIndent = null;
-        provider = null;
-        model = null;
-      }
-      continue;
-    }
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    if (configIndent !== null) {
-      if (lead <= configIndent) {
-        // 回到 item 映射层：继续按 item 级键解析，可能还有另一个 config 或无关同级键。
-        configIndent = null;
-        fieldIndent = null;
+    if (!isTarget) continue;
+    provider = itemProvider;
+    model = itemModel;
+    const applyConfigPairs = (pairs) => {
+      if (pairs === null) return;
+      if (pairs.has("provider")) { const v = parseScalar(pairs.get("provider")); if (v !== null) provider = v; }
+      if (pairs.has("model")) { const v = parseScalar(pairs.get("model")); if (v !== null) model = v; }
+    };
+    if (configEntry !== null) {
+      const restRaw = configEntry.rest.trim();
+      if (restRaw.startsWith("{")) {
+        applyConfigPairs(parseFlowConfig(restRaw));
       } else {
-        if (fieldIndent === null) fieldIndent = lead;
-        // 只认 config 的直接子字段；更深嵌套对象不得覆盖默认模型。
-        if (lead !== fieldIndent) continue;
-        const pm = /^provider\s*:(.*)$/.exec(trimmed);
-        if (pm !== null) {
-          const parsed = parseScalar(pm[1]);
-          if (parsed !== null && parsed !== "") provider = parsed;
+        // 块映射：只认 config 的直接子字段，顺序任意；更深嵌套不覆盖默认模型。
+        let fieldIndent = null;
+        for (let k = configEntry.lineIndex + 1; k < item.end; k += 1) {
+          if (!significant(k)) continue;
+          const lead = leadOf(lines[k]);
+          if (lead <= keyIndent) break;
+          if (fieldIndent === null) fieldIndent = lead;
+          if (lead !== fieldIndent) continue;
+          const sub = mappingEntry(lines[k].slice(lead));
+          if (sub === null) continue;
+          const val = parseScalar(sub.rest);
+          if (val === null) continue;
+          if (sub.key === "provider") provider = val;
+          else if (sub.key === "model") model = val;
         }
-        const mm = /^model\s*:(.*)$/.exec(trimmed);
-        if (mm !== null) {
-          const parsed = parseScalar(mm[1]);
-          if (parsed !== null && parsed !== "") model = parsed;
-        }
-        continue;
       }
+    } else if (inlineConfig !== null) {
+      applyConfigPairs(inlineConfig);
     }
-    if (itemIndent === null) itemIndent = lead;
-    if (lead !== itemIndent) continue; // 其它字段下的嵌套同名键不算默认路由
-    if (/^config\s*:(.*)$/.test(trimmed)) {
-      configIndent = lead;
-      fieldIndent = null;
-      continue;
-    }
-    // 兼容条目级直接写 provider/model 的旧布局；只认与条目字段同缩进的直接子项。
-    const pm = /^provider\s*:(.*)$/.exec(trimmed);
-    if (pm !== null) {
-      const parsed = parseScalar(pm[1]);
-      if (parsed !== null && parsed !== "") provider = parsed;
-    }
-    const mm = /^model\s*:(.*)$/.exec(trimmed);
-    if (mm !== null) {
-      const parsed = parseScalar(mm[1]);
-      if (parsed !== null && parsed !== "") model = parsed;
-    }
+    break;
   }
   if (model === null) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   return { provider, model, source: `profiles/${profileName}/cordis.patch.yml` };
@@ -427,7 +464,7 @@ export function toolDigestLine(data, maxArgChars = 80) {
   return `→ ${name}(${body})`;
 }
 
-export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
+export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
   // ★ C538：**把棋谱里的节点 id 一起喂进去**。以前消息不带 id，模型只能写 `n?`，
   //   而"引用要能回溯"正是这本棋谱的意义（真机 3a3fb03c：11 条状态节点全是 `n?`）。
   // ★ C538：**最近的节点**也算（消息大多落在两个节点之间）。只给"精确匹配"的加前缀时，
@@ -460,6 +497,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toS
     if (e.type !== "user/message" && e.type !== "assistant/message") continue;
     // ★ C493：分段离线时**从头往后**取（`fromSeq` 之后），与"尾巴优先"是两种取法
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     // ★ C639：**摘要输入只取「发生了什么」** —— reasoning 块（模型自己的草稿纸）占折叠区间字符的 63.8%，
     //   剔掉后同样预算能多装 45.9% 的真实事件（覆盖率 55.2% → 75.2%）。
@@ -478,6 +516,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toS
   for (const e of Array.isArray(events) ? events : []) {
     if (e === null || typeof e !== "object" || e.type !== "tool/call") continue;
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     const line = toolDigestLine(e.data);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
@@ -1476,6 +1515,7 @@ export async function runOfflineFold({
     let { messages, chars, dropped, inputCutMessages, inputTruncated } = collectMessages(events, {
       maxChars,
       fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+      lowerSeq: chunkStart,
       toSeq: rangeEnd,
       idBySeq,
     });
@@ -1486,6 +1526,7 @@ export async function runOfflineFold({
       const fallback = collectMessages(events, {
         maxChars,
         fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+        lowerSeq: chunkStart,
         idBySeq,
       });
       if (fallback.messages.length === 0) break;

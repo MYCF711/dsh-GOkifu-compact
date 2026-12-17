@@ -61,7 +61,7 @@ import { fileURLToPath } from "node:url";
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
 import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
-import { parseEngineBlock, renderEngineBlock, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
+import { parseEngineBlock, patchEngineBlockConfigRaw, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
 //   `engine.mjs` 一直正确 import，这里漏了 ⇒ dryRun 的 backfill 路径会 ReferenceError。
 //   此前没被测出来，是因为守卫写的是 `t.includes(src, "closeoutTimeoutAdvice(")`（字符串匹配），
@@ -226,7 +226,8 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
     } else bundles = manifestState.bundles;
   }
   const includeAllActivePatches = options?.allActivePatches === true;
-  let activePresetHit = false;
+  let ownPresetHit = false;
+  let foreignPresetHit = false;
   /** 活动 bundle 的 patch 是否真的声明了 preset（UI-only 的本包清单行不算，普通日志 patch 也不算）。 */
   const hasActivePresetCriterion = (text, ownBundle) => {
     if (text.includes("@deepseek-ai/dsh-agent-preset")) return true;
@@ -258,7 +259,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
         if (declaresPreset && text.includes(ENTRY_ID)) {
           ownPresets.push(item);
           pushOrdered(item);
-          activePresetHit = true;
+          ownPresetHit = true;
         } else if (includeAllActivePatches) {
           out.push(item);
           pushOrdered(item);
@@ -269,7 +270,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       if (!includeAllActivePatches && !declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
       out.push(item);
       pushOrdered(item);
-      if (realPreset) activePresetHit = true;
+      if (realPreset) foreignPresetHit = true;
     }
   }
   const finish = () => {
@@ -279,7 +280,8 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
   };
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
   // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩的）。
-  if (activePresetHit) return finish();
+  // 只有活动清单里存在第三方 preset 命中时才提前结束；本包命中仍继续扫描旧目录保持补丁顺序。
+  if (foreignPresetHit) return finish();
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
@@ -1741,6 +1743,17 @@ export function saveConfig(patch, options = {}) {
   const allowReloadLive = options.pendingRecovery === "reload-live";
   const recoveryVersion = () => pendingRecoveryVersionForFiles(presets.map((preset) => preset.file));
   const currentRecoveryVersion = recoveryVersion();
+  const assertRecoveryVersionAtCommit = () => {
+    if (!allowReloadLive) return;
+    const latestVersion = recoveryVersion();
+    if (latestVersion !== currentRecoveryVersion) {
+      const error = new Error("暂存内容在确认后已发生变化：请刷新表单并重新确认后再保存");
+      error.code = "pending-recovery-changed";
+      error.canReloadLive = true;
+      error.pendingRecoveryVersion = latestVersion;
+      throw error;
+    }
+  };
   if (allowReloadLive) {
     const suppliedVersion = typeof options.pendingRecoveryVersion === "string" ? options.pendingRecoveryVersion : "";
     if (suppliedVersion === "" || suppliedVersion !== currentRecoveryVersion) {
@@ -1796,7 +1809,13 @@ export function saveConfig(patch, options = {}) {
     }
     const next = { ...parsed.config, ...clean };
     lastConfig = next;
-    const block = renderEngineBlock(next, parsed.indent, parsed.commentLines);
+    // 只替换本次编辑的字段行，成员外层字段（如 name 上的 YAML 锚点）、未编辑配置与注释原文保持不变；
+    // 无法确认如何保留原文时拒绝暂存，绝不整块重写导致锚点/外部字段丢失。
+    const updated = patchEngineBlockConfigRaw(parsed, clean);
+    if (!updated.ok) {
+      throw new Error(`无法在保留原文的前提下更新 ${preset.file} 的引擎配置：${updated.error}；拒绝暂存以免丢失其它字段`);
+    }
+    const block = updated.raw;
     // 按原文行范围替换（保留 CRLF/块尾分隔换行）；直接字符串替换找不到 LF 化后的 raw 会静默丢弃修改。
     const text = replaceEngineBlockRaw(editText, parsed, block);
     if (text === null) throw new Error(`无法按原文行范围替换 ${preset.file} 的引擎配置块；拒绝暂存`);
@@ -1876,6 +1895,14 @@ export function saveConfig(patch, options = {}) {
     return failures;
   };
 
+  // 提交边界复核：规划/临时文件写入期间其他受支持写入者可能替换了待处理暂存；
+  // 版本一旦变化，丢弃本次计划并保留新暂存，要求用户重新确认。
+  try {
+    assertRecoveryVersionAtCommit();
+  } catch (error) {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    throw error;
+  }
   // 发布阶段全有或全无：任一 rename 失败都把已替换的正文/元数据恢复到旧版本。
   // 单份暂存也走同一快照回滚，因此 meta rename 失败不会破坏上一份有效暂存。
   try {
@@ -1900,6 +1927,7 @@ export function saveConfig(patch, options = {}) {
     // 清理也属于同一发布事务：记录进 published，若后续清理或备份失败，
     // rollbackPublished 会把已删除的旧暂存恢复，同时撤销已发布的新暂存文件。
     try {
+      if (plans.length === 0) assertRecoveryVersionAtCommit();
       for (const item of toClean) {
         for (const path of [item.pendingPath, item.metaPath]) {
           const snapshot = readSnapshot(path);
@@ -3061,6 +3089,8 @@ function applyInner(ctx) {
             foreignPresetsSource: foreignInfo,
             // ★ W-D：带出实际用的 profile，排障时一眼看出读的是哪个（不传 = desktop，旧行为不变）。
             profile: profileName,
+            platform: process.platform,
+            pendingRecoveryVersion: pendingRecoveryVersionForFiles(presets.map((preset) => preset.file)),
             version: readVersion(),
             // ★ U5：**只读缓存**（不发网络）。没有缓存/已过期 ⇒ null，页面自己决定要不要补一次检查。
             //   这样首屏的耗时与 registry 完全无关。
