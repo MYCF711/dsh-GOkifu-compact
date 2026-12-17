@@ -52,14 +52,30 @@ function memberFieldIndentOf(lines, start, end, foundIndent, inBlockScalar) {
 /** 读取成员直接字段的 disabled 语义："true" / "false" / "unknown" / null。 */
 function directDisabledState(lines, start, end, fieldIndent, inBlockScalar) {
   let state = null;
-  for (let i = start + 1; i < end; i += 1) {
+  const readKey = (content) => {
+    const m = /^(?:disabled|'disabled'|"disabled")\s*:(.*)$/.exec(content);
+    if (m !== null) return m[1];
+    const escaped = /^"(?:\\u0064|\\x64|d)isabled"\s*:(.*)$/.exec(content);
+    return escaped === null ? null : escaped[1];
+  };
+  for (let i = start; i < end; i += 1) {
     if (inBlockScalar[i]) continue;
     const line = lines[i];
     if (line.trim() === "" || /^\s*#/.test(line)) continue;
-    const lead = (/^\s*/.exec(line)[0] ?? "").length;
-    if (lead !== fieldIndent) continue;
-    const m = /^disabled\s*:(.*)$/.exec(line.slice(lead));
-    if (m === null) continue;
+    let content = null;
+    if (i === start) {
+      // 成员首行：`- disabled: true`（键列在短横后的空白之后）
+      const dash = /^\s*-[ \t]*(.*)$/.exec(line);
+      if (dash === null) continue;
+      content = dash[1];
+    } else {
+      const lead = (/^\s*/.exec(line)[0] ?? "").length;
+      if (lead !== fieldIndent) continue;
+      content = line.slice(lead);
+    }
+    const value = readKey(content);
+    if (value === null) continue;
+    const m = [null, value];
     let raw = m[1].trim();
     if (raw === "" || raw.startsWith("#")) {
       const nextIndex = (() => {
@@ -93,7 +109,11 @@ function buildMemberReplacement(foundIndent, fieldIndent, disabledState, blockLi
   const replacement = blockLines.map((line) => foundIndent + line);
   if (disabledState === "true") {
     const idAt = replacement.findIndex((line) => /^\s*-\s+id\s*:/.test(line));
-    replacement.splice(idAt >= 0 ? idAt + 1 : 0, 0, `${" ".repeat(fieldIndent)}disabled: true`);
+    // 按新模板首行里短横后的真实键列写入 disabled，不能沿用旧成员的键列（旧成员可能 `-  id`）。
+    const templateLine = blockLines.find((line) => /^\s*-\s+(?:id|'id'|"id")\s*:/.test(line)) ?? "- id:";
+    const templateKeyColumn = (/^\s*-[ \t]*/.exec(templateLine) ?? ["- "])[0].length;
+    const newFieldIndent = foundIndent.length + templateKeyColumn;
+    replacement.splice(idAt >= 0 ? idAt + 1 : 0, 0, `${" ".repeat(newFieldIndent)}disabled: true`);
   }
   return replacement;
 }
@@ -115,6 +135,7 @@ export function replaceCompactionBlock(text, blockLines) {
   let foundIndent = "";
   let fieldIndent = -1;
   if (structured.structured) {
+    if (structured.uncertain === true) return null;
     const target = structured.members.find((member) => member.id === "compaction-basic");
     if (target === undefined) return null;
     start = target.startIndex;
@@ -162,6 +183,7 @@ export function replaceAllCompactionBlocks(text, blockLines) {
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const found = findCompactionPluginMembers(lines);
   if (found.structured) {
+    if (found.uncertain === true) return { text: source, count: 0 };
     const tracker = createBlockScalarTracker();
     const inBlockScalar = lines.map((line) => {
       const kind = tracker.skipLineKind(line);
@@ -355,14 +377,50 @@ export function parseEngineBlock(text) {
   let start = -1;
   let indent = "";
   let directFieldIndent = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (skip[i]) continue;
-    const m = idRe.exec(lines[i]);
-    if (m) {
-      start = i;
-      indent = m[1];
-      directFieldIndent = m[1].length + m[2].length;
-      break;
+  const structuredMembers = findCompactionPluginMembers(lines);
+  if (structuredMembers.structured) {
+    if (structuredMembers.uncertain === true) return null;
+    const member = structuredMembers.members.find((item) => item.id === ENTRY_ID);
+    if (member !== undefined) {
+      start = member.startIndex;
+      indent = (/^([ \t]*)/.exec(lines[start]) ?? ["", ""])[1];
+      directFieldIndent = member.fieldIndent ?? indent.length + 2;
+    } else {
+      // 混合文件里可能同时有 preset-* 条目和顶层引擎条目：只认真实顶层序列项，
+      // 不拿 preset 的 metadata.examples / 块标量正文里的普通列表项冒充。
+      let rootIndent = -1;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (skip[i]) continue;
+        const t = lines[i].trim();
+        if (t === "" || t.startsWith("#")) continue;
+        rootIndent = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+        break;
+      }
+      if (rootIndent >= 0) {
+        for (let i = 0; i < lines.length; i += 1) {
+          if (skip[i]) continue;
+          const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+          if (lead !== rootIndent) continue;
+          const m = idRe.exec(lines[i]);
+          if (m === null) continue;
+          start = i;
+          indent = m[1];
+          directFieldIndent = m[1].length + m[2].length;
+          break;
+        }
+      }
+      if (start < 0) return null;
+    }
+  } else {
+    for (let i = 0; i < lines.length; i += 1) {
+      if (skip[i]) continue;
+      const m = idRe.exec(lines[i]);
+      if (m) {
+        start = i;
+        indent = m[1];
+        directFieldIndent = m[1].length + m[2].length;
+        break;
+      }
     }
   }
   if (start < 0) return null;
@@ -731,6 +789,7 @@ export function rewriteEngineNamesDetailed(raw) {
   const blockKinds = lines.map((line) => scalarTracker.skipLineKind(line));
   const inBlockScalar = blockKinds.map((kind) => kind.blockScalar === true);
   const found = findCompactionPluginMembers(lines);
+  if (found.uncertain === true) return { ok: false, text: String(raw ?? ""), changed: false, error: "结构化 preset 成员定位不确定，拒绝重写" };
   const allowedStructuredIds = found.structured ? new Set(found.members.map((member) => member.idIndex)) : null;
   const blocks = [];
   for (let i = 0; i < lines.length; i += 1) {

@@ -896,23 +896,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
       return out;
     };
+    const allHits = [];
+    const addHits = (hits) => {
+      for (const file of hits) if (!allHits.includes(file)) allHits.push(file);
+    };
     for (const home of this.#historyHomes()) {
       let idx = this.#sessionLogIndex(home);
       if (idx.complete) incompleteHomes.delete(home);
       else incompleteHomes.add(home);
       const hits = collect(idx);
-      if (hits.length > 0) return { file: hits[0], files: hits, complete: incompleteHomes.size === 0 && idx.complete };
-      if (refreshOnMiss) {
+      addHits(hits);
+      if (hits.length === 0 && refreshOnMiss) {
         // 30s 缓存里没命中不等于当前文件系统没有：先强制重扫一次，再判断“无日志”。
         // 重扫成功时必须清掉该 home 之前的“不完整”记录，否则权限恢复后也永远确认不了空历史。
         idx = this.#sessionLogIndex(home, { force: true });
         if (idx.complete) incompleteHomes.delete(home);
         else incompleteHomes.add(home);
-        const retried = collect(idx);
-        if (retried.length > 0) return { file: retried[0], files: retried, complete: incompleteHomes.size === 0 && idx.complete };
+        addHits(collect(idx));
       }
+      // 不在首个目录命中就返回：日志头可能指向别的 home，校验交给候选回放逐个判断，
+      // 同时保持 home 优先级顺序（先发现的候选仍在 files 前面）。
     }
-    return { file: null, files: [], complete: incompleteHomes.size === 0 };
+    return { file: allHits[0] ?? null, files: allHits, complete: incompleteHomes.size === 0 };
   }
 
   /**
@@ -1570,15 +1575,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         let entry = null;
         try {
           const buf = nodeFs.readFileSync(candidate);
+          let firstSeen = false;
+          let firstWasSessionHeader = false;
           const headers = [];
           const toolResults = [];
           const stats = streamSessionEventsFromBuffer(buf, (event) => {
+            if (!firstSeen) {
+              firstSeen = true;
+              firstWasSessionHeader = event !== null && typeof event === "object" && event.type === "session";
+            }
             if (!event || typeof event !== "object") return;
             if (event.type === "session") { headers.push(event); return; }
             if (event.type === "tool/result") toolResults.push(event);
           });
-          // 与主回放相同的会话头身份校验：错放副本即使 seq/callId 恰好相同也不能结算本会话。
-          if (stats.foreignSessionHeader !== true && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
+          // 与主回放相同的会话头身份校验：必须原始首条记录就是匹配会话头，且没有第二个头；
+          // 错放副本即使 seq/callId 恰好相同也不能结算本会话。
+          if (firstWasSessionHeader && stats.foreignSessionHeader !== true
+              && headers.length === 1 && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
         } catch {
           entry = null;
         }
@@ -4834,12 +4847,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 后续欠账筛选再也选不到该会话）。把尾缺口显式标出来，保留折痕但继续欠账。
       if (!chosenCoversRange && result && Array.isArray(result.chunks) && result.chunks.length > 0) {
         const coveredEnd = Number(result.coveredEnd ?? result.chunks.at(-1)?.end ?? rangeStart);
-        const uncoveredTail = Math.max(1, Number(result.uncoveredTail) || 0);
+        const tailStart = Number.isFinite(Number(result.uncoveredTailStart)) ? Number(result.uncoveredTailStart) : Math.max(rangeStart, coveredEnd + 1);
+        const tailEnd = Number.isFinite(Number(result.uncoveredTailEnd)) ? Number(result.uncoveredTailEnd) : rangeEnd;
+        // 明确记录日志仅前缀留下的未核实区间（含起止与事件数），写入 closeout 后由欠账筛选继续读取；
+        // 不能只留一个量化的 uncoveredTail=1，否则小尾巴会被普通门槛误当成无需核对。
+        const uncoveredTail = Math.max(Number(result.uncoveredTail) || 0, Math.max(1, tailEnd - tailStart + 1));
         result = {
           ...result,
           uncoveredTail,
-          ...(Number.isFinite(Number(result.uncoveredTailStart)) ? {} : { uncoveredTailStart: Math.max(rangeStart, coveredEnd + 1) }),
-          ...(Number.isFinite(Number(result.uncoveredTailEnd)) ? {} : { uncoveredTailEnd: rangeEnd }),
+          uncoveredTailStart: tailStart,
+          uncoveredTailEnd: tailEnd,
         };
       }
       const outcome = offlineFoldOutcome(result, { rangeStart, rangeEnd, maxSeq: rangeEnd });

@@ -12,6 +12,10 @@
 import { createHash } from "node:crypto";
 
 export const GRAPH_VERSION = 1;
+/** 回滚兼容契约版本：只要基线包含待结算历史交接（historyHandoffs），写盘时提升到 3（2 仍保留为非法版本，沿用既有契约测试）。
+ *  1.x 旧版 fromJSON 只认 version===1，因此会明确拒绝加载而不是“启动成功却漏结算/清空交接”。
+ *  新版同时读取 1/2，内存统一回落到 GRAPH_VERSION，便于继续 1 版 delta。 */
+export const GRAPH_COMPAT_VERSION = 3;
 
 /* ────────────────────────────── 基础 ────────────────────────────── */
 
@@ -546,6 +550,10 @@ export function extractConstraints(text) {
 /* ─────────────────────── 序列化 / 落盘视图 ─────────────────────── */
 
 export function toJSON(g) {
+  const handoffs = normalizeHistoryHandoffs(g?.historyHandoffs);
+  if (handoffs.length > 0) {
+    return JSON.stringify({ ...g, version: GRAPH_COMPAT_VERSION, historyHandoffs: handoffs }, null, 1);
+  }
   if (Array.isArray(g?.historyHandoffs) && g.historyHandoffs.length === 0) {
     const { historyHandoffs: _ignored, ...rest } = g;
     return JSON.stringify(rest, null, 1);
@@ -652,7 +660,11 @@ function sanitizeHistoryOrphans(raw) {
 
 export function fromJSON(text, { heal = false } = {}) {
   const obj = JSON.parse(text);
-  if (obj.version !== GRAPH_VERSION) throw new Error(`graph: unsupported version ${obj.version}`);
+  if (obj.version !== GRAPH_VERSION && obj.version !== GRAPH_COMPAT_VERSION) {
+    throw new Error(`graph: unsupported version ${obj.version}`);
+  }
+  const compatV3 = obj.version === GRAPH_COMPAT_VERSION;
+  obj.version = GRAPH_VERSION;
   // ★ C693（AB 复核实测）：`{"version":1}` 这种"合法 JSON 但缺字段"的图能过版本检查，
   //   然后在 `[...g.order]` 处抛 `g.order is not iterable` —— 从 `summarize` 一路抛给宿主。
   //   加载边界必须把**形状**也校验掉：缺 facts 就明确报错，而不是让它在几十行之后炸。
@@ -681,6 +693,9 @@ export function fromJSON(text, { heal = false } = {}) {
     const clean = normalizeHistoryHandoffs(obj.historyHandoffs);
     if (clean.length > 0) obj.historyHandoffs = clean;
     else delete obj.historyHandoffs;
+  }
+  if (compatV3 && (!Array.isArray(obj.historyHandoffs) || obj.historyHandoffs.length === 0)) {
+    throw new Error("graph: corrupt v3 historyHandoffs compatibility contract");
   }
   // ★ P0 历史数据修复：v1.3.4 及以前，keeper 把 worldstate.hash() 返回的
   //   { hash, mode, files } 对象直接写进了节点字段。这里在加载边界统一收敛成字符串，

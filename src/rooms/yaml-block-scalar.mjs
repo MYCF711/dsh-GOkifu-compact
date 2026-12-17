@@ -221,13 +221,39 @@ export function findCompactionPluginMembers(inputLines) {
   const isBlockedLine = (index) => skip[index] === true && kinds[index]?.propertyLine !== true;
   const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
   const contentOf = (line) => line.replace(/^\s+/, "");
+  let keyUncertain = false;
+  const decodeDoubleKey = (raw) => {
+    let out = "";
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch !== "\\") { out += ch; continue; }
+      const esc = raw[i + 1];
+      if (esc === undefined) return null;
+      const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\" };
+      if (Object.prototype.hasOwnProperty.call(simple, esc)) { out += simple[esc]; i += 1; continue; }
+      const width = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
+      const hex = width > 0 ? raw.slice(i + 2, i + 2 + width) : "";
+      if (width === 0 || hex.length !== width || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
+      const code = Number.parseInt(hex, 16);
+      if (code > 0x10ffff) return null;
+      out += String.fromCodePoint(code);
+      i += width + 1;
+    }
+    return out;
+  };
   const parseKey = (content) => {
     const source = String(content ?? "");
     const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(source);
     const body = source.slice(propMatch === null ? 0 : propMatch[0].length);
     const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(body);
     if (m === null) return null;
-    const key = m[1] ?? (m[2] !== undefined ? m[2].replace(/''/g, "'") : m[3].replace(/\\(["\\])/g, "$1"));
+    let key;
+    if (m[1] !== undefined) key = m[1];
+    else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+    else {
+      key = decodeDoubleKey(m[3]);
+      if (key === null) { keyUncertain = true; return null; }
+    }
     return { key, rest: body.slice(m[0].length) };
   };
   const nextVisible = (from, upper = lines.length) => {
@@ -376,6 +402,7 @@ export function findCompactionPluginMembers(inputLines) {
     if (pluginsIndex >= 0) scanSequence(pluginsIndex, configChildIndent, root.end);
   }
   if (!structured) return { structured: false, members: [] };
+  if (keyUncertain) return { structured: true, members: [], uncertain: true };
   const unique = [];
   const seen = new Set();
   for (const member of members) {

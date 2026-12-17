@@ -288,7 +288,7 @@
         disabled: !!js "!ctx.get('pluginPackages')?.packageOf('@deepseek-ai/dsh-tool-office', ctx.baseUrl)"
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
-        disabled: !!js "!ctx.get('profileContext')"
+        disabled: true
       - id: tool-plugin-market
         name: '@deepseek-ai/dsh-plugin-market/tools'
         disabled: true

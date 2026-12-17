@@ -295,8 +295,31 @@ export function readDefaultModel(home, profile = "") {
   };
   /** 解析 `{ provider: x, model: y }` 行内 flow 映射（键顺序任意，支持带引号值）。 */
   const parseFlowConfig = (raw) => {
-    const text = String(raw ?? "").trim();
-    if (!text.startsWith("{") || !text.endsWith("}")) return null;
+    let text = String(raw ?? "").trim();
+    if (!text.startsWith("{")) return null;
+    // 找到与开头 { 匹配的 }（跳过引号里的花括号），其后只允许 YAML 行内注释。
+    let scanQuote = null;
+    let scanDepth = 0;
+    let closeAt = -1;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (scanQuote !== null) {
+        if (scanQuote === '"' && ch === "\\") { i += 1; continue; }
+        if (scanQuote === "'" && ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+        if (ch === scanQuote) scanQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { scanQuote = ch; continue; }
+      if (ch === "{") scanDepth += 1;
+      else if (ch === "}") {
+        scanDepth -= 1;
+        if (scanDepth === 0) { closeAt = i; break; }
+      }
+    }
+    if (closeAt < 0) return null;
+    const trailing = text.slice(closeAt + 1);
+    if (!/^[ \t]*(?:#.*)?$/.test(trailing)) return null;
+    text = text.slice(0, closeAt + 1);
     const body = text.slice(1, -1);
     const out = new Map();
     let quote = null;
@@ -2172,7 +2195,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
     })(),
-    ...(uncoveredTail > 0 ? { offlineUncoveredTail: { events: uncoveredTail } } : {}),
+    ...(uncoveredTail > 0
+      ? {
+          offlineUncoveredTail: {
+            ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
+            ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
+            events: uncoveredTail,
+          },
+        }
+      : {}),
   };
   return { marksAdded: chunks.length, partial };
 }

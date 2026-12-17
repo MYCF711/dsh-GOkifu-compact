@@ -498,7 +498,11 @@ export function observeEvent(g, event, state) {
         // 历史尚不完整时实时流建立的边，其起点可能只是临时边界（例如首个实时事件
         // 只有工具结果/调用时接到错误的历史游标）。标记它，补齐历史后只重绑这些边，
         // 不碰合法置换产生的正常实时前驱。
-        if (state.rehydratePending === true || Number(g.historyPending) > 0) {
+        // 只标记真正依赖缺失历史的游标（空起点或悬空前驱）。历史待补期间通过合法置换
+        // 复用较早状态节点得到的实时起点是确定的，不能被标记为临时并回放覆盖。
+        const fromCursor = state.lastNodeId ?? null;
+        if ((state.rehydratePending === true || Number(g.historyPending) > 0)
+            && (fromCursor === null || g.nodes?.[fromCursor] === undefined)) {
           g.edges[edgeId].provisionalFrom = true;
         }
         const callKey = block.id ?? edgeId;

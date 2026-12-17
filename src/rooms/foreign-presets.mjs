@@ -258,6 +258,7 @@ const NATIVE_COMPACTION_NAME_FIELD_RE = /^\s*(?:-\s+)?(?:name|'name'|"name")\s*:
 /** 去重：两个带值字段的旧片段模式仍用原扫描（单测直接传成员片段）；结构化 preset 只认 plugins。 */
 function pluginMemberIndexes(lines) {
   const found = findCompactionPluginMembers(lines);
+  if (found.uncertain === true) return { structured: true, members: [], uncertain: true };
   if (found.structured) return { structured: true, members: found.members };
   return { structured: false, members: null };
 }
@@ -266,6 +267,7 @@ function pluginMemberIndexes(lines) {
 export function hasNativeCompaction(blockText) {
   const lines = splitLines(blockText);
   const scan = pluginMemberIndexes(lines);
+  if (scan.uncertain === true) return true; // 无法确认结构时保守视为存在，拒绝覆盖
   if (scan.structured) {
     return scan.members.some((m) => NATIVE_COMPACTION_ID_FIELD_RE.test(lines[m.idIndex] ?? ""));
   }
@@ -282,6 +284,7 @@ export function hasNativeCompaction(blockText) {
 export function hasEngineCompaction(blockText) {
   const lines = splitLines(blockText);
   const scan = pluginMemberIndexes(lines);
+  if (scan.uncertain === true) return false;
   if (scan.structured) {
     return scan.members.some(
       (m) =>
@@ -324,6 +327,7 @@ export function swapCompactionWithReport(blockText) {
   const scan = pluginMemberIndexes(lines);
   const unreplaced = [];
   let swapped = false;
+  if (scan.uncertain === true) return { text: null, unreplaced: ["结构化 preset 成员定位不确定，拒绝替换"] };
   const idFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
   const nameFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:name|'name'|"name")[ \t]*:[ \t]*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
   const trySwapPair = (idIndex, nameIndex, requireAdjacent) => {
@@ -422,9 +426,18 @@ function directMappingEntry(content) {
   return { key, rest: body.slice(m[0].length) };
 }
 
+/** 把首行 `- key: value` 的短横前缀展开为同级映射键列，使三个直接字段读取入口共用同一逻辑。 */
+function expandLeadingDashFields(blockText, fieldIndent) {
+  const lines = splitLines(blockText);
+  if (lines.length === 0) return lines;
+  const m = /^([ \t]*)-[ \t]+(.*)$/.exec(lines[0]);
+  if (m === null) return lines;
+  return [" ".repeat(fieldIndent) + m[2], ...lines.slice(1)];
+}
+
 /** 块内直接字段（相对 id 行的映射缩进）是否存在 config:；嵌套内容与块标量正文不算。 */
 export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idIndent + 2) {
-  const lines = splitLines(blockText);
+  const lines = expandLeadingDashFields(blockText, keyIndent);
   const scalars = createBlockScalarTracker();
   const kinds = lines.map((line) => scalars.skipLineKind(line));
   const contentLines = lines.slice(1);
@@ -443,7 +456,7 @@ export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idInde
 
 /** 读取 preset 块的直接 disabled 布尔值；支持同行与下一缩进标量。无法确认时返回 uncertain=true。 */
 export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent + 2) {
-  const lines = splitLines(blockText);
+  const lines = expandLeadingDashFields(blockText, keyIndent);
   const scalars = createBlockScalarTracker();
   const kinds = lines.map((line) => scalars.skipLineKind(line));
   const contentLines = lines.slice(1);
@@ -498,7 +511,12 @@ function hasDirectDisabledTrue(blockText, idIndent = 0, keyIndent = idIndent + 2
 }
 
 /** 把后续同 ID 部分更新里的直接字段合并进原生块；只动源块自己的直接字段层。 */
-function directFieldNodes(lines, fieldIndent) {
+function directFieldNodes(inputLines, fieldIndent) {
+  const lines = (() => {
+    if (inputLines.length === 0) return inputLines;
+    const m = /^([ \t]*)-[ \t]+(.*)$/.exec(inputLines[0]);
+    return m === null ? inputLines : [" ".repeat(fieldIndent) + m[2], ...inputLines.slice(1)];
+  })();
   const scalars = createBlockScalarTracker();
   const nodes = new Map();
   let incomplete = false;

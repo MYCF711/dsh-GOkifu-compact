@@ -135,6 +135,7 @@ export function splitTopLevelBlocks(text) {
 export function presetRowsNeedingHomeLayer(profilePatchText) {
   const { blocks } = splitTopLevelBlocks(profilePatchText);
   const out = [];
+  const failures = [];
   for (const block of blocks) {
     const first = block.lines[0] ?? "";
     const id = parsePresetRowId(first);
@@ -142,10 +143,16 @@ export function presetRowsNeedingHomeLayer(profilePatchText) {
     if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
     const blockText = block.lines.join(String.fromCharCode(10));
     if (hasExternalAnchorReference(blockText)) continue; // 复制到 home 层会丢失块外锚点定义，整条跳过自愈
-    const swapped = swapCompactionMember(block.lines);
-    if (swapped === null) continue; // 没有 compaction-basic 成员
-    out.push({ id, text: swapped.join(String.fromCharCode(10)), swapped: true });
+    const report = swapCompactionMemberWithReport(block.lines);
+    if (report.failed) {
+      failures.push({ id, reason: report.unreplaced.join("；") || "自愈转换失败" });
+      continue;
+    }
+    if (report.lines === null) continue; // 确认没有 compaction-basic 成员，无需自愈
+    out.push({ id, text: report.lines.join(String.fromCharCode(10)), swapped: true });
   }
+  // 数组保持旧调用方契约；失败详情挂在不可枚举属性上，供 planHomePatch 保留已有登记。
+  Object.defineProperty(out, "failures", { value: failures, enumerable: false });
   return out;
 }
 
@@ -192,6 +199,9 @@ export function swapCompactionMemberWithReport(lines) {
     next[nameIndex] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
     return true;
   };
+  if (found.uncertain === true) {
+    return { lines: null, unreplaced: ["结构化 preset 成员定位不确定，拒绝自愈替换"], failed: true };
+  }
   if (found.structured) {
     let swapped = false;
     for (const member of found.members) {
@@ -208,8 +218,8 @@ export function swapCompactionMemberWithReport(lines) {
       swapped = true;
     }
     // 不允许提交只换了一部分原生压缩成员的 preset：任一成员无法安全替换就整条拒绝。
-    if (unreplaced.length > 0) return { lines: null, unreplaced };
-    return { lines: swapped ? next : null, unreplaced: [] };
+    if (unreplaced.length > 0) return { lines: null, unreplaced, failed: true };
+    return { lines: swapped ? next : null, unreplaced: [], failed: false };
   }
   const tracker = createBlockScalarTracker();
   const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
@@ -218,7 +228,14 @@ export function swapCompactionMemberWithReport(lines) {
     if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
     if (trySwapPair(i, i + 1, true)) swapped = true;
   }
-  return { lines: swapped ? next : null, unreplaced: [] };
+  // 片段模式：仍有未被替换的 compaction-basic 原生成员时视为失败（不能只换一部分或静默跳过）。
+  for (let i = 0; i < next.length; i += 1) {
+    if (inBlockScalar[i]) continue;
+    if (!nativeIdRe.test(next[i] ?? "")) continue;
+    if (!/gokifu-compact/.test(next[i] ?? "")) unreplaced.push(`第 ${i + 1} 行 compaction-basic 无法安全成对替换`);
+  }
+  if (unreplaced.length > 0) return { lines: null, unreplaced, failed: true };
+  return { lines: swapped ? next : null, unreplaced: [], failed: false };
 }
 
 /** 去掉 home 层里我们托管的那一段（标记行之后、到文件末尾；我们总是把它放在最后）。 */
@@ -369,6 +386,8 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const keepExistingForeign = ownedByOtherProfile || (extra?.preserveForeign === true && existingForeignRows.length > 0);
   // 自愈登记同样按归属 profile 保护：其它 profile 正常退出（空计划）不能剥掉当前归属的登记行；
   // 归属 profile 被移除/改名后，允许其它 profile 回收旧段。无归属标记的旧托管段按旧行为归当前调用者。
+  const selfHealFailures = Array.isArray(rows.failures) ? rows.failures : [];
+  const failedSelfIds = new Set(selfHealFailures.map((failure) => failure.id));
   const existingSelfRows = extractSelfRows(homePatchText);
   const existingSelfOwner = selfOwnerOf(homePatchText);
   const selfOwnerStillExists =
@@ -377,7 +396,12 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     extra.profileExists(existingSelfOwner) !== false;
   const ownedSelfByOtherProfile =
     existingSelfRows.length > 0 && existingSelfOwner !== null && existingSelfOwner !== profile && selfOwnerStillExists;
-  const selfRows = ownedSelfByOtherProfile ? existingSelfRows : rows;
+  // 自愈转换失败（结构化定位不确定/成员无法安全替换）时，不能把已有登记当成“源条目已删除”
+  // 清理掉：保留该 ID 的旧登记，只有确认源条目删除或无需转换才允许移除。
+  const preservedFailedSelfRows = ownedSelfByOtherProfile
+    ? []
+    : existingSelfRows.filter((row) => failedSelfIds.has(row.id) && !rows.some((nextRow) => nextRow.id === row.id));
+  const selfRows = ownedSelfByOtherProfile ? existingSelfRows : [...rows, ...preservedFailedSelfRows];
   // 所有被保留的外来行（其它 profile 的归属段，或清单读取失败/本 profile 保留旧授权）若与当前
   // 用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”这种后行整值覆盖前行的冲突计划；
   // 保留归属段原样不删，只跳过冲突 ID 的自愈行（无关 ID 仍正常登记），并暴露冲突原因与同 ID 集合。
@@ -424,7 +448,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     // 这条同时管「用户层遮蔽恢复了」和「`foreignPresets` 被关掉」两种情况 ——
     // 关了还生效，比一开始没开更糟。
     const hadSection = findTopLevelMarkerOffset(homePatchText, MANAGED_SECTION_MARKERS) >= 0;
-    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict };
+    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict, selfHealFailures };
     // 清掉最后一段托管覆盖后若没有任何根条目，必须留下合法的顶层空数组；空文件会让
     // dsh-app-boot 的 parsePatchList 直接抛「must be a top-level YAML array」。
     const LF0 = String.fromCharCode(10);
@@ -439,7 +463,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     if (rootSig.length === 0) {
       cleaned = base.trim() === "" ? `[]${LF0}` : appendManagedBody(base, "[]", LF0);
     }
-    return { needed: cleaned !== (homePatchText ?? ""), next: cleaned, ids: [], foreignConflict };
+    return { needed: cleaned !== (homePatchText ?? ""), next: cleaned, ids: [], foreignConflict, selfHealFailures };
   }
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
@@ -508,7 +532,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     };
   }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict, selfRequestConflict };
+  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict, selfRequestConflict, selfHealFailures };
   if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
   if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
   if (selfRequestRejectedIds.length > 0) plan.selfRequestRejectedIds = selfRequestRejectedIds;

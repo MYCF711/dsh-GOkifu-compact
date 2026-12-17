@@ -137,10 +137,27 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   //   但前段（head）那段**从来没被压过**，如果不记着它，这个洞就**永久消失**了
   //   （真机 2026-11-04：8cc34e32 前段 8,000+ 事件就是这样被"折过去了"）。
   //   所以把 `closeout.offlineUncoveredHead` 当成**未结清的欠账**带出来。
-  const gapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
+  const headGapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
   // ★ C523：兼容两种历史写法（`from` 是新的，`start` 是脚本早期写的）—— 两种都要认，否则游标永远是 1
   const gapHead = graph?.closeout?.offlineUncoveredHead ?? {};
-  const gapStart = Number(gapHead.from ?? gapHead.start ?? 1) || 1;
+  // 前缀日志折叠留下的未核实尾部带明确区间时必须进入筛选；普通尾巴（无区间）仍走 tail 门槛。
+  const tailInfo = graph?.closeout?.offlineUncoveredTail ?? {};
+  const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
+  const tailStart = Number(tailInfo.from ?? tailInfo.start);
+  const tailEnd = Number(tailInfo.end ?? tailInfo.to);
+  const explicitTailGap =
+    tailGapEvents > 0 &&
+    Number.isFinite(tailStart) &&
+    Number.isFinite(tailEnd) &&
+    tailStart > 0 &&
+    tailEnd >= tailStart;
+  const gapEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  const gapStart = headGapEvents > 0
+    ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
+    : explicitTailGap ? tailStart : 1;
+  const gapEnd = headGapEvents > 0
+    ? Number(gapHead.end ?? gapHead.to)
+    : explicitTailGap ? tailEnd : NaN;
   const hasGap = gapEvents > 0;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
@@ -160,7 +177,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
    *
    *   判据改成**各自独立**：洞够大算欠，尾巴够大也算欠。两个方向都只会让 `due` **变宽**
    *   （严格放宽，不会把任何原本 due 的会话变回不欠），已有用例语义不变。 */
-  const due = (hasGap && gapEvents >= minEvents) || (!closedOut && tail >= minEvents);
+  const due = (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -174,7 +191,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(Number(gapHead.end ?? gapHead.to)) ? { end: Number(gapHead.end ?? gapHead.to) } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
   };
 }
