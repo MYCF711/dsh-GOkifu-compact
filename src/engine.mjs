@@ -45,6 +45,7 @@ import { buildChessInstruction, extractConstraintsBlock, parseFactGuardEnvelope,
 //   默认 false ⇒ 下面的 summarize 一行都不走它（零解析、零裁决）。冷代码、零模型调用。
 import { guardModelOutput } from "./rooms/fact-guard.mjs";
 import { isValueFact } from "./rooms/tool-value-facts.mjs";
+import { githubReadShaped } from "./rooms/tool-value-facts.mjs";
 import { SCHEMA, BASE_KEYS as BASE_KEY_LIST, resolveConfig } from "./rooms/config-schema.mjs";
 import { createFsPort, createPersistStore, graphRoot, sessionPaths } from "./rooms/kifu-persist.mjs";
 // ★ C668：会话级「棋路」容器。**只在归档收尾时落盘**（不进上下文、不进热清单、不调模型）。
@@ -1321,7 +1322,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const before = lowerBoundSeq(start);
           const expectedFrom = before > 0 ? nodesBySeq[before - 1].id : null;
           const currentFrom = edge.from ?? null;
-          if (currentFrom !== expectedFrom) {
+          // 只修复历史缺失造成的临时起点（空起点或已不存在的节点）；已正确记录的实时前驱
+          // 可能来自 step/end 的合法状态置换，不能按节点时间顺序覆盖。
+          const fromMissing = currentFrom === null || g.nodes?.[currentFrom] === undefined;
+          if (fromMissing && currentFrom !== expectedFrom) {
             edge.from = expectedFrom;
             markEdgeDirty(g, edgeId);
             changed += 1;
@@ -1358,7 +1362,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const callInfo = st.callInfo instanceof Map ? st.callInfo.get(callId) : undefined;
         const toolName = (st.toolNameByCall instanceof Map ? st.toolNameByCall.get(callId) : undefined) ?? callInfo?.name;
         if (typeof toolName === "string" && toolName !== "") item.name = toolName;
-        if (callInfo && callInfo.args !== undefined) item.args = callInfo.args;
+        if (callInfo && Object.prototype.hasOwnProperty.call(callInfo, "args")) {
+          item.readShaped = githubReadShaped(toolName, callInfo.args);
+        } else if (typeof callInfo?.readShaped === "boolean") {
+          item.readShaped = callInfo.readShaped;
+        }
         handoffEntries.push(item);
         handoffSeenEdges.add(edgeId);
       }
@@ -1880,6 +1888,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (g.historyPending !== undefined) delete g.historyPending;
           if (g.historyOrphans !== undefined) delete g.historyOrphans;
           if (g.historyBoundary !== undefined) delete g.historyBoundary;
+          if (this.persist.isHistoryTruncated?.(g) === true) this.persist.clearHistoryTruncated?.(session.id, g);
           if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
           if (wasPending) this.#flush(session, { full: true });
         } else {
@@ -1909,7 +1918,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         st.rehydrated = true;
         st.rehydratePending = false;
         resetLogRetryBudget();
-        if (replayed > 0) this.persist.clearHistoryTruncated?.(session.id, g);
+        if (replayed > 0 || this.persist.isHistoryTruncated?.(g) === true) this.persist.clearHistoryTruncated?.(session.id, g);
         if (g.historyPending !== undefined) delete g.historyPending;
         if (g.historyOrphans !== undefined) delete g.historyOrphans;
         if (g.historyBoundary !== undefined) delete g.historyBoundary;
@@ -2004,7 +2013,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (typeof entry.callId === "string" && entry.callId !== "" && !settled) {
           st.pendingEdges.set(entry.callId, entry.edgeId);
           if (!(st.callInfo instanceof Map)) st.callInfo = new Map();
-          st.callInfo.set(entry.callId, { name: entry.name, args: entry.args });
+          st.callInfo.set(entry.callId, {
+            name: entry.name,
+            ...(typeof entry.readShaped === "boolean" ? { readShaped: entry.readShaped } : {}),
+          });
           if (typeof entry.name === "string" && entry.name !== "") {
             if (!(st.toolNameByCall instanceof Map)) st.toolNameByCall = new Map();
             st.toolNameByCall.set(entry.callId, entry.name);
@@ -2039,9 +2051,13 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * 磁盘历史边，或新边从错误节点出发。
    */
   #applyIdRemap(id, remap) {
-    if (!remap || typeof remap !== "object") return;
     const st = this.runtime?.get?.(id);
     if (!st) return;
+    if (!remap || typeof remap !== "object") {
+      const graph = this.graphs?.get?.(id);
+      if (graph) this.#reconcileHandoffState(id, graph);
+      return;
+    }
     const nodeRemap = remap.nodeRemap && typeof remap.nodeRemap === "object" ? remap.nodeRemap : {};
     const edgeRemap = remap.edgeRemap && typeof remap.edgeRemap === "object" ? remap.edgeRemap : {};
     const mapNode = (nodeId) => (typeof nodeId === "string" && Object.hasOwn(nodeRemap, nodeId) ? nodeRemap[nodeId] : nodeId);
@@ -2065,6 +2081,51 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         .find((node) => node?.kind === "agent");
       if (latestAgent) st.lastNodeId = latestAgent.id;
       st.lastNodeFromGraph = false;
+    }
+    const graph = this.graphs?.get?.(id);
+    if (graph) this.#reconcileHandoffState(id, graph);
+  }
+
+  /** delta 恢复/id remap 后，用恢复后的边状态校正运行态交接：已结算边不再留在 pending，
+   *  未绑定步骤的已结算交接边继续留在 stepEdges，供后续 step/end 收口。 */
+  #reconcileHandoffState(id, g) {
+    const st = this.runtime?.get?.(id);
+    if (!st || !g) return;
+    const isSettled = (edge) =>
+      edge?.result === "success" || edge?.result === "failure" ||
+      (edge?.result === "unverified" && edge.verify?.kind !== undefined && edge.verify.kind !== "no-result");
+    const addStepEdge = (edgeId) => {
+      if (!Array.isArray(st.stepEdges)) st.stepEdges = [];
+      if (!st.stepEdges.includes(edgeId)) st.stepEdges.push(edgeId);
+    };
+    if (st.pendingEdges instanceof Map) {
+      for (const [callId, edgeId] of [...st.pendingEdges]) {
+        const edge = g.edges?.[edgeId];
+        if (!edge || !isSettled(edge)) continue;
+        st.pendingEdges.delete(callId);
+        st.callInfo?.delete?.(callId);
+        st.toolNameByCall?.delete?.(callId);
+        if (edge.to === null || edge.to === undefined) addStepEdge(edgeId);
+      }
+    }
+    if (Array.isArray(g.historyHandoffs) && g.historyHandoffs.length > 0) {
+      const next = [];
+      let mutated = false;
+      for (const entry of g.historyHandoffs) {
+        if (!entry || typeof entry.edgeId !== "string") { mutated = true; continue; }
+        const edge = g.edges?.[entry.edgeId];
+        if (!edge) { mutated = true; continue; }
+        if (isSettled(edge)) {
+          if (entry.callId !== undefined || entry.name !== undefined || entry.readShaped !== undefined) mutated = true;
+          if (edge.to === null || edge.to === undefined) {
+            next.push({ edgeId: entry.edgeId });
+            addStepEdge(entry.edgeId);
+          }
+        } else {
+          next.push(entry);
+        }
+      }
+      if (mutated) g.historyHandoffs = next;
     }
   }
 
@@ -4414,6 +4475,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       }
       if (this.persist.isIncompleteGraph?.(graph) === true) {
         return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-graph", partial: true };
+      }
+      if (normalizeHistoryPending(graph.historyPending) !== null) {
+        return { tier: "offline", folded: 0, chunks: 0, stopped: "history-pending", partial: true };
       }
       // 会话日志在 <home>/sessions/**，而 graphDir = <home>/chess-context/sessions
       // graphDir 的形态有两种（真机 = `<home>/chess-context`，测试里有人传 `<…>/chess-context/sessions`）——

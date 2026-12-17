@@ -276,6 +276,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     }
     let cleanupMarkerMatches = false;
     let staleBaseSeen = false;
+    let deltaDamagedThisLoad = false;
     try {
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
@@ -295,6 +296,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         if (!isMissingFileError(readDeltaError)) {
           // delta 读取失败（EIO/EACCES 等）不代表 delta 或基线损坏：保留有效基线，也不改名/截断 delta。
           deltaReadFailed = true;
+          deltaDamagedThisLoad = true;
           graphUnreadable = true;
           graphUnreadableReason = `读取 delta 失败：${String(readDeltaError?.message ?? readDeltaError)}`;
           truncatedFrames = 1;
@@ -315,6 +317,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           if (badTail) {
             truncatedFrames = 1;
             historyTruncated = true;
+            deltaDamagedThisLoad = true;
             // 截断前先持久化“历史不完整”。标记写失败时保留基线与原 delta，不执行破坏性截断。
             try { markHistoryIncomplete(p); } catch (error) { markError = String(error?.message ?? error); }
             if (markError !== null) {
@@ -342,6 +345,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
             graphUnreadableReason = null;
           }
         } catch (deltaError) {
+          deltaDamagedThisLoad = true;
           // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
           // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
           //   于是文件头那帧每次都让 load 在同一处失败，**其后追加的好帧永久回放不到**
@@ -381,7 +385,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         // 不能在坏尾或旧基线帧之后直接 append；成功替换基线并清空 delta 后才清除。
         needsFullRewrite.add(graph);
       }
-      if (cleanupMarkerMatches) {
+      // 本次加载若发现新的坏尾/坏 delta 隔离/读取失败，旧 cleanup 回执不能删除刚写下的不完整标记。
+      if (cleanupMarkerMatches && !deltaDamagedThisLoad) {
         // 上一轮基线已提交且 delta 已清空，只剩历史标记删除失败；重载后直接重试删除，
         // 删除仍失败则登记清理待办，让下一次 flush 的修复基线提交继续重试。
         try {
@@ -1156,5 +1161,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     isIncompleteGraph,
     retryDeltaRecovery,
     clearHistoryTruncated,
+    isHistoryTruncated(graph) {
+      return graph !== null && graph !== undefined && historyTruncatedGraphs.has(graph);
+    },
   };
 }

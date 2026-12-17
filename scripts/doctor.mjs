@@ -66,6 +66,15 @@ const profilePatch = nodePath.join(home, "profiles", "desktop", "cordis.patch.ym
  * 的直接子项；块标量里的示例、嵌套 config/plugins 列表都不算。ID 支持引号与行尾注释。
  */
 export function extractPatchEntryIds(text) {
+  return extractPatchEntrySets(text).ids;
+}
+
+/** 仅返回顶层 host insert 的直接子项 ID（普通覆盖/更新条目的 id 不算 insert 挂载）。 */
+export function extractInsertedEntryIds(text) {
+  return extractPatchEntrySets(text).inserted;
+}
+
+function extractPatchEntrySets(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   const tracker = createBlockScalarTracker();
   const skip = lines.map((line) => tracker.skipLine(line));
@@ -96,6 +105,7 @@ export function extractPatchEntryIds(text) {
     return raw === "" ? null : raw;
   };
   const ids = [];
+  const inserted = [];
   const allowedChildren = new Set();
   const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
   for (let i = 0; i < lines.length; i += 1) {
@@ -138,17 +148,21 @@ export function extractPatchEntryIds(text) {
       const lineContent = lines[j].slice(lineLead);
       if (lineLead <= insertKeyIndent) break;
       if (!/^-[ \t]/.test(lineContent)) {
-        if (childIndent === null) break;
+        // 兄弟字段缩进不大于子项列（如 config:）时 insert 子项已结束；更深内容才忽略。
+        if (childIndent === null || lineLead <= childIndent) break;
         continue;
       }
       if (childIndent === null) childIndent = lineLead;
       if (lineLead === childIndent) {
         const childId = parseEntryId(lineContent.replace(/^-[ \t]*/, ""));
-        if (childId !== null) ids.push(childId);
+        if (childId !== null) {
+          ids.push(childId);
+          inserted.push(childId);
+        }
       }
     }
   }
-  return ids;
+  return { ids, inserted };
 }
 /* ★ W5：preset 两代兼容发现（新版：profiles/desktop/package.json 的 dsh.profile.bundles 声明的
    bundle 包；旧版：<home>/preset-bundles/<dir>/cordis.patch.yml）。
@@ -1124,19 +1138,27 @@ mark('节点文档一致');
       for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
         const disabledInfo = directDisabledInfo(block.text, block.indent, block.keyIndent);
         const state = states.get(block.id) ?? { engine: false, engineText: null, disabled: false, uncertain: false };
+        // 同 ID 普通更新只提供 config/其它字段而未给 disabled 时，保留先前 disabled/uncertain；
+        // 只有 later.inserted 重新插入才按新条目初始化，显式 disabled:false 仍能恢复启用。
+        const nextDisabled = disabledInfo.value !== null
+          ? disabledInfo.value === true
+          : (block.inserted === true ? false : state.disabled);
+        const nextUncertain = disabledInfo.value !== null
+          ? disabledInfo.uncertain === true
+          : (disabledInfo.uncertain === true ? true : (block.inserted === true ? false : state.uncertain));
         if (hasEngineCompaction(block.text)) {
           state.engine = true;
           state.engineText = block.text.trim();
-          state.disabled = disabledInfo.value === true;
-          state.uncertain = disabledInfo.uncertain === true;
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
         } else if (hasNativeCompaction(block.text)) {
           state.engine = false;
           state.engineText = null;
-          state.disabled = disabledInfo.value === true;
-          state.uncertain = disabledInfo.uncertain === true;
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
         } else if (disabledInfo.value !== null || disabledInfo.uncertain === true) {
-          state.disabled = disabledInfo.value === true;
-          state.uncertain = disabledInfo.uncertain === true;
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
         }
         states.set(block.id, state);
       }
@@ -1251,7 +1273,7 @@ mark('节点文档一致');
       } catch (error) {
         if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
       }
-      const hasManualUiRow = extractPatchEntryIds(manualPatch).includes("gokifu-ui");
+      const hasManualUiRow = extractInsertedEntryIds(manualPatch).includes("gokifu-ui");
       const hasGokifu = inBundle || hasManualUiRow;
       if (inBundle && hasManualUiRow) mountIssues.push(`${entry.name}（bundle 与手工 gokifu-ui 行并存 = 双挂载）`);
       if (!hasGokifu) continue;
@@ -1307,24 +1329,25 @@ mark('第三方 preset');
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
   const ours = conflicts.filter(([id]) => id === "gokifu-ui");
+  const c96Incomplete = patchReadErrors.length > 0 ? `；检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）` : "";
   if (manifestFailed) {
     add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
-  } else if (patchReadErrors.length > 0) {
-    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
-  } else if (scanned === 0) {
-    add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (ours.length > 0) {
     add(
       "insert id 唯一性（C96）",
       "error",
-      `**本插件的 gokifu-ui 行被别的 bundle 撞了**：${ours.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 设置页/\`/gokifu/api\` 可能消失`,
+      `**本插件的 gokifu-ui 行被别的 bundle 撞了**：${ours.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 设置页/\`/gokifu/api\` 可能消失${c96Incomplete}`,
     );
   } else if (conflicts.length > 0) {
     add(
       "insert id 唯一性（C96）",
       "warn",
-      `${conflicts.length} 个 insert id 被多个 bundle 使用：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者会替换先写者（被替掉的插件等于静默禁用）`,
+      `${conflicts.length} 个 insert id 被多个 bundle 使用：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者会替换先写者（被替掉的插件等于静默禁用）${c96Incomplete}`,
     );
+  } else if (patchReadErrors.length > 0) {
+    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
+  } else if (scanned === 0) {
+    add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
   } else {
     add("insert id 唯一性（C96）", "ok", `${owners.size} 个 insert id 各只有一个 owner（扫了 ${scanned} 个 bundle patch）`);
   }
@@ -1355,18 +1378,19 @@ mark('insert id');
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
+  const c95Incomplete = patchReadErrors.length > 0 ? `；检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）` : "";
   if (manifestFailed) {
     add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
-  } else if (patchReadErrors.length > 0) {
-    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
-  } else if (scanned === 0) {
-    add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (conflicts.length > 0) {
     add(
       "preset 覆盖唯一性（C95）",
       "warn",
-      `${conflicts.length} 个 preset 被多个 bundle 覆盖：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者整体接管 config，压缩后端可能被静默顶掉`,
+      `${conflicts.length} 个 preset 被多个 bundle 覆盖：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者整体接管 config，压缩后端可能被静默顶掉${c95Incomplete}`,
     );
+  } else if (patchReadErrors.length > 0) {
+    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
+  } else if (scanned === 0) {
+    add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
   } else {
     add("preset 覆盖唯一性（C95）", "ok", `${owners.size} 个 preset 各只有一个覆盖者（扫了 ${scanned} 个 bundle patch）`);
   }

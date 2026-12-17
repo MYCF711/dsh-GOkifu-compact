@@ -252,11 +252,19 @@ export function findCompactionPluginMembers(inputLines) {
   const firstLine = lines[firstIndex];
   const rootIndent = leadOf(firstLine);
   const firstContent = contentOf(firstLine);
-  const firstDash = /^-[ \t]+(.*)$/.exec(firstContent);
-  if (firstDash === null) return { structured: false, members: [] };
-  // 序列项首键实际列：`- id` 为 +2，`-  id`（短横后多空格）则为 +3；后续同级字段按同一列对齐。
-  const fieldIndent = rootIndent + ((/^-[ \t]*/.exec(firstContent) ?? ["- "])[0].length);
-  const firstEntry = parseKey(firstDash[1]);
+  const standaloneRootDash = /^-[ \t]*(?:#.*)?$/.test(firstContent);
+  const firstDash = standaloneRootDash ? null : /^-[ \t]+(.*)$/.exec(firstContent);
+  if (!standaloneRootDash && firstDash === null) return { structured: false, members: [] };
+  // 序列项首键实际列：`- id` 为 +2，`-  id`（短横后多空格）则为 +3；单独 `-` 的字段列取下一真实行。
+  let fieldIndent;
+  if (standaloneRootDash) {
+    const child = nextNonBlank(firstIndex + 1);
+    if (child < 0 || leadOf(lines[child]) <= rootIndent || isBlockedLine(child)) return { structured: false, members: [] };
+    fieldIndent = leadOf(lines[child]);
+  } else {
+    fieldIndent = rootIndent + ((/^-[ \t]*/.exec(firstContent) ?? ["- "])[0].length);
+  }
+  const firstEntry = firstDash === null ? null : parseKey(firstDash[1]);
   let rootId = firstEntry?.key === "id" ? scalarValue(firstEntry.rest) : "";
   let configIndex = firstEntry?.key === "config" && !/^\s*[\[{]/.test(firstEntry.rest) ? firstIndex : -1;
   for (let i = nextVisible(firstIndex + 1); i >= 0; i = nextVisible(i + 1)) {
@@ -310,11 +318,22 @@ export function findCompactionPluginMembers(inputLines) {
         continue;
       }
       // 组成员的直接字段才决定 id/group/config；首键可能是 group: true，不能要求 id 必须在首行。
-      // 成员列同样取本项短横后的实际首键列（兼容 `-  id:` 的额外空格，而非固定 +2）。
-      const memberFieldIndent = seqIndent + ((/^-[ \t]*/.exec(raw.slice(lead)) ?? ["- "])[0].length);
+      // 成员列同样取本项短横后的实际首键列（兼容 `-  id:` 的额外空格与单独 `-` 项）。
+      const itemContent = raw.slice(lead);
+      const standaloneDash = /^-[ \t]*(?:#.*)?$/.test(itemContent);
+      let memberFieldIndent = seqIndent + ((/^-[ \t]*/.exec(itemContent) ?? ["- "])[0].length);
+      if (standaloneDash) {
+        let child = nextNonBlank(i + 1);
+        while (child >= 0 && isBlockedLine(child)) child = nextNonBlank(child + 1);
+        if (child < 0 || leadOf(lines[child]) <= seqIndent) {
+          i = nextNonBlank(i + 1);
+          continue;
+        }
+        memberFieldIndent = leadOf(lines[child]);
+      }
       const fields = [];
-      const firstRest = raw.slice(lead).replace(/^-[ \t]*/, "");
-      const firstEntry = parseKey(firstRest);
+      const firstRest = standaloneDash ? "" : itemContent.replace(/^-[ \t]*/, "");
+      const firstEntry = standaloneDash ? null : parseKey(firstRest);
       if (firstEntry !== null) fields.push({ key: firstEntry.key, rest: firstEntry.rest, index: i });
       let itemEnd = i + 1;
       for (; itemEnd < lines.length; itemEnd += 1) {
@@ -395,27 +414,29 @@ export function hasExternalAnchorReference(blockText) {
   const tracker = createBlockScalarTracker();
   const anchors = new Set();
   let flowDepth = 0;
+  // 引号标量可以跨行：单/双引号状态在整个块范围内共享，否则多行引号里的 `&`/`*`（以及 `#`）
+  // 会被逐行重置后误当成 YAML 锚点/别名或注释。
+  const quoteState = { quote: null };
   // 只把 YAML 节点起始位置的 `&name` 当锚点定义、`*name` 当别名引用；
   // `note: overview &shared` / `text *shared` 里的普通标量文本不是锚点定义/别名。
   const scanTokens = (clean, allowAlias) => {
-    let quote = null;
     let nodeStart = true;
     let atLineStart = true;
     let justClosedQuote = false;
     for (let i = 0; i < clean.length; i += 1) {
       const ch = clean[i];
-      if (quote === '"') {
+      if (quoteState.quote === '"') {
         if (ch === "\\") i += 1;
-        else if (ch === '"') { quote = null; nodeStart = false; justClosedQuote = true; }
+        else if (ch === '"') { quoteState.quote = null; nodeStart = false; justClosedQuote = true; }
         continue;
       }
-      if (quote === "'") {
+      if (quoteState.quote === "'") {
         if (ch === "'" && clean[i + 1] === "'") i += 1;
-        else if (ch === "'") { quote = null; nodeStart = false; justClosedQuote = true; }
+        else if (ch === "'") { quoteState.quote = null; nodeStart = false; justClosedQuote = true; }
         continue;
       }
       if (ch === '"' || ch === "'") {
-        quote = ch;
+        quoteState.quote = ch;
         atLineStart = false;
         justClosedQuote = false;
         continue;
@@ -491,10 +512,10 @@ export function hasExternalAnchorReference(blockText) {
     const kind = tracker.skipLineKind(line);
     if (kind.skip) {
       // 块标量正文（propertyLine=false）整行不扫；只扫 `suffix: &prompt |` 这类真实属性/头行。
-      if (kind.propertyLine && scanTokens(stripYamlCommentForAnchor(line), false)) return true;
+      if (kind.propertyLine && scanTokens(line, false)) return true;
       continue;
     }
-    if (scanTokens(stripYamlCommentForAnchor(line), true)) return true;
+    if (scanTokens(line, true)) return true;
   }
   return false;
 }

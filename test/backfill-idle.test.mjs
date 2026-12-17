@@ -82,9 +82,9 @@ tests["C647① STOPPED_* 常量必须都登记（`??` 右侧那个字面量以�
   t.eq(isKnownStopped("no-such-reason"), false, "表外的值必须判否（否则这张表没有意义）");
 };
 
-tests["C647① 协议表本身：23 项、值非空、是冻结对象"] = (t) => {
+tests["C647① 协议表本身：24 项、值非空、是冻结对象"] = (t) => {
   const reasons = Object.keys(STOPPED_REASONS);
-  t.eq(reasons.length, 23, `登记项数（实际 ${reasons.join(", ")}）`);
+  t.eq(reasons.length, 24, `登记项数（实际 ${reasons.join(", ")}）`);
   t.eq(Object.isFrozen(STOPPED_REASONS), true, "协议表要冻结（运行时改它 = 下游静默改语义）");
   for (const [reason, why] of Object.entries(STOPPED_REASONS)) {
     t.eq(typeof why === "string" && why.trim() !== "", true, `${reason} 的语义必须写清`);

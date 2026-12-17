@@ -40,6 +40,7 @@ const KNOWN_STOPPED = {
   "persist-error": "补折结果未提交到磁盘 ⇒ 保留欠账",
   "delta-unreadable": "持久化 delta 暂不可读 ⇒ 先恢复合并，不拿不完整图继续写盘",
   "incomplete-graph": "图标记历史不完整 ⇒ 等待完整历史补回，禁止用截断图提交折痕",
+  "history-pending": "图仍标记待补历史 ⇒ 等待完整历史补回，禁止用待补图提交折痕",
   "live-log": "日志刚更新仍在写入 ⇒ 跳过活日志",
   "unsupported-zstd": "当前 Node 不支持 zstd 解压",
   "active-generation-changed": "等待模型期间会话活动代次变化 ⇒ 拒绝旧结果",

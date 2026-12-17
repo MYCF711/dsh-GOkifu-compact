@@ -353,6 +353,8 @@ tests["H-17 保留第三方覆盖时同 ID 冲突：返回 foreign-conflict + co
 
 tests["H-18 claim 优先级按 OS 创建顺序：文件名里伪造未来时间戳也不能插队"] = (t) => {
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-heal-claim-order-"));
+  const originalOpen = nodeFs.openSync;
+  const originalStat = nodeFs.statSync;
   try {
     const home = nodePath.join(root, "home");
     const profileDir = nodePath.join(home, "profiles", "desktop");
@@ -360,17 +362,49 @@ tests["H-18 claim 优先级按 OS 创建顺序：文件名里伪造未来时间�
     nodeFs.writeFileSync(nodePath.join(profileDir, "cordis.patch.yml"), profilePatch(), "utf8");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     const prefix = `${nodePath.basename(homePatch)}.lock-gokifu.claim-`;
+    const claimDir = home;
     const futureTs = Date.now() + 86400 * 1000;
-    // 先创建的 claim 故意用更“新”的文件名时间戳；后创建者必须排在它后面等待。
-    const earlier = nodePath.join(home, `${prefix}${process.pid}-${futureTs}-beef1`);
-    nodeFs.writeFileSync(earlier, `${process.pid}:${futureTs}:beef1`, "utf8");
+    let earlier = null;
+    let candidateName = null;
+    let injecting = false;
+    const fakeBirth = new Map();
+    // 在候选 claim 真正 openSync 之前插入先创建的更晚票据 claim：票据升序会误选候选，但创建顺序不是。
+    nodeFs.openSync = function insertEarlierBeforeCandidate(file, flags, ...rest) {
+      const target = String(file);
+      if (!injecting && target.startsWith(claimDir) && target.includes(prefix) && earlier === null) {
+        injecting = true;
+        earlier = nodePath.join(home, `${prefix}${process.pid}-${futureTs}-beef1`);
+        nodeFs.writeFileSync(earlier, `${process.pid}:${futureTs}:beef1`, "utf8");
+        candidateName = nodePath.basename(target);
+        // 显式控制时间元数据，避免文件系统同毫秒精度把先后顺序抹平。
+        fakeBirth.set(earlier, 2_000_000n);
+        fakeBirth.set(target, 3_000_000n);
+        injecting = false;
+      }
+      return originalOpen.call(this, file, flags, ...rest);
+    };
+    nodeFs.statSync = function stableClaimStat(file, options) {
+      const target = String(file);
+      const stat = originalStat.call(this, file, options);
+      if (options?.bigint === true && fakeBirth.has(target)) {
+        const birthNs = fakeBirth.get(target);
+        return { birthtimeNs: birthNs, ctimeNs: birthNs, ino: stat.ino };
+      }
+      return stat;
+    };
     const result = healHomePatch({ home, profile: "desktop", now: 810 });
-    t.eq(result.wrote, false, "后创建者即使文件名时间戳更小也不能抢锁写入");
+    t.ok(earlier !== null, "故障注入真实发生在候选 openSync 前");
+    const candidateTicket = Number(String(candidateName ?? "").split("-")[2]);
+    t.ok(Number.isFinite(candidateTicket) && futureTs > candidateTicket, "夹具票据顺序与创建顺序相反：先创建的 claim 票据更晚");
+    t.eq(result.wrote, false, "后创建者即使票据更早也不能抢锁写入");
     t.eq(result.reason, "lock-timeout", `应等待到超时：${JSON.stringify(result)}`);
     t.eq(nodeFs.existsSync(earlier), true, "先创建的存活 claim 保留");
     t.eq(nodeFs.existsSync(homePatch), false, "抢锁失败不得写盘");
     t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix)).length, 1, "只留下原有 claim，本次 claim 已清理");
+    t.eq(nodeFs.readdirSync(home).filter((n) => n.startsWith(prefix))[0], nodePath.basename(earlier), "留下的正是先创建的 claim");
   } finally {
+    nodeFs.openSync = originalOpen;
+    nodeFs.statSync = originalStat;
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 };

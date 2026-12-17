@@ -17,7 +17,7 @@
  */
 
 export const PKG_NAME = "dsh-gokifu-compact";
-import { createBlockScalarTracker, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, isBlockScalarHeader, findCompactionPluginMembers } from "./yaml-block-scalar.mjs";
 
 export const ENTRY_ID = "gokifu-compact";
 
@@ -29,9 +29,11 @@ export function replaceCompactionBlock(text, blockLines) {
   const eol = /\r\n/.test(text) ? "\r\n" : "\n";
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const scalarTracker = createBlockScalarTracker();
-  // 只排除块标量正文里的伪成员；块标量头本身仍参与缩进边界判断（浅缩进的 suffix: | 必须结束组）。
-  const inBlockScalar = lines.map((line, i) => scalarTracker.skipLineKind(line).blockScalar && !isBlockScalarHeader(line.trimStart()));
-  const startPattern = /^(\s*)- id: compaction-basic\s*$/;
+  const kinds = lines.map((line) => scalarTracker.skipLineKind(line));
+  const inBlockScalar = kinds.map((kind, i) => kind.blockScalar && !isBlockScalarHeader(lines[i].trimStart()));
+  const startPattern = /^(\s*)- id: compaction-basic\s*(?:#.*)?$/;
+  const dashOnlyPattern = /^(\s*)-\s*(?:#.*)?$/;
+  const idFieldPattern = /^(\s*)id\s*:\s*compaction-basic\s*(?:#.*)?$/;
   let start = -1;
   let foundIndent = "";
   for (let i = 0; i < lines.length; i += 1) {
@@ -42,6 +44,21 @@ export function replaceCompactionBlock(text, blockLines) {
       foundIndent = m[1];
       break;
     }
+    const dash = dashOnlyPattern.exec(lines[i]);
+    if (!dash) continue;
+    // 单独 `-` 后接同成员字段 `id: compaction-basic`。
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (inBlockScalar[j]) continue;
+      if (lines[j].trim() === "" || /^\s*#/.test(lines[j])) continue;
+      const nextLead = (/^\s*/.exec(lines[j]) ?? [""])[0].length;
+      if (nextLead <= dash[1].length) break;
+      if (nextLead === dash[1].length + 2 && idFieldPattern.test(lines[j])) {
+        start = i;
+        foundIndent = dash[1];
+      }
+      break;
+    }
+    if (start >= 0) break;
   }
   if (start < 0) return null;
   let end = lines.length;
@@ -51,16 +68,27 @@ export function replaceCompactionBlock(text, blockLines) {
     if (line.trim().length === 0) continue;
     if (/^\s*#/.test(line)) continue;
     const lead = (/^\s*/.exec(line)[0] ?? "").length;
-    if (lead === foundIndent.length && /^-\s/.test(line.trim())) {
-      end = i;
-      break;
-    }
-    if (lead < foundIndent.length) {
+    // 任何同列/更浅的真实 YAML 行（含同列 mapping key，如 metadata:）都结束当前成员块。
+    if (lead <= foundIndent.length) {
       end = i;
       break;
     }
   }
+  // 保留原生成员直接声明的 disabled: true（用户禁用意意图不能在整体替换时丢失）。
+  let disabled = false;
+  for (let i = start + 1; i < end; i += 1) {
+    if (inBlockScalar[i]) continue;
+    const line = lines[i];
+    if (line.trim() === "" || /^\s*#/.test(line)) continue;
+    const lead = (/^\s*/.exec(line)[0] ?? "").length;
+    if (lead !== foundIndent.length + 2) continue;
+    if (/^\s*disabled\s*:\s*true\s*(?:#.*)?$/.test(line)) { disabled = true; break; }
+  }
   const replacement = blockLines.map((line) => foundIndent + line);
+  if (disabled) {
+    const idAt = replacement.findIndex((line) => /^\s*-\s+id\s*:/.test(line));
+    replacement.splice(idAt >= 0 ? idAt + 1 : 0, 0, `${foundIndent}  disabled: true`);
+  }
   return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join(eol);
 }
 
@@ -205,7 +233,12 @@ function parseMappingKeyContent(content) {
   else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
   else {
     const token = /^"(?:[^"\\]|\\.)*"/.exec(body)[0];
-    key = token.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    // 双引号键必须按完整 YAML 转义解码（`\u0063onfig` → `config`）；解码失败明确报错，不能静默跳过。
+    const decoded = parseScalar(token);
+    if (typeof decoded !== "string" || decoded === "") {
+      return { key: null, invalidKey: true, rawKey: token, propPrefix, rest: body.slice(m[0].length) };
+    }
+    key = decoded;
   }
   // 原始键 token（含引号，不含冒号后的空白）：未编辑字段写回时保留引号形状。
   const rawKeyMatch = /^(?:[A-Za-z0-9_.-]+|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")/.exec(body);
@@ -281,6 +314,10 @@ export function parseEngineBlock(text) {
       // 只把引擎条目自己的直接字段当成引擎 config；metadata.config 等嵌套键必须跳过。
       if (lead !== directFieldIndent) continue;
       const entry = parseMappingKeyContent(content);
+      if (entry?.invalidKey === true) {
+        configError = `无法解码引擎成员键：${content.slice(0, 60)}`;
+        break;
+      }
       if (entry === null || entry.key !== "config") continue;
       if (propCandidate) {
         // `config: &cfg` 这类节点属性行不能被跳过器静默当成普通行，否则会返回空配置。
@@ -305,7 +342,7 @@ export function parseEngineBlock(text) {
     }
     if (lead < fieldIndent) continue;
     const field = parseMappingKeyContent(content);
-    if (field === null) {
+    if (field === null || field.invalidKey === true) {
       configError = `无法解析 config 行：${content.slice(0, 60)}`;
       break;
     }
@@ -362,9 +399,10 @@ export function parseEngineBlock(text) {
 }
 
 /** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */
-function rewriteNameValueInBlock(lines, start, idIndent, blockEnd) {
+function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = () => false) {
   let fieldIndent = null;
   for (let i = start + 1; i < blockEnd; i += 1) {
+    if (skipLine(i)) continue;
     const line = lines[i];
     if (line.trim() === "" || /^\s*#/.test(line)) continue;
     const lead = (/^\s*/.exec(line) ?? [""])[0].length;
@@ -373,6 +411,7 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd) {
     if (lead !== fieldIndent) continue;
     const content = line.slice(lead);
     const entry = parseMappingKeyContent(content);
+    if (entry?.invalidKey === true) return { status: "error" };
     if (entry === null || entry.key !== "name") continue;
     // 精确切开 name 键与冒号后的空白/节点属性，只替换标量值本体。
     const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(content);
@@ -491,18 +530,25 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd) {
 export function rewriteEngineNamesDetailed(raw) {
   const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
   const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  const scalarTracker = createBlockScalarTracker();
+  const blockKinds = lines.map((line) => scalarTracker.skipLineKind(line));
+  const inBlockScalar = blockKinds.map((kind) => kind.blockScalar === true);
+  const found = findCompactionPluginMembers(lines);
+  const allowedStructuredIds = found.structured ? new Set(found.members.map((member) => member.idIndex)) : null;
   const blocks = [];
   for (let i = 0; i < lines.length; i += 1) {
+    if (inBlockScalar[i]) continue;
     const m = idRe.exec(lines[i]);
     if (m === null) continue;
+    if (allowedStructuredIds !== null && !allowedStructuredIds.has(i)) continue;
     const idIndent = m[1].length;
     let end = lines.length;
     for (let j = i + 1; j < lines.length; j += 1) {
+      if (inBlockScalar[j]) continue;
       const line = lines[j];
       if (line.trim() === "" || /^\s*#/.test(line)) continue;
       const lead = (/^\s*/.exec(line) ?? [""])[0].length;
-      if (lead <= idIndent && /^-\s+/.test(line.trim())) { end = j; break; }
-      if (lead < idIndent) { end = j; break; }
+      if (lead <= idIndent) { end = j; break; }
     }
     blocks.push({ start: i, end, idIndent });
     i = end - 1;
@@ -512,7 +558,7 @@ export function rewriteEngineNamesDetailed(raw) {
   // 从后往前改，避免前面的增删行改变尚未处理块的行号。
   for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
     const block = blocks[bi];
-    const result = rewriteNameValueInBlock(lines, block.start, block.idIndent, block.end);
+    const result = rewriteNameValueInBlock(lines, block.start, block.idIndent, block.end, (index) => inBlockScalar[index] === true && blockKinds[index]?.propertyLine !== true);
     if (result.status === "error") return { ok: false, text: null, changed: false };
     if (result.status === "changed") changed = true;
   }
@@ -563,7 +609,8 @@ export function parseScalar(raw) {
           }
           return undefined;
         }
-        value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
+        if (!Object.prototype.hasOwnProperty.call(map, esc)) return undefined;
+        value += map[esc];
         i += 1;
         continue;
       }

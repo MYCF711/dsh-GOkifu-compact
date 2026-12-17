@@ -27,6 +27,7 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDirLink, inspectSpec, realPathOrNull, removeDirLink, samePath, statLink, toLinkSpec } from "./link-path.mjs";
+import { createBlockScalarTracker } from "../src/rooms/yaml-block-scalar.mjs";
 import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceAllCompactionBlocks, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, rewriteEngineName, rewriteEngineNamesDetailed, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
 
 // ★ A2-1（2026-10-30）：preset 块格式的唯一事实已搬到 src/rooms/preset-format.mjs（R13 子房间）。
@@ -232,19 +233,82 @@ export function revertPreset(file, log = console.log) {
   return true;
 }
 
-/** 旧版本残留：有我们的 name，但 id 还是别的（例如 chess-context）。只改 id 行。 */
+/** 确认属于旧版引擎成员的 id 白名单（UI 成员 gokifu-ui 等绝不在内）。 */
+const LEGACY_ENGINE_IDS = new Set(["chess-context"]);
+const ENGINE_NAME_FIELD_RE = /^(?:['"]?)(?:dsh-gokifu-compact\/engine)(?:['"]?)$/;
+
+/**
+ * 旧版本残留：只迁移确认旧引擎成员（旧 id 白名单 + 同一成员内 `name: dsh-gokifu-compact/engine`）。
+ * 仅凭附近几行出现包名会误伤 `gokifu-ui`；块标量正文里的示例也不是真实成员。
+ */
 function renameLegacyId(text) {
   const lines = text.split("\n");
-  let changed = false;
+  const tracker = createBlockScalarTracker();
+  const kinds = lines.map((line) => tracker.skipLineKind(line.replace(/\r$/, "")));
+  const isSkipped = (i) => kinds[i]?.blockScalar === true;
+  const isBlankOrComment = (line) => line.trim() === "" || /^\s*#/.test(line);
+  const parseField = (line, expectedIndent) => {
+    const clean = line.replace(/\r$/, "");
+    const lead = (/^\s*/.exec(clean) ?? [""])[0].length;
+    if (expectedIndent !== null && lead !== expectedIndent) return null;
+    const content = clean.slice(lead);
+    const m = /^(id|name)\s*:\s*(.*?)\s*(?:#.*)?$/.exec(content);
+    if (m === null) return null;
+    let value = m[2].trim();
+    if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) value = value.slice(1, -1);
+    return { key: m[1], value, lead };
+  };
+  const memberHasEngineName = (dashLineIndex, dashIndent, fieldIndent, skipStart = -1) => {
+    for (let j = dashLineIndex + 1; j < lines.length; j += 1) {
+      if (j === skipStart || isSkipped(j)) continue;
+      if (isBlankOrComment(lines[j])) continue;
+      const lead = (/^\s*/.exec(lines[j].replace(/\r$/, "")) ?? [""])[0].length;
+      if (lead <= dashIndent) break;
+      if (lead !== fieldIndent) continue;
+      const field = parseField(lines[j], fieldIndent);
+      if (field?.key === "name") return ENGINE_NAME_FIELD_RE.test(field.value) || field.value === "dsh-chess-context/engine";
+    }
+    return false;
+  };
   for (let i = 0; i < lines.length; i += 1) {
-    const m = /^(\s*)- id:\s*([A-Za-z0-9._-]+)\s*$/.exec(lines[i]);
-    if (!m || m[2] === ENTRY_ID) continue;
-    const near = lines.slice(i, i + 3).join("\n");
-    if (!near.includes(PKG_NAME)) continue;
-    lines[i] = `${m[1]}- id: ${ENTRY_ID}`;
-    changed = true;
+    if (isSkipped(i)) continue;
+    const raw = lines[i].replace(/\r$/, "");
+    const cr = lines[i].endsWith("\r") ? "\r" : "";
+    const dashField = /^(\s*)-[ \t]+id[ \t]*:[ \t]*([A-Za-z0-9._-]+)[ \t]*(?:#.*)?$/.exec(raw);
+    if (dashField) {
+      if (!LEGACY_ENGINE_IDS.has(dashField[2])) continue;
+      const dashIndent = dashField[1].length;
+      const fieldIndent = dashIndent + (/^\s*-[ \t]*/.exec(raw) ?? ["- "])[0].length;
+      if (!memberHasEngineName(i, dashIndent, fieldIndent)) continue;
+      const comment = /\s+(#.*)$/.exec(raw)?.[1];
+      lines[i] = `${dashField[1]}- id: ${ENTRY_ID}${comment ? " " + comment : ""}${cr}`;
+      continue;
+    }
+    const standalone = /^(\s*)-[ \t]*(?:#.*)?$/.exec(raw);
+    if (!standalone) continue;
+    const dashIndent = standalone[1].length;
+    let idIndex = -1;
+    let fieldIndent = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (isSkipped(j)) continue;
+      if (isBlankOrComment(lines[j])) continue;
+      const lineLead = (/^\s*/.exec(lines[j].replace(/\r$/, "")) ?? [""])[0].length;
+      if (lineLead <= dashIndent) break;
+      const field = parseField(lines[j], null);
+      if (field !== null && fieldIndent < 0) fieldIndent = field.lead;
+      if (field?.key === "id" && fieldIndent === field.lead) { idIndex = j; break; }
+    }
+    if (idIndex < 0 || fieldIndent < 0) continue;
+    const idField = parseField(lines[idIndex], fieldIndent);
+    if (!idField || !LEGACY_ENGINE_IDS.has(idField.value)) continue;
+    if (!memberHasEngineName(i, dashIndent, fieldIndent, idIndex)) continue;
+    const idRaw = lines[idIndex].replace(/\r$/, "");
+    const idCr = lines[idIndex].endsWith("\r") ? "\r" : "";
+    const comment = /\s+(#.*)$/.exec(idRaw)?.[1];
+    lines[idIndex] = `${" ".repeat(fieldIndent)}id: ${ENTRY_ID}${comment ? " " + comment : ""}${idCr}`;
   }
-  return changed ? lines.join("\n") : null;
+  const next = lines.join("\n");
+  return next === text ? null : next;
 }
 
 /**

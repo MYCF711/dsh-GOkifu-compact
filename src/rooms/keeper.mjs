@@ -9,7 +9,7 @@
  * 旧路径 src/keeper.mjs 与 src/extract.mjs 都保留一行门面，全部旧 import 仍可用。
  */
 
-import { addUserNode, addEdge, addAgentNode, settleEdge, extractConstraints, norm, sha } from "./kifu-model.mjs";
+import { addUserNode, addEdge, addAgentNode, settleEdge, extractConstraints, norm, sha, markEdgeDirty } from "./kifu-model.mjs";
 import { classify, toolClass } from "./verify.mjs";
 // ★ AX-04（2026-11-07）：成功工具结果的**短值**落边（K-2 已证实的退化，见 tool-value-facts.mjs 头注释）。
 //   依赖面新增 R03 → AX-02 房间；`test/rooms.test.mjs` 的 keeper.allowed 需同步登记
@@ -545,10 +545,14 @@ export function observeEvent(g, event, state) {
       //   K-2 S2-Q3 的真实形状：读形（GET/HEAD）的结果就是「读到的值」，按 weak 放行；
       //   写形（POST/PATCH/PUT/DELETE / 带 body / confirm:true）**一律不放行** ——
       //   不许按工具名一刀切把写调用标成弱成功（那会把一次创建回执当成可复用事实）。
+      let readShaped;
+      if (call && Object.prototype.hasOwnProperty.call(call, "args")) readShaped = undefined;
+      else if (typeof call?.readShaped === "boolean") readShaped = call.readShaped;
+      else readShaped = false;
       const valueFacts = extractValueFacts({
         tool: call?.name ?? toolName,
         result: text,
-        resultKind: resultKindForValueFacts(verdict, call?.name ?? toolName, call?.args),
+        resultKind: resultKindForValueFacts(verdict, call?.name ?? toolName, call?.args, readShaped),
         // 证据指针 = 这条 tool/result 的事件 seq（与下面回填的 evidence.end 同一个值）
         evidenceSeq: event.seq,
       });
@@ -611,6 +615,7 @@ export function observeEvent(g, event, state) {
       let changed = false;
       for (const [callId, edgeId] of state.pendingEdges) {
         settleEdge(g, edgeId, { result: "unverified", verify: { kind: "no-result", summary: "step closed with no tool result" } });
+        markHistoryHandoffSettled(g, edgeId);
         state.pendingEdges.delete(callId);
         // AX-04：没有结果的调用不会产事实，但实参缓存必须一起清（否则跨 step 常驻）
         state.callInfo?.delete(callId);
@@ -632,7 +637,10 @@ export function observeEvent(g, event, state) {
           constraintHash: typeof state.constraintHashOf === "function" ? state.constraintHashOf() : "pending",
           via: last ? last.id : null,
         });
-        for (const edge of edges) edge.to = node.id;
+        for (const edge of edges) {
+          edge.to = node.id;
+          markEdgeDirty(g, edge.id);
+        }
         clearHistoryHandoffsForEdges(g, edges.map((edge) => edge.id));
         state.lastNodeId = node.id;
         state.lastNodeFromGraph = false; // 游标由实时 step/end 推进，delta 恢复时不得用图推导值盖掉

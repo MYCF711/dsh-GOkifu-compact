@@ -8,6 +8,7 @@ import nodePath from "node:path";
 import nodeZlib from "node:zlib";
 import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 
 import { addAgentNode, addUserNode, createGraph } from "./graph-fixtures.mjs";
 import { createPersistStore, sessionPaths } from "../src/rooms/kifu-persist.mjs";
@@ -234,6 +235,26 @@ tests["R17-08 doctor：GOkifu 共存检测不再用宽泛 includes('gokifu')"] =
   const src = nodeFs.readFileSync(nodePath.join(ROOT, "scripts", "doctor.mjs"), "utf8");
   t.eq(src.includes('String(name).includes("gokifu")'), false, "不得把 gokifu-theme 等无关名称当成本插件");
   t.includes(src, '/(^|[/@])dsh-gokifu-compact$/i', "只匹配精确包名或 scoped 精确包名");
+  const home = tmpDir("gokifu-r17-coexist-");
+  const runCoexist = (bundles) => {
+    const prof = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(prof, "package.json"), JSON.stringify({ name: "fixture-desktop", dsh: { profile: { bundles } } }, null, 2), "utf8");
+    const out = spawnSync(process.execPath, [nodePath.join(ROOT, "scripts", "doctor.mjs"), "--json"], { cwd: ROOT, env: { ...process.env, DSH_HOME: home }, encoding: "utf8" });
+    const parsed = JSON.parse(out.stdout);
+    const checks = parsed.checks ?? parsed.results ?? parsed;
+    return (Array.isArray(checks) ? checks : []).find((row) => String(row?.name ?? "").includes("压缩后端共存"));
+  };
+  try {
+    const themeRow = runCoexist(["gokifu-theme", "billion-context"]);
+    t.eq(themeRow?.status, "ok", `gokifu-theme 不是本插件，不得报共存：${JSON.stringify(themeRow)}`);
+    t.eq(String(themeRow?.detail ?? "").includes("billion-context —— 它们与棋谱压缩"), false, "控制组不得点名 billion-context 同装");
+    const realRow = runCoexist(["dsh-gokifu-compact", "billion-context"]);
+    t.eq(realRow?.status, "warn", `换成实际包名后必须报共存：${JSON.stringify(realRow)}`);
+    t.includes(String(realRow?.detail ?? ""), "billion-context", "真实共存要显式点名竞争后端");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
 };
 
 tests["R17-09 kifu-persist：截断状态标记持久化，重载后 tree 清理仍保留缺失历史节点文档，显式恢复后才解除"] = (t) => {
@@ -371,14 +392,27 @@ tests["R17-14 ui/apply：元数据发布失败留下的无 meta 暂存不可被�
   const originalRename = nodeFs.renameSync;
   try {
     let failed = false;
+    let pendingPublished = false;
     nodeFs.renameSync = function injectMetaRenameFailure(from, to) {
-      if (!failed && String(to).endsWith(".pending.meta.json")) { failed = true; const error = new Error("injected meta rename failure"); error.code = "EIO"; throw error; }
+      const target = String(to);
+      if (target === `${live}.pending`) {
+        const result = originalRename.call(this, from, to);
+        pendingPublished = nodeFs.existsSync(target);
+        return result;
+      }
+      if (!failed && target.endsWith(".pending.meta.json")) {
+        failed = true;
+        t.eq(pendingPublished, true, "失败发生在 pending 正文已发布到最终路径之后");
+        const error = new Error("injected meta rename failure"); error.code = "EIO"; throw error;
+      }
       return originalRename.call(this, from, to);
     };
     let err = null;
     try { saveConfig({ maxTokens: "4096" }, { home }); } catch (error) { err = error; }
     nodeFs.renameSync = originalRename;
     t.ok(err !== null, "元数据发布失败时保存必须报错");
+    t.includes(String(err?.message ?? ""), "injected meta rename failure", "saveConfig 返回注入的底层错误");
+    t.eq(pendingPublished, true, "正文确实先发布到最终路径，再在 meta 发布处失败");
     t.eq(nodeFs.existsSync(`${live}.pending`), false, "发布事务回滚后不得留下半份无 meta 的新暂存");
     t.eq(nodeFs.existsSync(`${live}.pending.meta.json`), false, "基线元数据确实未发布");
     const missingMetaPending = renderEngineBlock({ maxTokens: 4096 });

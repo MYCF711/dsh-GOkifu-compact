@@ -15,7 +15,7 @@ import { fromJSON, toJSON } from "../src/rooms/kifu-model.mjs";
 import { createPersistStore, sessionPaths } from "../src/rooms/kifu-persist.mjs";
 import { extractToolResultEvidence, settleToolResultFromEvidence } from "../src/rooms/keeper.mjs";
 import { renderEngineBlock, parseEngineBlock, replaceCompactionBlock } from "../src/rooms/preset-format.mjs";
-import { readForeignPresetsSpecInfo, saveConfig, UI_API_SCHEMA_VERSION } from "../src/ui.mjs";
+import { planForeignRows, readForeignPresetsSpecInfo, saveConfig, UI_API_SCHEMA_VERSION } from "../src/ui.mjs";
 import { sanitizeSummaryIds } from "../src/rooms/fold-quality.mjs";
 import { hasNativeCompaction, hasEngineCompaction, buildOverrideRow } from "../src/rooms/foreign-presets.mjs";
 import { load as loadEngine, makeCtx } from "./engine-harness.test.mjs";
@@ -62,10 +62,21 @@ tests["R14-01 UI：双引号 YAML 转义/十六进制/续行/换行折叠与未�
   try {
     const profileDir = nodePath.join(root, "profiles", "desktop");
     nodeFs.mkdirSync(profileDir, { recursive: true });
-    nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["b"] } } }));
+    nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["b", "third"] } } }));
     const pkgDir = nodePath.join(profileDir, "node_modules", "b");
     nodeFs.mkdirSync(pkgDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(pkgDir, "package.json"), JSON.stringify({ name: "b", dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
+    writeActivePresetBundle(profileDir, "third", [
+      "- insert:",
+      "    - id: preset-third",
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      "      config:",
+      "        id: third",
+      "        plugins:",
+      "          - id: compaction-basic",
+      "            name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join("\n"));
     const patchFile = nodePath.join(pkgDir, "cordis.patch.yml");
     const read = (lines) => {
       nodeFs.writeFileSync(patchFile, presetWithForeign(lines));
@@ -88,6 +99,15 @@ tests["R14-01 UI：双引号 YAML 转义/十六进制/续行/换行折叠与未�
     t.eq(leadingTab.error, null, `\\t 转义合法：${leadingTab.error}`);
     t.eq(leadingTab.value, "\tall", "引号内前导 tab 必须保留，不能被 trim 成 all");
     t.eq(leadingTab.value === "all", false, "带空白引号值不得被误认为全选 all");
+    nodeFs.writeFileSync(patchFile, presetWithForeign(['foreignPresets: "all"']));
+    const allPlan = planForeignRows(root, "desktop");
+    t.eq(allPlan.planningError ?? null, null, `all 应能正常规划：${allPlan.planningError}`);
+    t.eq(allPlan.rows.some((row) => row.id === "preset-third"), true, "all 必须生成第三方 preset 覆盖行");
+    nodeFs.writeFileSync(patchFile, presetWithForeign(['foreignPresets: "\\tall"']));
+    const tabPlan = planForeignRows(root, "desktop");
+    t.eq(tabPlan.planningError ?? null, null, `带前导 tab 的 all 按普通 id 规划：${tabPlan.planningError}`);
+    t.eq(tabPlan.rows.length, 0, "\\tall 不得生成任何覆盖行（不得 trim 成全选）");
+    t.eq(tabPlan.unknown.includes("all"), true, "被当作普通 id all 并报告未知");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
@@ -363,13 +383,16 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
       t.eq(JSON.stringify(seqs), JSON.stringify([2, 6, 10, 11]), "恢复后用户 seq 完整且恰为 [2,6,10,11]");
       t.eq(new Set(seqs).size, seqs.length, `恢复后同一 seq 不得出现重复用户节点：${JSON.stringify(seqs)}`);
       t.eq(seqs.filter((s) => s === 2).length, 1, "delta 中 seq2 与回放/合并结果只保留一份");
+      const seq2User = Object.values(g2.nodes).find((n) => n.kind === "user" && n.seq === 2);
+      t.eq(seq2User?.text, "delta 里的旧历史", "唯一 seq2 用户节点的正文必须来自 delta 旧历史，而不是日志回放正文");
+      t.eq(seq2User?.text === "日志旧历史", false, "不得被日志中的同 seq 正文覆盖");
       t.eq(seqs.includes(11), true, "恢复后的当前事件正常落账");
       t.eq(g2.historyPending ?? 0, 0, "恢复后 historyPending 已清除");
       t.eq(st2?.rehydratePending, false, "恢复后运行态不再待补");
       t.eq(snapshotCalls, 0, "恢复后也不应回头调用宿主快照（第二次事件带探针）");
-      for (const timer of engine.flushTimers.values()) clearTimeout(timer);
     } finally {
       nodeFs.readFileSync = originalRead;
+      if (engine) for (const timer of engine.flushTimers.values()) clearTimeout(timer);
     }
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME;
@@ -382,9 +405,29 @@ tests["R14-09 CLI：apply-pending-preset 子命令经 npm bin 入口转发到真
   const root = tmpDir("gokifu-r14-cli-");
   try {
     const home = nodePath.join(root, "home");
-    const profileDir = nodePath.join(home, "profiles", "desktop");
+    const profileDir = nodePath.join(home, "profiles", "web");
     nodeFs.mkdirSync(profileDir, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["demo"] } } }));
+    const desktopDir = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(desktopDir, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(desktopDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["demo"] } } }));
+    const desktopPkg = writeActivePresetBundle(desktopDir, "demo", [
+      "- insert:",
+      "    - id: preset-demo",
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      "      config:",
+      "        id: demo",
+      "        plugins:",
+      "          - id: gokifu-compact",
+      "            name: 'dsh-gokifu-compact/engine'",
+      "            config:",
+      "              maxTokens: 8192",
+      "",
+    ].join("\n"));
+    const desktopLive = nodePath.join(desktopPkg, "cordis.patch.yml");
+    const desktopPendingText = nodeFs.readFileSync(desktopLive, "utf8").replace("maxTokens: 8192", "maxTokens: 2048");
+    writePendingWithMeta(desktopLive, desktopPendingText);
+    const desktopLiveBefore = nodeFs.readFileSync(desktopLive, "utf8");
     const pkgDir = writeActivePresetBundle(profileDir, "demo", [
       "- insert:",
       "    - id: preset-demo",
@@ -402,10 +445,13 @@ tests["R14-09 CLI：apply-pending-preset 子命令经 npm bin 入口转发到真
     const pendingText = nodeFs.readFileSync(live, "utf8").replace("maxTokens: 8192", "maxTokens: 2048");
     writePendingWithMeta(live, pendingText);
     const cli = nodePath.join(ROOT, "scripts", "cli.mjs");
-    const run = spawnSync(process.execPath, [cli, "apply-pending-preset", "--write", "--home", home, "--profile", "desktop"], { encoding: "utf8" });
+    const run = spawnSync(process.execPath, [cli, "apply-pending-preset", "--write", "--home", home, "--profile", "web"], { encoding: "utf8" });
     t.eq(run.status, 0, `CLI 子命令应转发并成功：${run.stdout}\n${run.stderr}`);
-    t.eq(nodeFs.readFileSync(live, "utf8"), pendingText, "pending 已应用到实时 preset");
-    t.eq(nodeFs.existsSync(`${live}.pending`), false, "应用后清理 pending");
+    t.eq(nodeFs.readFileSync(live, "utf8"), pendingText, "web 的 pending 已应用到 web 实时 preset");
+    t.eq(nodeFs.existsSync(`${live}.pending`), false, "web 应用后清理 pending");
+    t.eq(nodeFs.readFileSync(desktopLive, "utf8"), desktopLiveBefore, "desktop 实时 preset 不得被默认 profile 误改");
+    t.eq(nodeFs.readFileSync(`${desktopLive}.pending`, "utf8"), desktopPendingText, "desktop 的 pending 保持原样");
+    t.eq(nodeFs.existsSync(`${desktopLive}.pending.meta.json`), true, "desktop 的 pending 元数据保持原样");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

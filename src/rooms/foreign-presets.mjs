@@ -199,7 +199,7 @@ export function extractPresetBlocks(text) {
         break;
       }
     }
-    out.push({ id: parsed.id, indent, keyIndent: parsed.keyIndent, inserted: parentInsert, lines: blockLines, text: blockLines.join(LF) });
+    out.push({ id: parsed.id, indent, keyIndent: parsed.keyIndent, inserted: parentInsert, startLine: i, lines: blockLines, text: blockLines.join(LF) });
     i = j - 1;
   }
   return out;
@@ -457,6 +457,32 @@ function hasDirectDisabledTrue(blockText, idIndent = 0, keyIndent = idIndent + 2
 function directFieldNodes(lines, fieldIndent) {
   const scalars = createBlockScalarTracker();
   const nodes = new Map();
+  let incomplete = false;
+  /** 从起始引号（位于 line[i0]）跨行扫描到闭合引号；无法确认闭合/尾部垃圾返回 null。 */
+  const scanQuotedFieldEnd = (startLine, lineText, quoteIndex) => {
+    const quote = lineText[quoteIndex];
+    for (let lineIndex = startLine; lineIndex < lines.length; lineIndex += 1) {
+      const text = lineIndex === startLine ? lineText : lines[lineIndex];
+      if (lineIndex > startLine) {
+        const lead = trimStartLength(text);
+        if (text.trim() === "") continue;
+        if (lead <= fieldIndent) return null; // 仍未闭合就回到直接字段列：范围无法确定
+      }
+      let i = lineIndex === startLine ? quoteIndex + 1 : 0;
+      while (i < text.length) {
+        const ch = text[i];
+        if (quote === "'" && ch === "'" && text[i + 1] === "'") { i += 2; continue; }
+        if (quote === '"' && ch === "\\") { i += 2; continue; }
+        if (ch === quote) {
+          const tail = text.slice(i + 1);
+          if (!/^[ \t]*(?:#.*)?$/.test(tail)) return null;
+          return lineIndex + 1;
+        }
+        i += 1;
+      }
+    }
+    return null;
+  };
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
@@ -468,6 +494,7 @@ function directFieldNodes(lines, fieldIndent) {
     const entry = directMappingEntry(content);
     if (entry === null || entry.key === "id") continue;
     let end = i + 1;
+    const valueRest = entry.rest.replace(/^[ \t]+/, "");
     // 块标量/后续缩进行都属于这个直接字段节点；只替换完整节点，绝不截断正文。
     if (isBlockScalarHeader(content)) {
       while (end < lines.length) {
@@ -478,6 +505,16 @@ function directFieldNodes(lines, fieldIndent) {
       }
       // 尾部空行留给下一个字段，避免吞掉格式空行。
       while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+    } else if (valueRest.startsWith("'") || valueRest.startsWith('"')) {
+      // 多行带引号标量：完整字段范围包含所有续行；未闭合/尾部不合法时标为不完整。
+      const quoteIndex = lead + (content.length - entry.rest.length) + (entry.rest.length - valueRest.length);
+      const quotedEnd = scanQuotedFieldEnd(i, raw, quoteIndex);
+      if (quotedEnd === null) {
+        incomplete = true;
+        nodes.set(entry.key, { start: i, end: lines.length });
+        continue;
+      }
+      end = quotedEnd;
     } else if (
       (/^\s*[\[{|>&!*]/.test(entry.rest) || entry.rest.trim() === "" || entry.rest.trim().startsWith("#")) &&
       directMappingEntry(content.split(/:/)[0] + ":") !== null
@@ -493,7 +530,7 @@ function directFieldNodes(lines, fieldIndent) {
     }
     nodes.set(entry.key, { start: i, end });
   }
-  return nodes;
+  return { nodes, incomplete };
 }
 
 function mergePartialDirectFields(blockText, idIndent, updates, keyIndent = idIndent + 2) {
@@ -502,20 +539,22 @@ function mergePartialDirectFields(blockText, idIndent, updates, keyIndent = idIn
   for (const update of updates) {
     const ulines = splitLines(update.text);
     const updateFieldIndent = update.keyIndent ?? update.indent + 2;
-    const unodes = directFieldNodes(ulines, updateFieldIndent);
-    for (const [key, span] of unodes) {
+    const unodesResult = directFieldNodes(ulines, updateFieldIndent);
+    if (unodesResult.incomplete === true) return { text: blockText, incomplete: true };
+    for (const [key, span] of unodesResult.nodes) {
       const adjusted = [];
       for (let k = span.start; k < span.end; k += 1) {
         const raw = ulines[k];
         adjusted.push(raw === "" ? "" : " ".repeat(fieldIndent) + raw.slice(updateFieldIndent));
       }
-      const nodes = directFieldNodes(lines, fieldIndent);
-      const target = nodes.get(key);
+      const existingResult = directFieldNodes(lines, fieldIndent);
+      if (existingResult.incomplete === true) return { text: blockText, incomplete: true };
+      const target = existingResult.nodes.get(key);
       if (target !== undefined) lines.splice(target.start, target.end - target.start, ...adjusted);
       else lines.push(...adjusted);
     }
   }
-  return lines.join(LF);
+  return { text: lines.join(LF), incomplete: false };
 }
 
 export function buildOverrideRow(block) {
@@ -745,7 +784,12 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
     if (configReplaced || (finalState === "candidate" && finalDisabled)) {
       seen.source.shadowedByLater = true;
     } else if (finalState === "candidate" && partialUpdates.length > 0) {
-      seen.source.text = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates, seen.keyIndent);
+      const merged = mergePartialDirectFields(seen.source.text, seen.indent, partialUpdates, seen.keyIndent);
+      if (merged.incomplete) {
+        noteError(`无法确认 preset ${seen.id} 后续部分更新的多行引号字段范围，保留合并前基线`);
+      } else {
+        seen.source.text = merged.text;
+      }
     } else if (finalState === "native" && finalDisabled) {
       seen.source.shadowedByLater = true;
     }
@@ -770,8 +814,8 @@ export function scanForeignPresetSources(profileDir, options = {}) {
  */
 export function selectForeignPresets(spec, sources) {
   const list = (Array.isArray(sources) ? sources : []).filter((source) => source?.shadowedByLater !== true);
-  const raw = String(spec ?? "").trim();
-  if (raw === "") return { selected: [], unknown: [], ambiguous: [] };
+  const raw = String(spec ?? "");
+  if (raw.trim() === "") return { selected: [], unknown: [], ambiguous: [] };
   const byId = new Map();
   for (const source of list) {
     const group = byId.get(source.id);

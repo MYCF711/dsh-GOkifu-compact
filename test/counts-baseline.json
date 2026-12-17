@@ -1,5 +1,5 @@
 {
-  "total": 2387,
+  "total": 2393,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -45,6 +45,7 @@
     "coderabbit-r19-fixes.test.mjs": 2,
     "coderabbit-r2.test.mjs": 11,
     "coderabbit-r20-fixes.test.mjs": 6,
+    "coderabbit-r21-fixes.test.mjs": 6,
     "coderabbit-r3-fixes.test.mjs": 11,
     "coderabbit-r3.test.mjs": 8,
     "cold-graph-release.test.mjs": 14,
@@ -268,8 +269,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2771,
-  "passedAt": "2026-12-17T01:15:28.483Z",
+  "passed": 2777,
+  "passedAt": "2026-12-17T02:04:31.363Z",
   "skipped": 25,
   "failed": 6
 }

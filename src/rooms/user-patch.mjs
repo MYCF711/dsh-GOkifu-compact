@@ -328,8 +328,8 @@ export function profileExistsUnderHome(home, name) {
   }
   const profilePath = nodePath.join(home, "profiles", name);
   try {
-    nodeFs.statSync(profilePath);
-    return true;
+    // 普通文件/符号链接不算 profile 目录；只有目录才算存在。
+    return nodeFs.statSync(profilePath).isDirectory();
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
     // EACCES/ELOOP/EIO 等无法确认时必须抛错，让规划失败并保留旧覆盖，不能误判为孤儿 profile。
@@ -711,43 +711,46 @@ export function acquireHomePatchLock(homePatch) {
   if (!locked) return fail({ reason: "lock-timeout" });
   const writeVerifiedMarker = () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      let fd = null;
+      const tmpPath = `${verifiedPath}.tmp-${process.pid}-${attempt}-${Math.random().toString(36).slice(2)}`;
+      let published = false;
       try {
-        fd = nodeFs.openSync(verifiedPath, "wx");
-        ownVerified = true;
+        // 先在同目录临时文件写完整 token，再用 link 原子发布；绝不留下空 marker 把锁永久卡死。
         try {
-          nodeFs.writeFileSync(fd, claimToken, "utf8");
-          nodeFs.closeSync(fd);
+          nodeFs.writeFileSync(tmpPath, claimToken, { encoding: "utf8", mode: 0o600 });
+          nodeFs.linkSync(tmpPath, verifiedPath);
+          published = true;
         } catch (error) {
-          try { nodeFs.closeSync(fd); } catch { /* ignore */ }
-          try { nodeFs.unlinkSync(verifiedPath); } catch { /* ignore */ }
-          ownVerified = false;
-          return { ok: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
+          if (error?.code !== "EEXIST") {
+            return { ok: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
+          }
+          const existing = readLock(verifiedPath);
+          if (existing === claimToken) {
+            // 同一 holder 已写完整 marker：只读核验，不宣称自己拥有它。
+            return { ok: true };
+          }
+          // 空/损坏标记表示旧持有者可能刚创建尚未写完：绝不回收，避免两个 verify 同时通过。
+          const parsed = /^(\d+):(\d+):[A-Za-z0-9-]+$/.exec(String(existing ?? ""));
+          if (parsed === null) {
+            return { ok: false, reason: "lock-lost", detail: "verified 标记指向未知/未完成持有者，禁止回收" };
+          }
+          const ownerPid = Number(parsed[1]);
+          if (Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) {
+            return { ok: false, reason: "lock-lost", detail: "另一持有者已通过 verify，等待其提交并释放锁" };
+          }
+          // 仅当旧持有者进程确认已死：回收后重试一次原子发布。
+          try { nodeFs.unlinkSync(verifiedPath); } catch { /* 另一位回收者已清理 */ }
+          continue;
         }
+        ownVerified = true;
         // 写入后再核对一次：若窗口期内被他人回收/覆盖，自己并未真正通过验证。
         if (readLock(verifiedPath) !== claimToken) {
           ownVerified = false;
           return { ok: false, reason: "lock-lost", detail: "verified 标记在写入后已被其它持有者替换" };
         }
         return { ok: true };
-      } catch (error) {
-        if (error?.code !== "EEXIST") return { ok: false, reason: "lock-read-error", detail: String(error?.message ?? error) };
-        const existing = readLock(verifiedPath);
-        if (existing === claimToken) {
-          ownVerified = true;
-          return { ok: true };
-        }
-        // 空/损坏标记表示旧持有者可能刚创建尚未写完：绝不回收，避免两个 verify 同时通过。
-        const parsed = /^(\d+):(\d+):[A-Za-z0-9-]+$/.exec(String(existing ?? ""));
-        if (parsed === null) {
-          return { ok: false, reason: "lock-lost", detail: "verified 标记指向未知/未完成持有者，禁止回收" };
-        }
-        const ownerPid = Number(parsed[1]);
-        if (Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) {
-          return { ok: false, reason: "lock-lost", detail: "另一持有者已通过 verify，等待其提交并释放锁" };
-        }
-        // 仅当旧持有者进程确认已死：回收后重试一次独占创建。
-        try { nodeFs.unlinkSync(verifiedPath); } catch { /* 另一位回收者已清理 */ }
+      } finally {
+        try { nodeFs.unlinkSync(tmpPath); } catch { /* tmp 清理失败不影响已发布 marker */ }
+        if (published) { /* marker 已原子发布 */ }
       }
     }
     return { ok: false, reason: "lock-lost", detail: "无法登记 verified 标记" };

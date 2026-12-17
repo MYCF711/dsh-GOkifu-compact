@@ -600,18 +600,11 @@ export function normalizeHistoryHandoffs(raw) {
     if (callId !== null) {
       item.callId = callId;
       if (typeof entry.name === "string" && entry.name.trim() !== "") item.name = entry.name.trim().slice(0, 120);
-      if (entry.args !== undefined) {
-        try {
-          const argsText = JSON.stringify(entry.args);
-          if (typeof argsText === "string" && argsText.length <= 4000) item.args = JSON.parse(argsText);
-        } catch {
-          /* 丢弃不可序列化参数，保留调用名回退 */
-        }
-      }
+      // 只保留结算/弱读判定所需的非敏感布尔形态，绝不把完整工具实参复制到棋谱文件。
+      if (typeof entry.readShaped === "boolean") item.readShaped = entry.readShaped;
     }
     out.push(item);
     seen.add(key);
-    if (out.length >= 100) break;
   }
   return out;
 }

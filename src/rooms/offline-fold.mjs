@@ -64,6 +64,7 @@ export const STOPPED_REASONS = Object.freeze({
   "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
   "delta-unreadable": "持久化 delta 暂不可读（先恢复到基线合并，不拿不完整图继续写盘）",
   "incomplete-graph": "图仍标记历史不完整（等待完整历史补回，禁止用截断图提交折痕）",
+  "history-pending": "图仍有待补历史（等待补回完整历史，禁止用待补图提交折痕）",
   "live-log": "日志刚更新仍在写入（活日志跳过，等下一轮）",
   "unsupported-zstd": "当前 Node 不支持 zstd 解压（无法读取会话日志）",
   "active-generation-changed": "等待模型期间会话恢复并完成折叠（活动代次已变，拒绝旧结果）",
@@ -295,37 +296,47 @@ export function readDefaultModel(home, profile = "") {
     const trimmed = line.trim();
     const lead = (/^[ \t]*/.exec(line) ?? [""])[0].length;
     const idValueRe = /^id\s*:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/;
-    // 根序列项 `-` 独占一行、`id: agent-default-model` 写在下一行（与 config 同级）也要识别。
-    if (rootIndent !== null && lead === rootIndent && /^-\s*(?:#.*)?$/.test(trimmed)) {
-      pendingSplitItem = true;
-      continue;
+    if (inBlock) {
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块；
+      // 独占一行的 `-` 或 `- id: other` 都必须先结束，不能绕过同级检查。
+      if (lead <= blockIndent) {
+        inBlock = false;
+        configIndent = null;
+        fieldIndent = null;
+        itemIndent = null;
+      }
     }
-    let targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
-    let startedFromSplit = null;
-    if (pendingSplitItem) {
-      pendingSplitItem = false;
-      if (rootIndent !== null && lead > rootIndent && idValueRe.test(trimmed)) {
-        targetRow = true;
-        startedFromSplit = lead;
-      } else if (trimmed === "" || trimmed.startsWith("#")) {
+    if (!inBlock) {
+      // 根序列项 `-` 独占一行、`id: agent-default-model` 写在下一行（与 config 同级）也要识别。
+      if (rootIndent !== null && lead === rootIndent && /^-\s*(?:#.*)?$/.test(trimmed)) {
         pendingSplitItem = true;
         continue;
       }
-    }
-    if (targetRow) {
-      inBlock = true;
-      blockIndent = startedFromSplit !== null ? rootIndent : lead;
-      itemIndent = startedFromSplit;
-      configIndent = null;
-      fieldIndent = null;
-      provider = null;
-      model = null;
+      let targetRow = rootIndent !== null && lead === rootIndent && /^-\s*id:\s*(?:agent-default-model|['"]agent-default-model['"])\s*(?:#.*)?$/.test(trimmed);
+      let startedFromSplit = null;
+      if (pendingSplitItem) {
+        pendingSplitItem = false;
+        if (rootIndent !== null && lead > rootIndent && idValueRe.test(trimmed)) {
+          targetRow = true;
+          startedFromSplit = lead;
+        } else if (trimmed === "" || trimmed.startsWith("#")) {
+          pendingSplitItem = true;
+          continue;
+        }
+      }
+      if (targetRow) {
+        inBlock = true;
+        blockIndent = startedFromSplit !== null ? rootIndent : lead;
+        itemIndent = startedFromSplit;
+        configIndent = null;
+        fieldIndent = null;
+        provider = null;
+        model = null;
+      }
       continue;
     }
-    if (!inBlock) continue;
     if (trimmed === "" || trimmed.startsWith("#")) continue;
-    // 同级（含整体缩进两空格的顶层列表）的下一个列表项/配置项结束当前块。
-    if (lead <= blockIndent) break;
     if (configIndent !== null) {
       if (lead <= configIndent) {
         // 回到 item 映射层：继续按 item 级键解析，可能还有另一个 config 或无关同级键。

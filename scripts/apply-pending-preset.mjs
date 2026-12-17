@@ -179,11 +179,15 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
                 conflicts += 1;
                 process.exitCode = 1;
               } else {
-                try {
-                  nodeFs.rmSync(pendingPath, { force: true });
-                  nodeFs.rmSync(`${pendingPath}${PENDING_META_SUFFIX}`, { force: true });
-                } catch {
-                  /* 清理失败不改变“已应用”的结论，下次仍会识别为无需应用 */
+                for (const cleanupPath of [pendingPath, `${pendingPath}${PENDING_META_SUFFIX}`]) {
+                  try {
+                    nodeFs.rmSync(cleanupPath, { force: true });
+                  } catch (cleanupError) {
+                    // 实时文件已应用的事实不变，但残留暂存必须报告并让写入模式返回非零。
+                    console.error(`  ! 暂存已应用，但无法清理 ${cleanupPath}：${String(cleanupError?.message ?? cleanupError)}`);
+                    conflicts += 1;
+                    process.exitCode = 1;
+                  }
                 }
               }
             }

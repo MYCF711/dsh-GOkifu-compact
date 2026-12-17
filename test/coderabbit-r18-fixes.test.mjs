@@ -80,8 +80,19 @@ tests["R18-02 foreign：块标量正文里的锚点/别名文本不参与真实�
     "    use: *defined-earlier-outside",
   ].join("\n");
   t.eq(hasExternalAnchorReference(external), true, "引用块外锚点必须识别");
-  const profileText = `${external}\n  name: '@deepseek-ai/dsh-agent-preset'\n`;
-  t.eq(presetRowsNeedingHomeLayer(profileText).length, 0, "含外部锚点的块不得被用户层自愈复制到 home");
+  const replaceable = [
+    "- id: preset-anchor-demo",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  t.eq(presetRowsNeedingHomeLayer(replaceable).length, 1, "去掉外部引用时可替换成员会生成一条 home 覆盖（对照组）");
+  const replaceableWithExternal = replaceable.replace("  config:\n", "  config:\n    use: *defined-earlier-outside\n");
+  t.eq(hasExternalAnchorReference(replaceableWithExternal), true, "对照夹具确实引用块外锚点");
+  t.eq(presetRowsNeedingHomeLayer(replaceableWithExternal).length, 0, "外部锚点是拒绝复制的唯一原因：有引用时生成零条");
 };
 
 tests["R18-03 preset-format：引号 config/id、多行引号 name、CRLF+分隔空行保留"] = (t) => {
@@ -187,12 +198,26 @@ tests["R18-05 ui：多 preset 暂存发布失败时整批回滚，保留上一�
 
     const originalRename = nodeFs.renameSync;
     let failed = false;
+    let firstMetaTarget = null;
+    let otherFullyPublishedBeforeFailure = false;
     nodeFs.renameSync = function injectSecondMetaFailure(from, to) {
-      if (!failed && String(to) === `${files[1]}.pending.meta.json`) {
-        failed = true;
-        const error = new Error("injected second meta rename");
-        error.code = "EIO";
-        throw error;
+      const target = String(to);
+      if (target.endsWith(".pending.meta.json")) {
+        if (firstMetaTarget === null) {
+          const result = originalRename.call(this, from, to);
+          firstMetaTarget = target;
+          return result;
+        }
+        if (!failed) {
+          failed = true;
+          const otherIndex = files.findIndex((f) => f !== target.slice(0, -".pending.meta.json".length));
+          otherFullyPublishedBeforeFailure = otherIndex >= 0
+            && nodeFs.readFileSync(`${files[otherIndex]}.pending`, "utf8") !== oldPending[otherIndex]
+            && nodeFs.readFileSync(`${files[otherIndex]}.pending.meta.json`, "utf8") !== oldMeta[otherIndex];
+          const error = new Error("injected second meta rename");
+          error.code = "EIO";
+          throw error;
+        }
       }
       return originalRename.call(this, from, to);
     };
@@ -201,6 +226,7 @@ tests["R18-05 ui：多 preset 暂存发布失败时整批回滚，保留上一�
     nodeFs.renameSync = originalRename;
     t.ok(err !== null, "任一副本发布失败时保存报错");
     t.eq(failed, true, "故障注入真实命中第二个 meta");
+    t.eq(otherFullyPublishedBeforeFailure, true, "注入失败前第一个目标的正文与 meta 都已更新到新版本");
     for (let i = 0; i < files.length; i += 1) {
       t.eq(nodeFs.readFileSync(`${files[i]}.pending`, "utf8"), oldPending[i], `文件 ${i} 上一代暂存正文完整保留`);
       t.eq(nodeFs.readFileSync(`${files[i]}.pending.meta.json`, "utf8"), oldMeta[i], `文件 ${i} 上一代 meta 摘要完整保留`);
