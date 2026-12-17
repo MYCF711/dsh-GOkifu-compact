@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C740 | CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固 |
 | C739 | CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日… |
 | C738 | CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固 |
 | C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
@@ -667,6 +668,16 @@
 # 更新记录
 
 ## 未发布
+
+### C740 · CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固
+
+逐项处理 fork PR #2 第二十五轮全量审查（review `6386025930`）：
+
+- **并发与暂存**：配置/暂存写入获取 home patch 锁后先校验锁持有者；`state` 动作采用配置扫描与版本重读一致性循环，持续变化返回 409 `state-unstable`；旧布局 live 缺失但存在 `.pending` 时预设发现纳入暂存条目。
+- **YAML/补丁解析**：`yaml-block-scalar` 补齐双引号合法转义并在 flow 起点才累计深度，非空内联 flow 标 `keyUncertain` 避免误判遮蔽；`preset-format` 支持 `engineBlockPresence`、首行 `- config:`、空 config 插入与成员字段任意顺序；`user-patch` 导出真实直接字段解析，跨 profile 检查符号链接与活动 bundle 补丁，锁 acquisition 仅阻挡格式合法的存活非本人持有者。
+- **离线补账与回放**：离线日志尾部按实际最大 `seq` 判定覆盖并保留 `unverified` 欠账区间；closeout 记录实际可折数；引擎回放不再把有效边起点归零，孤立工具结果排除首条记录前坏帧；`fold-quality` 保护文件坐标与嵌套 URI；zstd 记录标准坏帧数与首记录前坏帧标记。
+- **持久化与安全**：`kifu-persist` 将恢复前置条件重试到写盘前，修复失败保留原文件/脏状态，delta 前缀先备份再原子写回；`archive-fold` 修正图 JSON 写回；离线补折 preset 每次缓存命中与派发前均重新核对组合，失效 fail-closed。
+- **验证器与测试**：`verify-install` 支持比较运算符后空白，并用 `versionSuccessor` 规范化半开区间做并集覆盖；更新测试契约为整行/逐行/CPU 时间断言并补充 `coderabbit-r25-fixes` 回归；全量测试 **2782 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C739 · CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日志解析加固
 

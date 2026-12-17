@@ -318,7 +318,8 @@ export function specifiersOf(text) {
   // token 级空白/注释：单个外层量词覆盖三类片段，避免相邻 ws 量词在长行上回溯 O(n²)。
   const ws = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
   const named = String.raw`\{[^};]*\}`;
-  const namespace = String.raw`\*${ws}(?:as${ws}${ident})?`;
+  const moduleExportName = String.raw`(?:${ident}|[\x22\x27](?:[^\x22\x27\x0d\x0a\x5c]|\x5c.)*[\x22\x27])`;
+  const namespace = String.raw`\*${ws}(?:as${ws}${moduleExportName})?`;
   const clause = String.raw`(?:${ident}${ws},${ws}${named}|${named}|${ident}${ws},${ws}${namespace}|${namespace}|${ident})`;
   const fromRe = new RegExp(
     String.raw`(?:^|\n)(?:\uFEFF)?[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,

@@ -229,7 +229,7 @@ export function findCompactionPluginMembers(inputLines) {
       if (ch !== "\\") { out += ch; continue; }
       const esc = raw[i + 1];
       if (esc === undefined) return null;
-      const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\" };
+      const simple = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u00a0", _: "\u00a0", L: "\u2028", P: "\u2029" };
       if (Object.prototype.hasOwnProperty.call(simple, esc)) { out += simple[esc]; i += 1; continue; }
       const width = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
       const hex = width > 0 ? raw.slice(i + 2, i + 2 + width) : "";
@@ -345,7 +345,13 @@ export function findCompactionPluginMembers(inputLines) {
         if (field.key === "name" && nameIndex === null) nameIndex = field.index;
         if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
         if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
-        if (field.key === "config" && /^\s*(?:[!&]\S+(?:\s+|$))*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
+        if (field.key === "config") {
+          if (/^\s*(?:[!&]\S+(?:\s+|$))*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
+          else if (isGroup && /^\s*[\[{]/.test(field.rest)) {
+            const trimmedFlow = field.rest.trim().replace(/\s+#.*$/, "").trim();
+            if (trimmedFlow !== "[]" && trimmedFlow !== "{}") keyUncertain = true;
+          }
+        }
       }
       if (idField !== null) {
         members.push({ startIndex: i, idIndex: idField.index, nameIndex, fieldIndent: memberFieldIndent, id: scalarValue(idField.rest) });
@@ -394,7 +400,12 @@ export function findCompactionPluginMembers(inputLines) {
       if (configChildIndent === null) configChildIndent = lead;
       if (lead !== configChildIndent) continue;
       if (entry.key === "plugins") {
-        if (/^\s*[\[{]/.test(entry.rest)) { pluginsIndex = -1; break; }
+        if (/^\s*[\[{]/.test(entry.rest)) {
+          const trimmedFlow = entry.rest.trim().replace(/\s+#.*$/, "").trim();
+          if (trimmedFlow !== "[]" && trimmedFlow !== "{}") keyUncertain = true;
+          pluginsIndex = -1;
+          break;
+        }
         pluginsIndex = i;
         break;
       }
@@ -477,7 +488,7 @@ export function hasExternalAnchorReference(blockText) {
       }
       if (ch === "#" && (i === 0 || /\s/.test(clean[i - 1]))) break;
       if (ch === " " || ch === "\t" || ch === "\r") continue;
-      if (ch === "[" || ch === "{") {
+      if ((ch === "[" || ch === "{") && nodeStart) {
         flowDepth += 1;
         nodeStart = true;
         atLineStart = false;

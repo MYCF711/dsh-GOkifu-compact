@@ -154,11 +154,15 @@ tests["文档数字 14：research 快照同步完整 skipped/failed，不只同�
     const json = JSON.parse(nodeFs.readFileSync(baselineFile, "utf8"));
     json.skipped = 7;
     json.failed = 3;
+    json.passedAt = "2031-02-03T04:05:06.000Z";
     nodeFs.writeFileSync(baselineFile, JSON.stringify(json, null, 2), "utf8");
     const w = run(["--write", `--root=${dir}`]);
     t.eq(w.status, 0, `--write 必须成功：${String(w.stdout ?? "")}${String(w.stderr ?? "")}`);
     const doc = nodeFs.readFileSync(nodePath.join(dir, "docs", "research", "00-蒸馏-对本插件的可执行结论.md"), "utf8");
+    const progress = nodeFs.readFileSync(nodePath.join(dir, "docs", "knowledge", "进度.md"), "utf8");
     t.includes(doc, `${json.passed} passed / 7 skipped / 3 failed`, "完整结果三项与时间说明必须跟基线一致");
+    t.includes(doc, "2031-02-03", "research 快照必须使用基线新日期");
+    t.includes(progress, "2031-02-03", "进度页当前快照也必须使用基线新日期");
   } finally {
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }

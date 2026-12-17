@@ -626,8 +626,14 @@ function mergePartialDirectFields(blockText, idIndent, updates, keyIndent = idIn
       const existingResult = directFieldNodes(lines, fieldIndent);
       if (existingResult.incomplete === true) return { text: blockText, incomplete: true };
       const target = existingResult.nodes.get(key);
-      if (target !== undefined) lines.splice(target.start, target.end - target.start, ...adjusted);
-      else lines.push(...adjusted);
+      if (target !== undefined) {
+        const dashMatch = target.start === 0 ? /^([ \t]*)-[ \t]+/.exec(lines[target.start] ?? "") : null;
+        if (dashMatch !== null) {
+          // 首个字段带序列短横时保留条目边界（替换后的首行不能退化成映射缩进）。
+          adjusted[0] = `${dashMatch[1]}- ${adjusted[0].slice(fieldIndent)}`;
+        }
+        lines.splice(target.start, target.end - target.start, ...adjusted);
+      } else lines.push(...adjusted);
     }
   }
   return { text: lines.join(LF), incomplete: false };
@@ -637,7 +643,14 @@ export function buildOverrideRow(block) {
   if (block === undefined || block === null) return null;
   if (!hasNativeCompaction(block.text) || hasEngineCompaction(block.text)) return null;
   if (hasExternalAnchorReference(block.text)) return null;
-  const dedented = dedentLines(block.text, block.indent);
+  let blockIndent = Number.isInteger(block.indent) ? block.indent : null;
+  if (blockIndent === null) {
+    const leads = splitLines(block.text).filter((line) => line.trim() !== "").map((line) => trimStartLength(line));
+    blockIndent = leads.length > 0 ? Math.min(...leads) : 0;
+  }
+  const dedented = dedentLines(block.text, blockIndent);
+  const firstContent = dedented.split(/\r?\n/).find((line) => line.trim() !== "" && !line.trim().startsWith("#")) ?? "";
+  if (!/^-[ \t]*(?:#.*)?$/.test(firstContent) && !/^-[ \t]+/.test(firstContent)) return null;
   const swapped = swapCompaction(dedented);
   if (swapped === null) return null;
   return { id: block.id, text: swapped };

@@ -61,7 +61,7 @@ import { fileURLToPath } from "node:url";
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
 import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
-import { parseEngineBlock, patchEngineBlockConfigRaw, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
+import { parseEngineBlock, engineBlockPresence, patchEngineBlockConfigRaw, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
 //   `engine.mjs` 一直正确 import，这里漏了 ⇒ dryRun 的 backfill 路径会 ReferenceError。
 //   此前没被测出来，是因为守卫写的是 `t.includes(src, "closeoutTimeoutAdvice(")`（字符串匹配），
@@ -93,7 +93,7 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { acquireHomePatchLock, healHomePatch, planHomePatch, isTestRuntime, otherProfilesDefiningPresetUnderHome, profileExistsUnderHome } from "./rooms/user-patch.mjs";
+import { acquireHomePatchLock, healHomePatch, planHomePatch, isTestRuntime, otherProfilesDefiningPresetUnderHome, profileExistsUnderHome, splitTopLevelBlocks, inspectPresetEntryFields } from "./rooms/user-patch.mjs";
 import { findCompactionPluginMembers } from "./rooms/yaml-block-scalar.mjs";
 import {
   scanForeignPresetSourcesDetailed,
@@ -299,8 +299,13 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
         continue;
       }
       const text = state.text;
-      if (text === null) continue;
-      if (includeAllActivePatches || text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) { const item = { name: entry.name, file, text, pendingState: state.pendingState }; out.push(item); pushOrdered(item); }
+      const pendingOnly = text === null && state.pendingState && state.pendingState.state !== "none";
+      if (text === null && !pendingOnly) continue;
+      if (pendingOnly || includeAllActivePatches || text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) {
+        const item = { name: entry.name, file, text, pendingState: state.pendingState };
+        out.push(item);
+        pushOrdered(item);
+      }
     }
   } catch (error) {
     if (error?.code !== "ENOENT") errors.push(`无法读取 ${root}：${String(error?.message ?? error)}`);
@@ -1712,6 +1717,8 @@ export function saveConfig(patch, options = {}) {
   const lock = acquireHomePatchLock(nodePath.join(home, "cordis.patch.yml"));
   if (!lock.ok) throw new Error(`无法获取 home patch 锁（${lock.reason}${lock.detail ? `：${lock.detail}` : ""}）；未保存配置`);
   try {
+    const lease = typeof lock.verify === "function" ? lock.verify() : { ok: true };
+    if (!lease.ok) throw new Error(`home patch 锁校验失败（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；未保存配置`);
     return saveConfigUnlocked(patch, options);
   } finally {
     lock.release?.();
@@ -1820,7 +1827,13 @@ function saveConfigUnlocked(patch, options = {}) {
       }
     }
     const parsed = parseEngineBlock(editText);
-    if (parsed === null) continue;
+    if (parsed === null) {
+      const presence = engineBlockPresence(editText);
+      if (presence.status === "uncertain") {
+        throw new Error(`无法确认 ${preset.file} 的引擎块结构（${presence.reason ?? "存在无法解码的结构键"}）；已中止整批保存，未发布任何暂存`);
+      }
+      continue;
+    }
     if (parsed.configError) {
       throw new Error(`无法安全解析 ${preset.file} 的引擎配置块（${parsed.configError}）；拒绝暂存以免丢失其它字段`);
     }
@@ -2364,27 +2377,30 @@ function presetEngineMemberEntries(presetLines, offset = 0) {
 /** 仅按结构位置找出真实顶层引擎条目或 preset 直接引擎成员的条目范围，示例对象不算。 */
 function structuralForeignPresetEntries(text, lines, skip) {
   const entries = new Map();
-  const leadOf = (line) => (/^[ \t]*/.exec(String(line ?? "")) ?? [""])[0].length;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (skip[i]) continue;
-    const line = lines[i];
-    if (line.trim() === "" || line.trim().startsWith("#")) continue;
-    const seq = /^([ \t]*)-[ \t]+/.exec(line);
-    if (seq === null || seq[1].length !== 0) continue;
-    if (sequenceIdValueAtLine(line) !== "gokifu-compact") continue;
-    const fieldIndent = (/^[ \t]*-[ \t]*/.exec(line) ?? ["- "])[0].length;
-    let end = lines.length;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (skip[j]) continue;
-      const next = lines[j];
-      if (next.trim() === "" || next.trim().startsWith("#")) continue;
-      if (leadOf(next) <= 0) { end = j; break; }
-    }
-    entries.set(i, { startIndex: i, idIndex: i, seqIndent: 0, fieldIndent, endIndex: end });
-  }
   const source = String(text ?? "").replace(/\r\n/g, "\n");
+  // 顶层条目先按真实条目边界切块，再从直接字段读取 id：支持独占短横、name 在 id 前，排除嵌套示例。
+  for (const block of splitTopLevelBlocks(source).blocks) {
+    if (block.start >= lines.length) continue;
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id === "gokifu-compact") {
+      const idField = parsed.fields.find((field) => field.key === "id");
+      if (idField === undefined) continue;
+      entries.set(block.start + idField.lineIndex, {
+        startIndex: block.start,
+        idIndex: block.start + idField.lineIndex,
+        seqIndent: 0,
+        fieldIndent: parsed.keyIndent ?? 0,
+        endIndex: Math.min(lines.length, block.end + 1),
+      });
+      continue;
+    }
+    if (parsed.id === null || !parsed.id.startsWith("preset-")) continue;
+    const blockEntries = presetEngineMemberEntries(block.lines, block.start);
+    if (blockEntries.uncertain === true) Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    for (const [idIndex, entry] of blockEntries) entries.set(idIndex, entry);
+  }
   for (const block of extractPresetBlocks(source)) {
-    // 用提取器返回的真实起始行号，绝不在全文里按首行文本重定位（块标量里出现同样示例时会错位）。
+    if (block.indent === 0) continue; // 顶层条目已由 splitTopLevelBlocks 按真实条目边界处理
     const blockStart = Number.isInteger(block.startLine) ? block.startLine : -1;
     if (blockStart < 0 || blockStart >= lines.length) continue;
     const blockEntries = presetEngineMemberEntries(block.lines, blockStart);
@@ -2394,10 +2410,6 @@ function structuralForeignPresetEntries(text, lines, skip) {
     }
   }
   return entries;
-}
-
-function structuralForeignPresetStarts(text, lines, skip) {
-  return new Set(structuralForeignPresetEntries(text, lines, skip).keys());
 }
 
 /** 兼容只给行号集合的内部调用：把行号解析为最小条目范围（无成员结构时）。 */
@@ -2657,37 +2669,40 @@ function collectForeignPresetDeclarations(text) {
   const source = String(text ?? "").replace(/\r\n/g, "\n");
   const lines = source.split("\n");
   const declarations = [];
-  const tracker = createBlockScalarTracker();
-  const skip = lines.map((line) => tracker.skipLine(line));
-  // ① 顶层直接引擎条目（`- id: gokifu-compact`，用户层/插件 bundle 常见）。
-  const directRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (skip[i]) continue;
-    const line = lines[i];
-    if ((/^[ \t]*/.exec(line)?.[0] ?? "").length !== 0) continue;
-    const m = directRe.exec(line);
-    if (m === null) continue;
-    let end = lines.length;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (skip[j]) continue;
-      if (lines[j].trim() === "") continue;
-      if (/^-[ \t]/.test(lines[j]) || lines[j] === "-") { end = j; break; }
+  const topBlocks = splitTopLevelBlocks(source).blocks;
+  // ① 顶层直接引擎条目（`- id: gokifu-compact` / 独占短横 / name 在 id 前）。
+  for (const block of topBlocks) {
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id !== "gokifu-compact") continue;
+    const blockText = block.lines.join("\n");
+    const hit = matchForeignPresetsSpecDetailed(blockText);
+    if (hit.found) declarations.push({ index: block.start, key: "gokifu-compact", hit });
+    else if (parsed.fields.some((field) => field.key === "config")) {
+      declarations.push({ index: block.start, key: "gokifu-compact", reset: true });
     }
-    const blockText = lines.slice(i, end).join("\n");
-    const hit = matchForeignPresetsSpecDetailed(blockText, { allowedIdStarts: new Set([0]) });
-    if (hit.found) declarations.push({ index: i, key: "gokifu-compact", hit });
-    else if (hasDirectConfigField(blockText, 0, m[1].length + m[2].length)) declarations.push({ index: i, key: "gokifu-compact", reset: true });
   }
-  // ② 顶层/顶层 insert 的 preset-* 块：块里引擎成员的 foreignPresets，或后置 config 整块替换。
+  // ② 顶层 preset-* 块（同样按真实顶层条目边界定位）。
+  for (const block of topBlocks) {
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id === null || !parsed.id.startsWith("preset-")) continue;
+    const blockText = block.lines.join("\n");
+    const allowedEntries = presetEngineMemberEntries(block.lines, 0);
+    const hit = matchForeignPresetsSpecDetailed(blockText, { allowedEntries });
+    if (hit.found) {
+      declarations.push({ index: block.start, key: parsed.id, hit });
+    } else if (parsed.fields.some((field) => field.key === "config")) {
+      declarations.push({ index: block.start, key: parsed.id, reset: true });
+    }
+  }
+  // ③ 顶层 insert 直接子项（缩进 > 0）。
   for (const block of extractPresetBlocks(source)) {
+    if (block.indent === 0) continue;
     const index = Number.isInteger(block.startLine) ? block.startLine : lines.length;
     const allowedEntries = presetEngineMemberEntries(block.lines, 0);
     const hit = matchForeignPresetsSpecDetailed(block.text, { allowedEntries });
     if (hit.found) {
       declarations.push({ index, key: block.id, hit });
     } else if (block.inserted === true || hasDirectConfigField(block.text, block.indent, block.keyIndent)) {
-      // 宿主同 ID 覆盖契约：带 config 的覆盖/重新 insert 整块替换配置；若后置声明不含
-      // foreignPresets 键，先前声明的值不会沿用（重置为关闭）。仅 disabled/name 等部分更新才保留。
       declarations.push({ index, key: block.id, reset: true });
     }
   }
@@ -2850,7 +2865,15 @@ export function planForeignRows(home, profile = "desktop", options = {}) {
   const rows = [];
   const skipped = [...built.skipped];
   for (const row of built.rows) {
-    const others = otherProfilesDefiningPresetUnderHome(home, profile, row.id);
+    let others;
+    try {
+      others = otherProfilesDefiningPresetUnderHome(home, profile, row.id);
+    } catch (error) {
+      return {
+        ...closedWithSpec,
+        planningError: `无法确认其它 profile 是否加载了同名预设（${String(error?.message ?? error)}）；保留已有覆盖不变`,
+      };
+    }
     if (others.length > 0) {
       skipped.push({ id: row.id, reason: `其它 profile 定义了同名预设（${others.join(", ")}），不生成跨 profile 覆盖` });
       continue;
@@ -3076,9 +3099,42 @@ function applyInner(ctx) {
         }
         if (action === "state") {
           const home = resolveHome();
-          const presetScan = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
-          const allPresets = presetScan.files;
-          const presets = allPresets.filter((p) => p.text.includes(ENTRY_ID));
+          // 配置与 pendingRecoveryVersion 必须来自同一份文件快照：先读配置，再独立重读版本；
+          // 若两者之间发生变更则重新扫描，避免把新令牌配旧配置交给浏览器后被误用来覆盖新暂存。
+          let presetScan = null;
+          let allPresets = null;
+          let presets = null;
+          let pendingRecoveryVersion = "";
+          let stateStable = false;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            const scanned = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
+            const scannedFiles = scanned.files;
+            const scannedPresets = scannedFiles.filter((p) => p.text.includes(ENTRY_ID));
+            const scanVersion = pendingRecoveryVersionForFiles(scannedPresets.map((preset) => preset.file));
+            const confirmed = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
+            const confirmedFiles = confirmed.files;
+            const confirmedPresets = confirmedFiles.filter((p) => p.text.includes(ENTRY_ID));
+            const confirmedVersion = pendingRecoveryVersionForFiles(confirmedPresets.map((preset) => preset.file));
+            if (confirmedVersion === scanVersion) {
+              presetScan = confirmed;
+              allPresets = confirmedFiles;
+              presets = confirmedPresets;
+              pendingRecoveryVersion = confirmedVersion;
+              stateStable = true;
+              break;
+            }
+            presetScan = confirmed;
+            allPresets = confirmedFiles;
+            presets = confirmedPresets;
+            pendingRecoveryVersion = confirmedVersion;
+          }
+          if (!stateStable) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: "state-unstable",
+              error: "预设文件在读取过程中持续变化，无法取得配置与暂存版本的一致快照；请稍后重试",
+            });
+          }
           const parsed = presets.length > 0 ? parseEngineBlock(presets[0].text) : null;
           const presetConfigRaw = parsed?.config ?? {};
           const foreignInfo = readForeignPresetsSpecInfo(home, profileName, { presetScan });
@@ -3129,7 +3185,7 @@ function applyInner(ctx) {
             // ★ W-D：带出实际用的 profile，排障时一眼看出读的是哪个（不传 = desktop，旧行为不变）。
             profile: profileName,
             platform: process.platform,
-            pendingRecoveryVersion: pendingRecoveryVersionForFiles(presets.map((preset) => preset.file)),
+            pendingRecoveryVersion,
             version: readVersion(),
             // ★ U5：**只读缓存**（不发网络）。没有缓存/已过期 ⇒ null，页面自己决定要不要补一次检查。
             //   这样首屏的耗时与 registry 完全无关。

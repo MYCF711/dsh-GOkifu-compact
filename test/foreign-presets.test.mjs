@@ -117,9 +117,12 @@ tests["F3 只换 compaction 的两行，其它一个字节不动（!!js 表达�
 };
 
 tests["F4 已经是引擎的块不重复接管；没有原生压缩的块整条跳过"] = (t) => {
-  const already = OPS_PATCH.replace("- id: compaction-basic", "- id: gokifu-compact")
-    .replace("name: '@deepseek-ai/dsh-compaction-basic'", "name: 'dsh-gokifu-compact/engine'");
-  t.eq(buildOverrideRow(extractPresetBlocks(already)[0]), null, "已经是引擎 ⇒ null（幂等）");
+  const engineMember = ["              - id: gokifu-compact", "                name: 'dsh-gokifu-compact/engine'"].join("\n");
+  const already = OPS_PATCH.replace("              - id: command-compact", `${engineMember}\n              - id: command-compact`);
+  const alreadyBlock = extractPresetBlocks(already)[0];
+  t.eq(hasNativeCompaction(alreadyBlock.text), true, "夹具保留真实原生 compaction-basic 成员");
+  t.eq(hasEngineCompaction(alreadyBlock.text), true, "夹具同时包含真实 gokifu-compact 引擎成员");
+  t.eq(buildOverrideRow(alreadyBlock), null, "已经是引擎 ⇒ null（幂等）");
 
   const noCompaction = ["- id: preset-plain", "  config:", "    id: plain", "    plugins:", "      - id: persona", ""].join("\n");
   t.eq(hasNativeCompaction(noCompaction), false, "没有 compaction-basic");
@@ -1041,9 +1044,12 @@ tests["F24 bundle preset 读取失败保留旧覆盖；退出规划只读实时�
       encoding: "utf8",
     });
     t.eq(child.status, 0, `退出钩子应正常退出：${child.stderr ?? ""}`);
-    const homeText = nodeFs.existsSync(homePatchFile) ? nodeFs.readFileSync(homePatchFile, "utf8") : "";
+    t.eq(nodeFs.existsSync(homePatchFile), true, "退出后 home patch 文件必须存在（不能把缺失当空串）");
+    const homeText = nodeFs.readFileSync(homePatchFile, "utf8");
+    t.eq(homeText.trim(), "[]", "清掉旧覆盖后保留合法顶层空数组，而不是删除/重建文件");
     t.eq(homeText.includes("dsh-gokifu-compact/engine"), false, "退出规划不得用 .pending 的 all 重新生成引擎覆盖");
     t.eq(homeText.includes("preset-ops-ptc"), false, "实时关闭时子进程必须清除同 profile 的旧第三方覆盖");
+    t.eq(nodeFs.existsSync(`${homePatchFile}.pending`), false, "不得借助 .pending 重建 home patch");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

@@ -152,9 +152,11 @@ export function scanZstdFrames(buf) {
 function iterateRecoveredZstdFrames(b, onFrame) {
   let cursor = 0;
   while (cursor < b.length) {
+    let detectedStandardEnd = -1;
     if (isFrameMagicAt(b, cursor)) {
       const end = zstdFrameEnd(b, cursor);
       if (end > cursor && end <= b.length) {
+        if (!isSkippableMagicAt(b, cursor)) detectedStandardEnd = end;
         if (isSkippableMagicAt(b, cursor)) {
           if (onFrame({ start: cursor, end, skippable: true }) === false) return;
           cursor = end;
@@ -173,7 +175,7 @@ function iterateRecoveredZstdFrames(b, onFrame) {
         }
       }
     }
-    if (onFrame({ start: cursor, end: -1, skippable: false, bad: true }) === false) return;
+    if (onFrame({ start: cursor, end: -1, skippable: false, bad: true, standard: detectedStandardEnd > cursor }) === false) return;
     const next = findNextFrameMagic(b, cursor + 1);
     if (next < 0) break;
     cursor = next;
@@ -200,7 +202,11 @@ export function decodeMultiFrameZstd(buf) {
   let badFrames = 0;
   let standardFrames = 0;
   iterateRecoveredZstdFrames(b, (frame) => {
-    if (frame.bad) { badFrames += 1; return; }
+    if (frame.bad) {
+      badFrames += 1;
+      if (frame.standard === true) standardFrames += 1;
+      return;
+    }
     if (frame.skippable) return;
     standardFrames += 1;
     parts.push(frame.raw);
@@ -401,6 +407,7 @@ function createStreamStats() {
     sessionHeaders: 0,
     foreignSessionHeader: false,
     firstNonEmptyLine: null,
+    badFrameBeforeFirstRecord: false,
   };
   if (typeof zlib.zstdDecompressSync !== "function") {
     // I14：缺解压 API 不能把每一帧都算成坏帧/空日志。
@@ -478,6 +485,7 @@ export function streamSessionEventsFromBuffer(input, onEvent) {
     if (out.stopped) return false;
     if (frame.bad) {
       out.badFrames += 1;
+      if (out.firstNonEmptyLine === null) out.badFrameBeforeFirstRecord = true;
       resetDecoderAndLine();
       lastEnd = -1;
       return;

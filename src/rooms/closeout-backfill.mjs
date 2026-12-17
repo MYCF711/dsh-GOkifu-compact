@@ -145,17 +145,18 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
   const tailStart = Number(tailInfo.from ?? tailInfo.start);
   const tailEnd = Number(tailInfo.end ?? tailInfo.to);
-  const explicitTailGap =
-    tailGapEvents > 0 &&
+  const tailIntervalValid =
     Number.isFinite(tailStart) &&
     Number.isFinite(tailEnd) &&
     tailStart > 0 &&
     tailEnd >= tailStart;
+  // events 是已核实的可折消息数；unverified 表示区间尚未被日志覆盖，即使已知条数为 0 也仍需核对。
+  const explicitTailGap = tailIntervalValid && (tailGapEvents > 0 || tailInfo.unverified === true);
   // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
   const gapEvents = headGapEvents + tailGapExtra;
-  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  const gapFoldableEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
     : explicitTailGap ? tailStart : 1;
@@ -195,7 +196,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapFoldableEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
   };
 }

@@ -21,7 +21,7 @@
 
 import nodeFs from "node:fs";
 import nodePath from "node:path";
-import { isSafeProfileName } from "./profile-io.mjs";
+import { isSafeProfileName, readProfileBundlesState } from "./profile-io.mjs";
 import { createBlockScalarTracker, findCompactionPluginMembers, hasExternalAnchorReference, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
 
 /**
@@ -64,8 +64,8 @@ function selfOwnerOf(homeText) {
   return ownerLineOf(homeText, SELF_OWNER_PREFIX);
 }
 
-/** 解析顶层 `- id: preset-*` 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
-function parsePresetRowId(line) {
+/** 解析行内 id 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
+function parseRowIdScalar(line) {
   const m = /^-\s+(?:id|'id'|"id")\s*:(.*)$/.exec(String(line ?? ""));
   if (m === null) return null;
   const raw = m[1].replace(/^[ \t]+/, "");
@@ -84,7 +84,7 @@ function parsePresetRowId(line) {
       }
       if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
         const rest = raw.slice(i + 1);
-        const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", '"': '"', "/": "/", "\\": "\\" };
+        const simple = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", '"': '"', "/": "/", "\\": "\\", " ": " ", N: "\u00a0", _: "\u00a0", L: "\u2028", P: "\u2029" };
         if (simple[rest[0]] !== undefined) { value += simple[rest[0]]; i += 1; continue; }
         const width = rest[0] === "x" ? 2 : rest[0] === "u" ? 4 : rest[0] === "U" ? 8 : 0;
         const hex = width > 0 ? rest.slice(1, 1 + width) : "";
@@ -103,42 +103,143 @@ function parsePresetRowId(line) {
     const hash = raw.search(/[ \t]#/);
     value = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
   }
-  return /^preset-[A-Za-z0-9._-]+$/.test(value) ? value : null;
+  return value === "" ? null : value;
+}
+
+/** 解析顶层 `- id: preset-*` 的 YAML 标量值；解析不可靠时返回 null。 */
+function parsePresetRowId(line) {
+  const value = parseRowIdScalar(line);
+  return value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value) ? value : null;
 }
 
 
-/** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
-function inspectPresetBlockId(blockLines) {
-  const first = String(blockLines[0] ?? "");
-  const prefix = /^[ \t]*-[ \t]*/.exec(first);
-  if (prefix === null) return { foundKey: false, id: null };
-  const keyIndent = prefix[0].length;
-  for (let i = 0; i < blockLines.length; i += 1) {
+/** 解码 YAML 引号键（仅键名，支持单引号双写与双引号常见转义）；非法转义返回 null。 */
+function decodeYamlQuotedKey(text, quote) {
+  let value = "";
+  for (let i = 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === "'" && ch === "'" && text[i + 1] === "'") { value += "'"; i += 1; continue; }
+    if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      const simple = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", '"': '"', "/": "/", "\\": "\\", " ": " ", N: "\u00a0", _: "\u00a0", L: "\u2028", P: "\u2029" };
+      if (simple[next] !== undefined) { value += simple[next]; i += 1; continue; }
+      const width = next === "x" ? 2 : next === "u" ? 4 : next === "U" ? 8 : 0;
+      const hex = width > 0 ? text.slice(i + 2, i + 2 + width) : "";
+      if (width === 0 || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
+      const code = Number.parseInt(hex, 16);
+      if (code > 0x10ffff) return null;
+      value += String.fromCodePoint(code);
+      i += width + 1;
+      continue;
+    }
+    if (ch === quote) {
+      if (text.slice(i + 1).trim() !== "") return null;
+      return value;
+    }
+    value += ch;
+  }
+  return null;
+}
+
+/** 解析 `key: rest` 的直接映射字段（支持普通/单引号/双引号键）。 */
+function parseDirectEntryField(content) {
+  const text = String(content ?? "");
+  let i = 0;
+  let key = null;
+  if (text[0] === "'" || text[0] === '"') {
+    const quote = text[0];
+    let end = -1;
+    for (let j = 1; j < text.length; j += 1) {
+      if (quote === "'" && text[j] === "'" && text[j + 1] === "'") { j += 1; continue; }
+      if (quote === '"' && text[j] === "\\") { j += 1; continue; }
+      if (text[j] === quote) { end = j + 1; break; }
+    }
+    if (end < 0) return null;
+    const decoded = decodeYamlQuotedKey(text.slice(0, end), quote);
+    if (decoded === null) return { key: null, rest: "", malformedKey: true };
+    key = decoded;
+    i = end;
+  } else {
+    const m = /^([A-Za-z0-9_.-]+)/.exec(text);
+    if (m === null) return null;
+    key = m[1];
+    i = m[1].length;
+  }
+  const tail = text.slice(i);
+  const colon = /^[ \t]*:[ \t]*(.*)$/.exec(tail);
+  if (colon === null) return null;
+  return { key, rest: colon[1], malformedKey: false };
+}
+
+/**
+ * 定位顶层序列条目的真实直接字段（支持 `- id: ...` 与独占短横后下一行 `  id: ...`，
+ * 也支持 name 写在 id 前）；嵌套 plugins/config 示例因缩进更深不会被当直接字段。
+ */
+export function inspectPresetEntryFields(blockLines) {
+  const lines = (Array.isArray(blockLines) ? blockLines : []).map((line) => String(line ?? ""));
+  const first = lines[0] ?? "";
+  const dash = /^([ \t]*)-([ \t]*)(.*)$/.exec(first);
+  if (dash === null) return { keyIndent: null, firstEntryLine: -1, fields: [], foundKey: false, id: null, presetLike: false };
+  const rest = dash[3];
+  const restTrim = rest.trim();
+  let keyIndent = null;
+  let firstEntryLine = -1;
+  if (restTrim !== "" && !restTrim.startsWith("#")) {
+    keyIndent = first.length - rest.length;
+    firstEntryLine = 0;
+  } else {
+    for (let i = 1; i < lines.length; i += 1) {
+      const raw = lines[i];
+      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+      const lead = (/^[ \t]*/.exec(raw) ?? [""])[0].length;
+      if (lead <= dash[1].length) break;
+      keyIndent = lead;
+      firstEntryLine = i;
+      break;
+    }
+  }
+  if (keyIndent === null) return { keyIndent: null, firstEntryLine: -1, fields: [], foundKey: false, id: null, presetLike: false };
+  const fields = [];
+  let foundKey = false;
+  let id = null;
+  let presetLike = false;
+  for (let i = firstEntryLine; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
     let content;
     if (i === 0) {
       content = first.slice(keyIndent);
     } else {
-      const raw = String(blockLines[i] ?? "");
-      if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
       const lead = (/^[ \t]*/.exec(raw) ?? [""])[0].length;
       if (lead !== keyIndent) continue;
       content = raw.slice(lead);
     }
-    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(content);
-    if (m === null) continue;
-    const id = parsePresetRowId(`- id:${m[1]}`);
-    // 只有看起来确实在声明 preset-* 却无法可靠解码时才视为不确定；普通 patch 条目（id: gokifu-compact/keep-me）忽略。
-    const presetLike = id === null && /^[ \t]*["']?preset-/.test(m[1]);
-    return { foundKey: true, id, presetLike };
+    const field = parseDirectEntryField(content);
+    if (field === null) continue;
+    fields.push({ key: field.key, rest: field.rest, lineIndex: i, content });
+    if (field.key === "id" && !foundKey) {
+      foundKey = true;
+      const scalarId = parseRowIdScalar(`- id:${field.rest}`);
+      id = scalarId !== null && /^preset-[A-Za-z0-9._-]+$/.test(scalarId) ? scalarId : scalarId;
+      presetLike = scalarId === null && /^[ \t]*["']?preset-/.test(field.rest);
+    }
   }
-  return { foundKey: false, id: null, presetLike: false };
+  return { keyIndent, firstEntryLine, fields, foundKey, id, presetLike };
+}
+
+/** 扫描条目的直接映射字段 id（允许 id 不在首行、允许独占短横条目）；返回 {foundKey, id}。 */
+function inspectPresetBlockId(blockLines) {
+  const parsed = inspectPresetEntryFields(blockLines);
+  if (!parsed.foundKey) return { foundKey: false, id: null, presetLike: false };
+  const presetId = parsed.id !== null && /^preset-[A-Za-z0-9._-]+$/.test(parsed.id) ? parsed.id : null;
+  return { foundKey: true, id: presetId, presetLike: parsed.presetLike };
 }
 
 function parsePresetBlockId(blockLines) {
   return inspectPresetBlockId(blockLines).id;
 }
 
-/** 把 YAML 文本切成顶层行块（每个 `- ` 开头的行是一个块的起点）。 */
+/** 把 YAML 文本切成顶层行块（每个顶层 `-` 条目是一个块；独占短横行同样成块）。 */
 export function splitTopLevelBlocks(text) {
   const LF = String.fromCharCode(10);
   const CR = String.fromCharCode(13);
@@ -148,10 +249,14 @@ export function splitTopLevelBlocks(text) {
   const blocks = [];
   let current = null;
   lines.forEach((line, index) => {
-    if (/^- /.test(line)) {
+    if (/^-(?:[ \t]|$)/.test(line)) {
       current = { start: index, end: index, lines: [line] };
       blocks.push(current);
     } else if (current !== null) {
+      if (line.trim() !== "" && !line.trim().startsWith("#") && !/^[ \t]/.test(line)) {
+        current = null;
+        return;
+      }
       current.lines.push(line);
       current.end = index;
     }
@@ -381,27 +486,128 @@ function extractSelfRows(homeText) {
  */
 /** 共享 DSH_HOME 下哪些其它 profile 的用户层 patch 定义了该 preset ID（阻止机器级覆盖顶掉对方自定义预设）。 */
 export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
-  if (typeof home !== "string" || home === "" || typeof id !== "string" || id === "" || !isSafeProfileName(currentProfile)) return [];
+  const profilesDir = nodePath.join(home, "profiles");
   let entries;
   try {
-    entries = nodeFs.readdirSync(nodePath.join(home, "profiles"), { withFileTypes: true });
-  } catch {
-    return [];
+    entries = nodeFs.readdirSync(profilesDir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw new Error(`无法枚举其它 profile（${profilesDir}）：${String(error?.message ?? error)}`);
   }
-  const names = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !isSafeProfileName(entry.name) || entry.name === currentProfile) continue;
-    let text;
-    try {
-      text = nodeFs.readFileSync(nodePath.join(home, "profiles", entry.name, "cordis.patch.yml"), "utf8");
-    } catch {
-      continue;
+  const out = [];
+  const entryIdsInPatch = (text) => {
+    const found = new Set();
+    const lines = String(text ?? "").split(/\r?\n/);
+    const tracker = createBlockScalarTracker();
+    for (const line of lines) {
+      if (tracker.skipLine(line)) continue;
+      if (!/^\s+/.test(line)) continue;
+      const m = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(line);
+      if (m === null) continue;
+      const value = parseRowIdScalar(`- id:${m[1]}`);
+      if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) found.add(value);
     }
     for (const block of splitTopLevelBlocks(text).blocks) {
-      if (parsePresetBlockId(block.lines) === id) { names.push(entry.name); break; }
+      const parsed = inspectPresetEntryFields(block.lines);
+      if (parsed.id !== null && /^preset-[A-Za-z0-9._-]+$/.test(parsed.id)) found.add(parsed.id);
     }
+    return found;
+  };
+  for (const entry of entries) {
+    const other = entry.name;
+    if (!isSafeProfileName(other) || other === currentProfile) continue;
+    const profileDir = nodePath.join(profilesDir, other);
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = nodeFs.statSync(profileDir).isDirectory();
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+        throw new Error(`无法读取其它 profile 符号链接（${other}）：${String(error?.message ?? error)}`);
+      }
+    }
+    if (!isDir) continue;
+    const patchPath = nodePath.join(profileDir, "cordis.patch.yml");
+    let patchText = null;
+    try {
+      patchText = nodeFs.readFileSync(patchPath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") patchText = null;
+      else throw new Error(`无法读取其它 profile 用户层 patch（${other}）：${String(error?.message ?? error)}`);
+    }
+    if (patchText !== null && entryIdsInPatch(patchText).has(id)) {
+      out.push(other);
+      continue;
+    }
+    const manifest = readProfileBundlesState(profileDir);
+    if (!manifest.ok) {
+      if (manifest.missing === true) continue;
+      throw new Error(`无法读取其它 profile 的活动 bundle 清单（${other}）：${manifest.reason}`);
+    }
+    let bundleHit = false;
+    const patchFilesForBundle = (pkgDir) => {
+      const manifestPath = nodePath.join(pkgDir, "package.json");
+      let pkg;
+      try {
+        pkg = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        throw new Error(`无法确认其它 profile 的活动 bundle preset（${other}）：无法读取 ${manifestPath}：${String(error?.message ?? error)}`);
+      }
+      const bundle = pkg?.dsh?.bundle;
+      if (bundle === undefined || bundle === null) return [];
+      if (typeof bundle !== "object") throw new Error(`无法确认其它 profile 的活动 bundle preset（${other}）：${manifestPath} 的 dsh.bundle 必须是对象`);
+      if (bundle.patch === undefined) return [];
+      const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
+      if (!Array.isArray(declared) || !declared.every((file) => typeof file === "string")) {
+        throw new Error(`无法确认其它 profile 的活动 bundle preset（${other}）：${manifestPath} 的 dsh.bundle.patch 必须是文件路径或路径数组`);
+      }
+      const files = [];
+      for (const rel of declared) {
+        const file = nodePath.join(pkgDir, rel);
+        try {
+          if (!nodeFs.statSync(file).isFile()) throw new Error("不是文件");
+          files.push(file);
+        } catch (error) {
+          throw new Error(`无法确认其它 profile 的活动 bundle preset（${other}）：无法访问 ${file}：${String(error?.message ?? error)}`);
+        }
+      }
+      return files;
+    };
+    const presetIdsInBundlePatch = (text) => {
+      const found = new Set();
+      const lines = String(text ?? "").split(/\r?\n/);
+      const tracker = createBlockScalarTracker();
+      for (const line of lines) {
+        if (tracker.skipLine(line)) continue;
+        if (!/^\s+/.test(line)) continue; // 只扫缩进的 insert 子项；顶层 preset 由 splitTopLevelBlocks 读取
+        const m = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(line);
+        if (m === null) continue;
+        const value = parseRowIdScalar(`- id:${m[1]}`);
+        if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) found.add(value);
+      }
+      return found;
+    };
+    for (const bundle of manifest.bundles) {
+      const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
+      const files = patchFilesForBundle(pkgDir);
+      for (const file of files) {
+        let text;
+        try {
+          text = nodeFs.readFileSync(file, "utf8");
+        } catch (error) {
+          throw new Error(`无法读取其它 profile 的活动 bundle patch（${other}/${bundle}）：${String(error?.message ?? error)}`);
+        }
+        for (const block of splitTopLevelBlocks(text).blocks) {
+          if (parsePresetBlockId(block.lines) === id) bundleHit = true;
+        }
+        if (!bundleHit && presetIdsInBundlePatch(text).has(id)) bundleHit = true;
+        if (bundleHit) break;
+      }
+      if (bundleHit) break;
+    }
+    if (bundleHit) out.push(other);
   }
-  return names.sort();
+  return out;
 }
 
 export function profileExistsUnderHome(home, name) {
@@ -581,6 +787,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
         ids: [],
         foreignConflict,
         layoutError: "无法安全合并机器级 patch：文档头后的根节点使用缩进，无法确认可继续追加序列",
+        selfHealFailures,
       };
     }
     const invalidRoot = rootSig.find((line) => !(line.startsWith(" ") || line.startsWith("\t") || /^(?:-\s|-$)/.test(line)));
@@ -591,6 +798,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
         ids: [],
         foreignConflict,
         layoutError: `无法安全合并机器级 patch：根布局含非序列顶层行（${invalidRoot.trim().slice(0, 40)}）`,
+        selfHealFailures,
       };
     }
     next = appendManagedBody(base, section, LF);
@@ -601,6 +809,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
       ids: [],
       foreignConflict,
       layoutError: "无法安全合并机器级 patch：根布局不是顶层 entry list 或空列表 []",
+      selfHealFailures,
     };
   }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
@@ -648,6 +857,17 @@ export function acquireHomePatchLock(homePatch) {
     } catch (error) {
       return error?.code === "EPERM";
     }
+  };
+  // 已 verify 的持有者仍在提交窗口内时，其它 claim 即使凭创建时间排到最前也不得获得发布权。
+  const verifiedBlocksAcquisition = () => {
+    if (!nodeFs.existsSync(verifiedPath)) return false;
+    const existing = readLock(verifiedPath);
+    if (existing === null || existing === claimToken) return false;
+    const parsed = /^(\d+):(\d+):[A-Za-z0-9-]+$/.exec(String(existing));
+    if (parsed === null) return false; // 损坏/空标记交给 verify() 保守拒绝，不阻止尝试获取 claim
+    const ownerPid = Number(parsed[1]);
+    if (Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) return true;
+    return false; // 已死持有者的 marker 由 verify() 按原协议回收
   };
   // 共享 DSH_HOME 下多个进程可能同时退出并写同一份 home patch。
   // 锁 = 本进程独占创建的一枚**唯一 claim 文件**（文件名内嵌 pid + 时间戳 + 随机 token）：
@@ -807,6 +1027,10 @@ export function acquireHomePatchLock(homePatch) {
     const live = listed.claims;
     const ownName = nodePath.basename(claimPath);
     if (live.length === 0 || (live[0].name === ownName && live.some((c) => c.name === ownName))) {
+      if (verifiedBlocksAcquisition()) {
+        sleep(25);
+        continue;
+      }
       locked = true;
       break;
     }

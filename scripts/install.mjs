@@ -258,7 +258,7 @@ function renameLegacyId(text) {
     if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) value = value.slice(1, -1);
     return { key: m[1], value, lead };
   };
-  const memberHasEngineName = (dashLineIndex, dashIndent, fieldIndent, skipStart = -1) => {
+  const memberEngineName = (dashLineIndex, dashIndent, fieldIndent, skipStart = -1) => {
     for (let j = dashLineIndex + 1; j < lines.length; j += 1) {
       if (j === skipStart || isSkipped(j)) continue;
       if (isBlankOrComment(lines[j])) continue;
@@ -266,9 +266,25 @@ function renameLegacyId(text) {
       if (lead <= dashIndent) break;
       if (lead !== fieldIndent) continue;
       const field = parseField(lines[j], fieldIndent);
-      if (field?.key === "name") return ENGINE_NAME_FIELD_RE.test(field.value) || field.value === "dsh-chess-context/engine";
+      if (field?.key === "name") {
+        const value = field.value;
+        if (ENGINE_NAME_FIELD_RE.test(value) || value === "dsh-chess-context/engine" || value === PKG_NAME) {
+          return { lineIndex: j, value };
+        }
+        return null;
+      }
     }
-    return false;
+    return null;
+  };
+  const migrateConfirmedMemberName = (info) => {
+    if (info === null || info.value === `${PKG_NAME}/engine`) return;
+    const rawName = lines[info.lineIndex].replace(/\r$/, "");
+    const crName = lines[info.lineIndex].endsWith("\r") ? "\r" : "";
+    const leadName = (/^\s*/.exec(rawName) ?? [""])[0];
+    const rest = rawName.slice(leadName.length);
+    const m = /^name([ \t]*:[ \t]*)(.*?)([ \t]+#.*)?$/.exec(rest);
+    if (m === null) return;
+    lines[info.lineIndex] = `${leadName}name${m[1]}'${PKG_NAME}/engine'${m[3] ? ` ${m[3].trim()}` : ""}${crName}`;
   };
   for (let i = 0; i < lines.length; i += 1) {
     if (isSkipped(i)) continue;
@@ -280,7 +296,9 @@ function renameLegacyId(text) {
       const dashIndent = dashField[1].length;
       // 正则匹配前缀本身已包含成员的前导空白，直接取前缀长度，不能重复加 dashIndent。
       const fieldIndent = (/^\s*-[ \t]*/.exec(raw) ?? ["- "])[0].length;
-      if (!memberHasEngineName(i, dashIndent, fieldIndent)) continue;
+      const nameInfo = memberEngineName(i, dashIndent, fieldIndent);
+      if (nameInfo === null) continue;
+      migrateConfirmedMemberName(nameInfo);
       const comment = /\s+(#.*)$/.exec(raw)?.[1];
       lines[i] = `${dashField[1]}- id: ${ENTRY_ID}${comment ? " " + comment : ""}${cr}`;
       continue;
@@ -302,7 +320,9 @@ function renameLegacyId(text) {
     if (idIndex < 0 || fieldIndent < 0) continue;
     const idField = parseField(lines[idIndex], fieldIndent);
     if (!idField || !LEGACY_ENGINE_IDS.has(idField.value)) continue;
-    if (!memberHasEngineName(i, dashIndent, fieldIndent, idIndex)) continue;
+    const nameInfo = memberEngineName(i, dashIndent, fieldIndent, idIndex);
+    if (nameInfo === null) continue;
+    migrateConfirmedMemberName(nameInfo);
     const idRaw = lines[idIndex].replace(/\r$/, "");
     const idCr = lines[idIndex].endsWith("\r") ? "\r" : "";
     const comment = /\s+(#.*)$/.exec(idRaw)?.[1];

@@ -258,7 +258,7 @@ export function readDefaultModel(home, profile = "") {
   if (!fs.existsSync(file)) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   let lines;
   try {
-    lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    lines = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
   } catch {
     return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   }
@@ -1788,10 +1788,16 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   // 日志内尚未处理的可折消息与日志根本没覆盖到的尾部要区分：
   // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
   // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
-  const logEndedBeforeRangeEnd = Number.isFinite(coveredEnd) && coveredEnd < rangeEnd;
-  const uncoveredTail = tailSeqs.length > 0
-    ? tailSeqs.length
-    : logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - coveredEnd) : 0;
+  let logMaxSeq = -Infinity;
+  for (const event of Array.isArray(events) ? events : []) {
+    const n = Number(event?.seq);
+    if (Number.isFinite(n) && n > logMaxSeq) logMaxSeq = n;
+  }
+  const logHasSeq = Number.isFinite(logMaxSeq);
+  const missingLogTail = Number.isFinite(coveredEnd) && coveredEnd < rangeEnd
+    && (!logHasSeq || logMaxSeq < rangeEnd);
+  const logEndedBeforeRangeEnd = missingLogTail;
+  const uncoveredTail = tailSeqs.length;
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
@@ -1809,9 +1815,9 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   const coveredEvents = coveredSeqs.length;
   const uncoveredTailStart = tailSeqs.length > 0
     ? Math.min(...tailSeqs)
-    : logEndedBeforeRangeEnd ? coveredEnd + 1 : undefined;
+    : logEndedBeforeRangeEnd ? Math.max(rangeStart, coveredEnd + 1) : undefined;
   const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
-  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
+  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd, unverifiedTail: logEndedBeforeRangeEnd };
 }
 
 /**
@@ -2164,7 +2170,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const coveredCount = Math.max(0, Number(result?.coveredEnd ?? 0) - Number(result?.coveredStart ?? 0) + 1);
   const coveredFoldable = Number.isFinite(Number(result?.coveredEvents)) ? Number(result.coveredEvents) : coveredCount;
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
-  const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
+  const unverifiedTail = result?.unverifiedTail === true;
+  const partial = uncoveredHead > 0 || uncoveredTail > 0 || unverifiedTail || remainingGap > 0;
   const base = { ...(graphRef.closeout ?? {}) };
   delete base.foldNote;
   delete base.foldError;
@@ -2203,12 +2210,13 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
     })(),
-    ...(uncoveredTail > 0
+    ...(uncoveredTail > 0 || unverifiedTail
       ? {
           offlineUncoveredTail: {
             ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
             ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
             events: uncoveredTail,
+            ...(unverifiedTail ? { unverified: true } : {}),
           },
         }
       : {}),

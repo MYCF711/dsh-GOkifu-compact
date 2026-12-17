@@ -141,7 +141,14 @@ export async function ensureOfflineSummaryPreset(ctx) {
     offlinePresetRegistry.set(presets, pending);
   }
   try {
-    return await pending;
+    const resolved = await pending;
+    if (resolved.id === null) return resolved;
+    // 缓存命中也必须重新核对当前服务绑定：同一 agentPresets 实例可能被替换 preset 定义。
+    if (!(await verifyExistingOfflinePreset(presets))) {
+      if (offlinePresetRegistry.get(presets) === pending) offlinePresetRegistry.delete(presets);
+      return { id: null, stage: "composition" };
+    }
+    return resolved;
   } catch {
     return { id: null, stage: "register" };
   }
@@ -1029,10 +1036,6 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             edge.from = replayState.lastNodeId;
             markEdgeDirty(g, edgeId);
             skippedChanged = true;
-          } else if (edge && replayState.lastNodeId === null && edge.from !== null && edge.from !== undefined) {
-            edge.from = null;
-            markEdgeDirty(g, edgeId);
-            skippedChanged = true;
           }
           const args = parseArgs(block.arguments);
           const callKey = block.id ?? edgeId;
@@ -1591,8 +1594,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           // 与主回放相同的会话头身份校验：必须原始首条记录就是匹配会话头，且没有第二个头；
           // 错放副本即使 seq/callId 恰好相同也不能结算本会话。
           // 首条非空行本身必须是有效 JSON 且是首个会话头；首行坏行之后才出现 session 头不能确认归属。
-          if (firstWasSessionHeader && stats.firstNonEmptyLine === "valid" && stats.foreignSessionHeader !== true
-              && headers.length === 1 && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
+          if (firstWasSessionHeader && stats.firstNonEmptyLine === "valid" && stats.badFrameBeforeFirstRecord !== true
+              && stats.foreignSessionHeader !== true && headers.length === 1 && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
         } catch {
           entry = null;
         }
@@ -3869,6 +3872,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           return disposal ?? Promise.resolve();
         };
         try {
+          // 派发前在紧邻 startActivation 的位置再次核对组合：宿主只接受 preset id，没有原子对象绑定；
+          // 若同一服务在验证后被换绑，这里至少会在启动前 fail-closed，不沿用旧缓存 ID 直接派发。
+          const rechecked = await ensureOfflineSummaryPreset(this.ctx);
+          if (rechecked.id === null || rechecked.id !== offlinePreset) {
+            childError = "补折专用 preset 组合校验在派发前失效，已拒绝派发";
+            return { text: "", usage: null, billedUsage: null, billedCalls: 0, model: route.model, finish: "stop" };
+          }
           const childSignal = foldSignal ?? signal;
           // ★ spec 必须是**扁平**的：两代 `SubagentService.startActivation(spec)` 都从
           //   `spec.parent` / `spec.prompt` / `spec.outputSchema` 顶层取值
@@ -4850,14 +4860,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const coveredEnd = Number(result.coveredEnd ?? result.chunks.at(-1)?.end ?? rangeStart);
         const tailStart = Number.isFinite(Number(result.uncoveredTailStart)) ? Number(result.uncoveredTailStart) : Math.max(rangeStart, coveredEnd + 1);
         const tailEnd = Number.isFinite(Number(result.uncoveredTailEnd)) ? Number(result.uncoveredTailEnd) : rangeEnd;
-        // 明确记录日志仅前缀留下的未核实区间（含起止与事件数），写入 closeout 后由欠账筛选继续读取；
-        // 不能只留一个量化的 uncoveredTail=1，否则小尾巴会被普通门槛误当成无需核对。
-        const uncoveredTail = Math.max(Number(result.uncoveredTail) || 0, Math.max(1, tailEnd - tailStart + 1));
+        // 待核实区间与可折消息数分开保存：日志只到前缀时无法知道未覆盖区间的可折条数，
+        // 不能把序号跨度当作可折条数（否则补折完真实消息后仍会留下虚假欠账）。
+        const uncoveredTail = Math.max(0, Number(result.uncoveredTail) || 0);
         result = {
           ...result,
           uncoveredTail,
           uncoveredTailStart: tailStart,
           uncoveredTailEnd: tailEnd,
+          unverifiedTail: true,
         };
       }
       const outcome = offlineFoldOutcome(result, { rangeStart, rangeEnd, maxSeq: rangeEnd });

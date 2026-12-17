@@ -27,6 +27,7 @@ import { decodeMultiFrameZstd } from "./session-scan.mjs";
 import { loadSessionGraph } from "./graph-audit.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { applyOfflineFoldToGraph, estimateTokens, foldBudgetFor } from "../src/rooms/offline-fold.mjs";
+import { toJSON as graphToJSON } from "../src/rooms/kifu-model.mjs";
 import { COLD_INPUT_PER_MTOK, OUTPUT_PER_MTOK, PEAK_MULTIPLIER, SUMMARY_OUTPUT_TOKENS } from "./backfill-plan.mjs";
 import { measureFoldQuality } from "../src/rooms/fold-quality.mjs";
 
@@ -378,7 +379,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       { rangeStart, rangeEnd, previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined, provider: "magpie", model: result.model },
     );
     void applied;
-    fs.writeFileSync(graphFile, JSON.stringify(graph, null, 1), "utf8");
+    fs.writeFileSync(graphFile, graphToJSON(graph), "utf8");
     console.log(`  ✓ [${chunkNo}/${maxChunks}] 已写回：段 ${start}-${end} · 摘要 ${text.length} 字符 · ${ms}ms · usage=${JSON.stringify(result.usage)}`);
     // 下一段从这段的末尾继续（分段模式）；单段模式到此为止
     cursor = end + 1;

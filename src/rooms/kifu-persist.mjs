@@ -144,6 +144,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 另一个对象成功读到 delta 不能解除仍缺增量的旧图的提交保护。
    */
   const graphRecovery = new WeakMap();
+  /** load 修复失败后尚未完成的保护/备份前置条件：下次全量写入前必须重试成功，绝不先覆盖原文件。 */
+  const recoveryPreconditions = new WeakMap();
   /** session id → 当前不可读图数量（有限状态，绝不保存图对象强引用）。 */
   const unreadableBySession = new Map();
   /** 磁盘基线上已持久化 historyPending（回滚兼容保护，A1）。 */
@@ -247,6 +249,57 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       return { ok: true, badPath };
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+  /**
+   * 把已验证的有效前缀原子写回 delta，同时把原坏帧字节另存为 `.bad-*` 证据。
+   * 先写证据、再写临时文件、最后 rename；任一步失败都保留原 delta，避免提交前重启丢掉 n2。
+   */
+  function preserveValidDeltaPrefix(p, frames, baseText) {
+    try {
+      const stamp = Date.now();
+      let badPath = `${p.deltaFile}.bad-${stamp}`;
+      let n = 1;
+      while (typeof port.existsSync === "function" && port.existsSync(badPath)) {
+        n += 1;
+        badPath = `${p.deltaFile}.bad-${stamp}-${n}`;
+      }
+      const raw = port.readFileSync(p.deltaFile);
+      port.writeFileSync(badPath, raw);
+      const good = frames.map((frame) => encodeDeltaFrame(base16(baseText), frame)).join("");
+      if (typeof port.renameSync === "function") {
+        const tmp = `${p.deltaFile}.tmp`;
+        port.writeFileSync(tmp, good, "utf8");
+        port.renameSync(tmp, p.deltaFile);
+      } else {
+        port.writeFileSync(p.deltaFile, good, "utf8");
+      }
+      return { ok: true, badPath };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+  /** 全量提交前重试 load 修复时尚未完成的保护标记与原始字节备份。 */
+  function ensureRecoveryPreconditions(p, graph) {
+    const required = recoveryPreconditions.get(graph);
+    if (required === undefined) return { ok: true };
+    try {
+      if (required.needMarker === true) markHistoryIncomplete(p);
+      if (required.needBackup === true && port.existsSync(p.graphFile)) {
+        const stamp = Date.now();
+        let backupPath = `${p.graphFile}.bak-${stamp}`;
+        let n = 1;
+        while (typeof port.existsSync === "function" && port.existsSync(backupPath)) {
+          n += 1;
+          backupPath = `${p.graphFile}.bak-${stamp}-${n}`;
+        }
+        const raw = port.readFileSync(p.graphFile);
+        port.writeFileSync(backupPath, raw);
+      }
+      recoveryPreconditions.delete(graph);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: `修复基线写入前置条件失败（保留原文件）：${String(error?.message ?? error)}` };
     }
   }
 
@@ -451,7 +504,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const freshGraph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
         // 坏图隔离时已写过 .history-incomplete，但进程可能在首次写新基线前退出：
         // 重载看到基线 ENOENT 仍必须保留历史截断保护，不能当完全干净的新会话。
-        if (markerPresent && pendingCleanupBase === null) {
+        if (markerPresent) {
           incompleteGraphs.add(freshGraph);
           historyTruncatedGraphs.add(freshGraph);
           needsFullRewrite.add(freshGraph);
@@ -463,7 +516,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           repaired: false,
           repairedReason: null,
           truncatedFrames,
-          incomplete: truncatedFrames > 0 || (markerPresent && pendingCleanupBase === null),
+          incomplete: truncatedFrames > 0 || markerPresent,
           deltaDropped,
           deltaUnreadable: false,
           fresh: true,
@@ -507,6 +560,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
       incompleteGraphs.add(graph);
       historyTruncatedGraphs.add(graph);
+      if (markerError !== null || backupError !== null) {
+        recoveryPreconditions.set(graph, { needMarker: true, needBackup: true });
+      }
       rememberLoadedGraph(graph, key, { deltaUnreadable: false });
       return {
         graph,
@@ -634,11 +690,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // 只有所有解析/重放都成功后才构造磁盘完整图；任何异常都在只读副本上，不污染原图或磁盘。
       let disk = fromJSON(baseText);
       let partialDisk = null;
+      let appliedCount = 0;
       try {
         for (const frame of frames) {
           const before = fromJSON(toJSON(disk));
           try {
             applyDelta(disk, frame);
+            appliedCount += 1;
           } catch (frameError) {
             partialDisk = before;
             throw frameError;
@@ -650,13 +708,15 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         } catch (markError) {
           return { ok: false, error: `delta 重放失败，且历史不完整标记写入失败（保留原 delta）：${String(markError?.message ?? markError)}` };
         }
-        const rotated = quarantineBadDelta(p);
-        if (!rotated.ok) {
-          return { ok: false, error: `delta 重放失败且隔离失败：${String(error?.message ?? error)}；${rotated.error}` };
+        // 先原地原子保存已验证前缀并另存坏帧证据，再以 partialDisk 合并；提交前重启仍可重放 n2。
+        const kept = preserveValidDeltaPrefix(p, frames.slice(0, appliedCount), baseText);
+        if (!kept.ok) {
+          return { ok: false, error: `delta 重放失败且保存有效前缀失败（保留原 delta）：${String(error?.message ?? error)}；${kept.error}` };
         }
         incomplete = true;
+        frames = [];
         disk = partialDisk ?? fromJSON(baseText);
-        warn(`chess-context: delta 重放失败（${String(error?.message ?? error)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
+        warn(`chess-context: delta 重放失败（${String(error?.message ?? error)}），已验证前缀已保留，坏帧证据存于 ${nodePath.basename(kept.badPath)}`);
       }
       if (incomplete) {
         // badTail 尚未移动原文件，但仍会在后续全量提交时清空 delta；标记必须成功后才能继续。
@@ -1097,6 +1157,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     };
     try {
       port.mkdirSync(p.dir, { recursive: true });
+      const preconditions = ensureRecoveryPreconditions(p, graph);
+      if (!preconditions.ok) return { ok: false, error: preconditions.error, dirtyKept: true };
       // P1-11：落盘前校验图不变量（悬空边 / 失败边没原因 / agent 缺哈希）。
       const problems = validate(graph);
       if (problems.length > 0) {

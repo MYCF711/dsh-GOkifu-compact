@@ -405,6 +405,20 @@ function parseMappingKeyContent(content) {
 
 const KEY_STYLES = Symbol("gokifu.presetKeyStyles");
 
+/**
+ * 区分「文本确认没有引擎块」与「结构/键无法确认」：批量保存时前者可跳过，后者必须中止整批。
+ */
+export function engineBlockPresence(text) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const members = findCompactionPluginMembers(lines);
+  if (members.uncertain === true) {
+    return { status: "uncertain", reason: "插件成员结构键无法安全解码" };
+  }
+  const parsed = parseEngineBlock(text);
+  if (parsed !== null) return { status: "present", parsed };
+  return { status: "absent" };
+}
+
 export function parseEngineBlock(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
@@ -498,13 +512,14 @@ export function parseEngineBlock(text) {
   let configIndent = -1;
   let fieldIndent = -1;
   let configError = null;
-  for (let i = start + 1; i < end; i += 1) {
-    const propCandidate = kinds[i]?.propertyLine === true && !isBlockScalarHeader(lines[i].slice((/^[ \t]*/.exec(lines[i]) ?? [""])[0].length));
-    if (skip[i] && !propCandidate) continue;
-    const line = lines[i];
-    if (line.trim().length === 0) continue;
-    const lead = /^(\s*)/.exec(line)[1].length;
-    const content = line.slice(lead);
+  for (let i = start; i < end; i += 1) {
+    const firstDash = i === start ? /^([ \t]*)-[ \t]+(.*)$/.exec(lines[i]) : null;
+    const line = firstDash === null ? lines[i] : firstDash[2];
+    const lead = firstDash === null ? /^(\s*)/.exec(line)[1].length : lines[i].length - firstDash[2].length;
+    const content = firstDash === null ? line.slice(lead) : firstDash[2];
+    const propCandidate = firstDash === null && kinds[i]?.propertyLine === true && !isBlockScalarHeader(content);
+    if (firstDash === null && skip[i] && !propCandidate) continue;
+    if (lines[i].trim().length === 0) continue;
     if (content.startsWith("#")) continue;
     if (configIndent < 0) {
       // 只把引擎条目自己的直接字段当成引擎 config；metadata.config 等嵌套键必须跳过。
@@ -602,6 +617,7 @@ export function parseEngineBlock(text) {
       configFieldOffsets,
       directFieldIndent,
       memberMissingConfig: configError === null && configHeaderLine < 0,
+      configEmptyHeader: configError === null && configHeaderLine >= 0 && configFieldIndent < 0,
     },
     enumerable: false,
   });
@@ -640,6 +656,33 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
     for (const [key, value] of Object.entries(patch ?? {})) {
       if (JSON.stringify(reparsedAdded.config[key]) !== JSON.stringify(value)) {
         return { ok: false, error: `新增配置字段 ${key} 校验不一致` };
+      }
+    }
+    return { ok: true, raw: addedRaw };
+  }
+  if (meta.configEmptyHeader === true && Number.isInteger(meta.directFieldIndent) && meta.directFieldIndent >= 0 && Number.isInteger(meta.configHeaderLine) && meta.configHeaderLine >= 0) {
+    // 旧式引擎块已经写着裸 `config:` 头、下面只有注释/空行：按成员键列插入首个设置，
+    // 保留原有 config 头与注释；已有但无法解析的 config 仍走下方拒绝分支。
+    const entryLines = String(parsed.raw ?? "").replace(/\r\n/g, "\n").split("\n");
+    while (entryLines.length > 0 && entryLines.at(-1).trim() === "") entryLines.pop();
+    const headerIndex = Math.min(meta.configHeaderLine, entryLines.length - 1);
+    const fieldIndent = " ".repeat(meta.directFieldIndent + 2);
+    const addedFields = [];
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      const keyText = /^[A-Za-z0-9_.-]+$/.test(key) ? key : JSON.stringify(key);
+      const note = KEY_COMMENTS[key];
+      const pad = " ".repeat(Math.max(1, 20 - key.length));
+      addedFields.push(`${fieldIndent}${keyText}: ${formatScalar(value)}${note ? `${pad}# ${note}` : ""}`);
+    }
+    entryLines.splice(headerIndex + 1, 0, ...addedFields);
+    const addedRaw = entryLines.join("\n");
+    const reparsedAdded = parseEngineBlock(addedRaw);
+    if (reparsedAdded === null || reparsedAdded.configError) {
+      return { ok: false, error: `补写空 config 后无法重新解析：${reparsedAdded?.configError ?? "块丢失"}` };
+    }
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      if (JSON.stringify(reparsedAdded.config[key]) !== JSON.stringify(value)) {
+        return { ok: false, error: `补写配置字段 ${key} 校验不一致` };
       }
     }
     return { ok: true, raw: addedRaw };

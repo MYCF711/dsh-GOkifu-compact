@@ -7,7 +7,7 @@ import nodeOs from "node:os";
 import nodePath from "node:path";
 import { spawnSync } from "node:child_process";
 import nodeCrypto from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createFsPort, createPersistStore } from "../src/rooms/kifu-persist.mjs";
 import { addAgentNode, addEdge, addUserNode, createGraph } from "./graph-fixtures.mjs";
@@ -311,9 +311,11 @@ tests["CR3F-08 yaml-block-scalar/user-patch：单引号转义键识别块标量�
   ];
   const swapped = swapCompactionMember(lines);
   t.ok(swapped !== null, "真实带引号成员被替换");
-  t.includes(swapped.join("\n"), "- id: gokifu-compact", "真实成员 id 已换");
-  t.includes(swapped.join("\n"), "      - id: compaction-basic", "块标量提示词示例原样保留");
-  t.eq(swapped.filter((l) => l.includes("dsh-gokifu-compact/engine")).length, 1, "示例不被替换成第二个 engine");
+  const swappedSuffix = swapped.slice(swapped.findIndex((line) => line.trim() === "suffix: |"));
+  const originalSuffix = lines.slice(lines.findIndex((line) => line.trim() === "suffix: |"));
+  t.eq(swappedSuffix.join("\n"), originalSuffix.join("\n"), "suffix 块标量整段正文逐行原样保留（含两组相同 compaction-basic 示例）");
+  t.includes(swapped.slice(0, swapped.findIndex((line) => line.trim() === "suffix: |")).join("\n"), "- id: gokifu-compact", "真实 plugins 成员已替换为引擎");
+  t.eq(swapped.filter((l) => l.trim() === "- id: gokifu-compact").length, 1, "示例不被替换成第二个 engine");
 
   const promptOnly = [
     "- id: preset-gokifu",
@@ -482,11 +484,26 @@ tests["CR3F-11 fold-quality：长无冒号字母串的 URI 识别保持线性且
   addAgentNode(graph, { seq: 1, text: "节点一" });
   const long = "A".repeat(32000);
   const text = `${long} 正常 n1 与 URL https://example.com/n123 保留，非法 n9999 抹掉`;
-  const start = Date.now();
-  const out = sanitizeSummaryIds(text, graph, { start: 1, end: 5 });
-  const elapsed = Date.now() - start;
-  t.ok(elapsed < 1500, `32k 字母串不应触发平方级回溯（实际 ${elapsed}ms）`);
-  t.includes(out.text, "https://example.com/n123", "URL 内的 n123 仍受保护");
-  t.includes(out.text, "正常 n1 与 URL", "正文中的独立有效 id n1 保留（匹配完整上下文而非 URL 内的 n123）");
-  t.notIncludes(out.text, "n9999", "未知 id 仍被清除");
+  // 子进程 CPU 时间衡量，避免调度暂停/墙钟波动误报；宽松上限只用于抓平方级回溯。
+  const fixturesUrl = pathToFileURL(nodePath.join(HERE, "graph-fixtures.mjs")).href;
+  const qualityUrl = pathToFileURL(nodePath.join(HERE, "..", "src", "rooms", "fold-quality.mjs")).href;
+  const probe = [
+    `const fx = await import(${JSON.stringify(fixturesUrl)});`,
+    `const q = await import(${JSON.stringify(qualityUrl)});`,
+    `const graph = fx.createGraph({ sessionId: "fixture-quality-session", cwd: "/tmp" });`,
+    `fx.addAgentNode(graph, { seq: 1, text: "节点一" });`,
+    `const long = "A".repeat(32000);`,
+    `const text = long + " 正常 n1 与 URL https://example.com/n123 保留，非法 n9999 抹掉";`,
+    `const started = process.cpuUsage();`,
+    `const out = q.sanitizeSummaryIds(text, graph, { start: 1, end: 5 });`,
+    `const cpu = process.cpuUsage(started);`,
+    `console.log(JSON.stringify({ text: out.text, micros: cpu.user + cpu.system }));`,
+  ].join(String.fromCharCode(10));
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8", timeout: 5000 });
+  t.eq(run.status, 0, `性能探针子进程必须正常退出：${run.stderr ?? ""}`);
+  const measured = JSON.parse((run.stdout ?? "").trim());
+  t.ok(measured.micros < 500_000, `32k 字母串不应触发平方级回溯（实际 CPU ${measured.micros}µs）`);
+  t.includes(measured.text, "https://example.com/n123", "URL 内的 n123 仍受保护");
+  t.includes(measured.text, "正常 n1 与 URL", "正文中的独立有效 id n1 保留（匹配完整上下文而非 URL 内的 n123）");
+  t.notIncludes(measured.text, "n9999", "未知 id 仍被清除");
 };

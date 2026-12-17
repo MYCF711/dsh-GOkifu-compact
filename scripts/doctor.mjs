@@ -74,6 +74,11 @@ export function extractInsertedEntryIds(text) {
   return extractPatchEntrySets(text).inserted;
 }
 
+/** 仅返回顶层 host insert 中未被直接 `disabled: true` 停用的子项 ID。 */
+export function extractActiveInsertedEntryIds(text) {
+  return extractPatchEntrySets(text).activeInserted;
+}
+
 function extractPatchEntrySets(text) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   const tracker = createBlockScalarTracker();
@@ -106,6 +111,28 @@ function extractPatchEntrySets(text) {
   };
   const ids = [];
   const inserted = [];
+  const activeInserted = [];
+  const isChildDisabled = (startIndex, childIndent, upperEnd) => {
+    let fieldIndent = null;
+    for (let j = startIndex + 1; j < upperEnd; j += 1) {
+      if (!isSignificant(j)) continue;
+      const line = lines[j];
+      const lead = line.match(/^[ \t]*/)[0].length;
+      if (lead <= childIndent) break;
+      if (fieldIndent === null) fieldIndent = lead;
+      if (lead !== fieldIndent) continue;
+      const m = /^(?:disabled|'disabled'|"disabled")[ \t]*:(.*)$/.exec(line.slice(lead));
+      if (m === null) continue;
+      let rawValue = m[1].trim();
+      const hash = rawValue.search(/[ \t]#/);
+      if (hash >= 0) rawValue = rawValue.slice(0, hash).trim();
+      if ((rawValue.startsWith("'") && rawValue.endsWith("'")) || (rawValue.startsWith('"') && rawValue.endsWith('"'))) {
+        rawValue = rawValue.slice(1, -1);
+      }
+      return rawValue.trim().toLowerCase() === "true";
+    }
+    return false;
+  };
   const allowedChildren = new Set();
   const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
   for (let i = 0; i < lines.length; i += 1) {
@@ -158,11 +185,12 @@ function extractPatchEntrySets(text) {
         if (childId !== null) {
           ids.push(childId);
           inserted.push(childId);
+          if (!isChildDisabled(j, childIndent, opEnd)) activeInserted.push(childId);
         }
       }
     }
   }
-  return { ids, inserted };
+  return { ids, inserted, activeInserted };
 }
 /* ★ W5：preset 两代兼容发现（新版：profiles/desktop/package.json 的 dsh.profile.bundles 声明的
    bundle 包；旧版：<home>/preset-bundles/<dir>/cordis.patch.yml）。
@@ -1273,7 +1301,7 @@ mark('节点文档一致');
       } catch (error) {
         if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
       }
-      const hasManualUiRow = extractInsertedEntryIds(manualPatch).includes("gokifu-ui");
+      const hasManualUiRow = extractActiveInsertedEntryIds(manualPatch).includes("gokifu-ui");
       const hasGokifu = inBundle || hasManualUiRow;
       if (inBundle && hasManualUiRow) mountIssues.push(`${entry.name}（bundle 与手工 gokifu-ui 行并存 = 双挂载）`);
       if (!hasGokifu) continue;

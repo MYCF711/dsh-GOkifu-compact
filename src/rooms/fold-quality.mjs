@@ -307,9 +307,25 @@ export function sanitizeSummaryIds(text, graph, range) {
     } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
       // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
       protectedRanges.push([matchIndex, actualUrlEnd]);
+    } else {
+      // 外层不是可接受 URI（如 `source:https://example.com/...`）：从 token 内真实 URL 起点重扫，
+      // 不能直接跳到 token 末尾而漏保护内部链接。
+      const innerUrl = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|www\.)/.exec(token);
+      if (innerUrl !== null && innerUrl.index > 0) {
+        uriRe.lastIndex = matchIndex + innerUrl.index;
+        uriMatch = uriRe.exec(src);
+        continue;
+      }
     }
     uriRe.lastIndex = Math.max(matchIndex + 1, actualUrlEnd);
     uriMatch = uriRe.exec(src);
+  }
+  // 可识别的文件坐标（路径:行号，含 Markdown 行内代码里的写法）是凭据引用而非棋谱实体 ID，
+  // 避免 `src/rooms/n999.mjs:42` 被截成 `src/rooms/n?.mjs`；普通正文里的独立 n999 仍校验。
+  const fileCoordRe = /(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_]+:\d+(?::\d+)?/g;
+  fileCoordRe.lastIndex = 0;
+  for (let m = fileCoordRe.exec(src); m !== null; m = fileCoordRe.exec(src)) {
+    protectedRanges.push([m.index, m.index + m[0].length]);
   }
   const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {

@@ -130,7 +130,9 @@ export function parseRange(range) {
   if (text === "") return null;
   const out = [];
   for (const clause of text.split("||")) {
-    const parts = clause.trim().split(/\s+/).filter(Boolean);
+    // 允许比较运算符与版本号之间留空白（npm 语义等价于紧贴写法）：`^ 0.2.0-rc.2`、`> 0.2.0 < 0.3.0-0`。
+    const normalizedClause = clause.trim().replace(/(\^|>=|<=|>|<|=)\s+(?=\d)/g, "$1");
+    const parts = normalizedClause.split(/\s+/).filter(Boolean);
     if (parts.length === 0) return null;
     const bounds = { comparators: [], lower: null, lowerInclusive: true, upper: null, upperInclusive: false };
     const push = (op, version) => bounds.comparators.push({ op, version });
@@ -387,88 +389,55 @@ export function resolveHostDshVersion(options = {}) {
  * @param {{hostVersion?:string|null}} [options]
  * @returns {{ok:boolean, hostVersion:string|null, peersMissing:string[], rangeProblems:string[], enginesProblems:string[], metadataWarnings:string[], enginesDetail:string}}
  */
-/** 把解析后的 clause 视作版本区间并检查 inner 是否被 outer 完全包含（含端点开闭）。 */
+/** 把解析后的 clause 规范化为半开区间 `[start, end)`（start/end 为 null 表示无穷）。 */
 function clauseInterval(clause) {
-  return {
-    lower: clause.lower,
-    lowerInclusive: clause.lower === null ? false : clause.lowerInclusive,
-    upper: clause.upper,
-    upperInclusive: clause.upper === null ? false : clause.upperInclusive,
-  };
+  let start = clause.lower;
+  if (start !== null && !clause.lowerInclusive) {
+    const parsed = parseVersion(start);
+    start = parsed === null ? null : versionSuccessor(parsed);
+  }
+  let end = clause.upper;
+  if (end !== null && clause.upperInclusive) {
+    const parsed = parseVersion(end);
+    end = parsed === null ? null : versionSuccessor(parsed);
+  }
+  return { start, end };
 }
 
-function compareLowerPoints(a, aInc, b, bInc) {
+function compareBoundary(a, b) {
   if (a === null && b === null) return 0;
   if (a === null) return -1;
   if (b === null) return 1;
-  const c = compareVersion(a, b);
-  if (c !== 0) return c;
-  // 同一个版本点：包含端点的一侧起点更早。
-  if (aInc === bInc) return 0;
-  return aInc ? -1 : 1;
+  return compareVersion(a, b);
 }
 
 function mergeClauseIntervals(intervals) {
-  const sorted = [...intervals].sort((a, b) => compareLowerPoints(a.lower, a.lowerInclusive, b.lower, b.lowerInclusive));
+  const sorted = [...intervals].sort((a, b) => compareBoundary(a.start, b.start));
   const merged = [];
   for (const item of sorted) {
     if (merged.length === 0) { merged.push({ ...item }); continue; }
     const cur = merged[merged.length - 1];
-    let connected = false;
-    if (cur.upper === null || item.lower === null) connected = true;
-    else {
-      const c = compareVersion(item.lower, cur.upper);
-      connected = c < 0 || (c === 0 && (cur.upperInclusive || item.lowerInclusive));
-      if (!connected && cur.upperInclusive && item.lowerInclusive) {
-        // semver 中没有 `X.Y.Z` 与 `X.Y.(Z+1)-0` 之间的合法版本：两个区间在版本集合上相邻。
-        const upper = parseVersion(cur.upper);
-        const lower = parseVersion(item.lower);
-        connected = upper !== null && lower !== null
-          && upper.pre.length === 0 && lower.pre.length === 1 && lower.pre[0] === "0"
-          && lower.major === upper.major && lower.minor === upper.minor && lower.patch === upper.patch + 1;
-      }
-    }
+    const connected = cur.end === null || item.start === null || compareBoundary(item.start, cur.end) <= 0;
     if (!connected) { merged.push({ ...item }); continue; }
-    if (cur.upper === null) continue;
-    if (item.upper === null) {
-      cur.upper = null;
-      cur.upperInclusive = false;
+    if (cur.end === null) continue;
+    if (item.end === null) {
+      cur.end = null;
       continue;
     }
-    const c = compareVersion(item.upper, cur.upper);
-    if (c > 0) {
-      cur.upper = item.upper;
-      cur.upperInclusive = item.upperInclusive;
-    } else if (c === 0) {
-      cur.upperInclusive = cur.upperInclusive || item.upperInclusive;
-    }
+    if (compareBoundary(item.end, cur.end) > 0) cur.end = item.end;
   }
   return merged;
 }
 
 function intervalCoversClause(outer, inner) {
-  // 下界：outer 的起点必须不晚于 inner 的起点；同点且 inner 要求包含而 outer 排他则不覆盖。
-  if (inner.lower === null) {
-    if (outer.lower !== null) return false;
-  } else if (outer.lower !== null) {
-    const c = compareVersion(outer.lower, inner.lower);
-    if (c > 0) return false;
-    if (c === 0 && inner.lowerInclusive && !outer.lowerInclusive) return false;
-  }
-  // 上界：outer 的终点必须不早于 inner 的终点；同点且 inner 要求包含而 outer 排他则不覆盖。
-  if (inner.upper === null) {
-    if (outer.upper !== null) return false;
-  } else if (outer.upper !== null) {
-    const c = compareVersion(outer.upper, inner.upper);
-    if (c < 0) return false;
-    if (c === 0 && inner.upperInclusive && !outer.upperInclusive) return false;
-  }
-  return true;
+  const lowerOk = outer.start === null || (inner.start !== null && compareBoundary(outer.start, inner.start) <= 0);
+  const upperOk = outer.end === null || (inner.end !== null && compareBoundary(outer.end, inner.end) >= 0);
+  return lowerOk && upperOk;
 }
 
 function clauseLabel(clause) {
-  const lower = clause.lower === null ? "(-∞" : `${clause.lowerInclusive ? "[" : "("}${clause.lower}`;
-  const upper = clause.upper === null ? "+∞)" : `${clause.upper}${clause.upperInclusive ? "]" : ")"}`;
+  const lower = clause.start === null ? "(-∞" : `[${clause.start}`;
+  const upper = clause.end === null ? "+∞)" : `${clause.end})`;
   return `${lower}, ${upper}`;
 }
 
