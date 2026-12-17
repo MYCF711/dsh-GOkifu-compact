@@ -295,7 +295,7 @@ function makeBackfillHome(id, { eventCount = 3 } = {}) {
   const graphDir = nodePath.join(home, "chess-context");
   const logDir = nodePath.join(home, "sessions", "--fixture--", `session-${id}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: `session-${id}` }];
   for (let seq = 1; seq <= eventCount; seq += 1) {
     events.push({
       seq,

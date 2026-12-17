@@ -27,13 +27,15 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDirLink, inspectSpec, realPathOrNull, removeDirLink, samePath, statLink, toLinkSpec } from "./link-path.mjs";
-import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
+import { createBlockScalarTracker } from "../src/rooms/yaml-block-scalar.mjs";
+import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceAllCompactionBlocks, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, rewriteEngineName, rewriteEngineNamesDetailed, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
 
 // ★ A2-1（2026-10-30）：preset 块格式的唯一事实已搬到 src/rooms/preset-format.mjs（R13 子房间）。
 //   这里保留**同名兼容再导** —— test/ui.test.mjs、test/ui-config.test.mjs、test/install-link.test.mjs
 //   都从 scripts/install.mjs 取这些符号；删掉这行不会让文件加载失败，而是让 ui(38/16)/
 //   ui-config(8/5)/ui-security(19/6) 在**运行期**红（导入得 undefined，不是 SyntaxError）。
-export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS };
+export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS };
+export { rewriteEngineName };
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 /**
@@ -135,25 +137,62 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
   const out = [];
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
   let ownPreset = null;
+  const ownPresets = [];
+  /** 活动 bundle 只认 package.json 的 dsh.bundle.patch 声明；未声明即零份补丁，不偷读包根 cordis.patch.yml。 */
+  const resolveBundlePatchFiles = (pkgDir) => {
+    const manifestPath = nodePath.join(pkgDir, "package.json");
+    let manifest;
+    try {
+      manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
+    } catch {
+      return { files: [] };
+    }
+    const bundle = manifest?.dsh?.bundle;
+    if (bundle === undefined || bundle === null || typeof bundle !== "object" || Array.isArray(bundle)) return { files: [] };
+    if (bundle.patch === undefined) return { files: [] };
+    const declared = typeof bundle.patch === "string" ? [bundle.patch] : bundle.patch;
+    if (!Array.isArray(declared) || !declared.every((item) => typeof item === "string")) return { files: [] };
+    const files = [];
+    const seenReal = new Set();
+    for (const rel of declared) {
+      const patch = nodePath.join(pkgDir, rel);
+      try {
+        if (!nodeFs.statSync(patch).isFile()) continue;
+        // C733（Round18 A1）：不同声明路径可能经符号链接指向同一物理 patch；按 realpath 去重，
+        // 避免同一文件被改两次、或回滚时第二次覆盖掉第一次已恢复的状态。返回物理路径确保写入一致。
+        const real = nodeFs.realpathSync(patch);
+        if (seenReal.has(real)) continue;
+        seenReal.add(real);
+        files.push(real);
+      } catch {
+        /* 缺失项跳过（发现函数不抛） */
+      }
+    }
+    return { files };
+  };
   for (const bundle of readProfileBundles(profileDir)) {
-    const file = nodePath.join(profileDir, "node_modules", bundle, "cordis.patch.yml");
-    const text = readTextOrNull(file);
-    if (text === null) continue;
-    const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
-    if (bundle === PKG_NAME) {
-      // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-      if (declaresPreset && text.includes(ENTRY_ID)) ownPreset = { name: bundle, file, text };
-      continue;
-    } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-    out.push({ name: bundle, file, text });
+    const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
+    const patchState = resolveBundlePatchFiles(pkgDir);
+    for (const file of patchState.files) {
+      const text = readTextOrNull(file);
+      if (text === null) continue;
+      const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
+      if (bundle === PKG_NAME) {
+        // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
+        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text });
+        continue;
+      } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
+      out.push({ name: bundle, file, text });
+    }
   }
+  const allOwn = () => (ownPreset === null ? ownPresets : [ownPreset, ...ownPresets]);
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
   // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩这个）。
-  if (out.length > 0) return ownPreset === null ? out : [...out, ownPreset];
+  if (out.length > 0) return [...out, ...allOwn()];
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
-  if (!nodeFs.existsSync(root)) return ownPreset === null ? [] : [ownPreset];
+  if (!nodeFs.existsSync(root)) return allOwn();
   try {
     for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -163,9 +202,9 @@ export function presetsWithCompaction(dshHome, profile = "desktop") {
       if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text });
     }
   } catch {
-    return ownPreset === null ? [] : [ownPreset];
+    return allOwn();
   }
-  return ownPreset === null ? out : [...out, ownPreset];
+  return [...out, ...allOwn()];
 }
 
 export function backupFile(file, ts = Date.now()) {
@@ -194,19 +233,105 @@ export function revertPreset(file, log = console.log) {
   return true;
 }
 
-/** 旧版本残留：有我们的 name，但 id 还是别的（例如 chess-context）。只改 id 行。 */
+/** 确认属于旧版引擎成员的 id 白名单（UI 成员 gokifu-ui 等绝不在内）。 */
+const LEGACY_ENGINE_IDS = new Set(["chess-context"]);
+const ENGINE_NAME_FIELD_RE = /^(?:['"]?)(?:dsh-gokifu-compact\/engine)(?:['"]?)$/;
+
+/**
+ * 旧版本残留：只迁移确认旧引擎成员（旧 id 白名单 + 同一成员内 `name: dsh-gokifu-compact/engine`）。
+ * 仅凭附近几行出现包名会误伤 `gokifu-ui`；块标量正文里的示例也不是真实成员。
+ */
 function renameLegacyId(text) {
   const lines = text.split("\n");
-  let changed = false;
+  const tracker = createBlockScalarTracker();
+  const kinds = lines.map((line) => tracker.skipLineKind(line.replace(/\r$/, "")));
+  const isSkipped = (i) => kinds[i]?.blockScalar === true;
+  const isBlankOrComment = (line) => line.trim() === "" || /^\s*#/.test(line);
+  const parseField = (line, expectedIndent) => {
+    const clean = line.replace(/\r$/, "");
+    const lead = (/^\s*/.exec(clean) ?? [""])[0].length;
+    if (expectedIndent !== null && lead !== expectedIndent) return null;
+    const content = clean.slice(lead);
+    const m = /^(id|name)\s*:\s*(.*?)\s*(?:#.*)?$/.exec(content);
+    if (m === null) return null;
+    let value = m[2].trim();
+    if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) value = value.slice(1, -1);
+    return { key: m[1], value, lead };
+  };
+  const memberEngineName = (dashLineIndex, dashIndent, fieldIndent, skipStart = -1) => {
+    for (let j = dashLineIndex + 1; j < lines.length; j += 1) {
+      if (j === skipStart || isSkipped(j)) continue;
+      if (isBlankOrComment(lines[j])) continue;
+      const lead = (/^\s*/.exec(lines[j].replace(/\r$/, "")) ?? [""])[0].length;
+      if (lead <= dashIndent) break;
+      if (lead !== fieldIndent) continue;
+      const field = parseField(lines[j], fieldIndent);
+      if (field?.key === "name") {
+        const value = field.value;
+        if (ENGINE_NAME_FIELD_RE.test(value) || value === "dsh-chess-context/engine" || value === PKG_NAME) {
+          return { lineIndex: j, value };
+        }
+        return null;
+      }
+    }
+    return null;
+  };
+  const migrateConfirmedMemberName = (info) => {
+    if (info === null || info.value === `${PKG_NAME}/engine`) return;
+    const rawName = lines[info.lineIndex].replace(/\r$/, "");
+    const crName = lines[info.lineIndex].endsWith("\r") ? "\r" : "";
+    const leadName = (/^\s*/.exec(rawName) ?? [""])[0];
+    const rest = rawName.slice(leadName.length);
+    const m = /^name([ \t]*:[ \t]*)(.*?)([ \t]+#.*)?$/.exec(rest);
+    if (m === null) return;
+    lines[info.lineIndex] = `${leadName}name${m[1]}'${PKG_NAME}/engine'${m[3] ? ` ${m[3].trim()}` : ""}${crName}`;
+  };
   for (let i = 0; i < lines.length; i += 1) {
-    const m = /^(\s*)- id:\s*([A-Za-z0-9._-]+)\s*$/.exec(lines[i]);
-    if (!m || m[2] === ENTRY_ID) continue;
-    const near = lines.slice(i, i + 3).join("\n");
-    if (!near.includes(PKG_NAME)) continue;
-    lines[i] = `${m[1]}- id: ${ENTRY_ID}`;
-    changed = true;
+    if (isSkipped(i)) continue;
+    const raw = lines[i].replace(/\r$/, "");
+    const cr = lines[i].endsWith("\r") ? "\r" : "";
+    const dashField = /^(\s*)-[ \t]+id[ \t]*:[ \t]*([A-Za-z0-9._-]+)[ \t]*(?:#.*)?$/.exec(raw);
+    if (dashField) {
+      if (!LEGACY_ENGINE_IDS.has(dashField[2])) continue;
+      const dashIndent = dashField[1].length;
+      // 正则匹配前缀本身已包含成员的前导空白，直接取前缀长度，不能重复加 dashIndent。
+      const fieldIndent = (/^\s*-[ \t]*/.exec(raw) ?? ["- "])[0].length;
+      const nameInfo = memberEngineName(i, dashIndent, fieldIndent);
+      if (nameInfo === null) continue;
+      migrateConfirmedMemberName(nameInfo);
+      const comment = /\s+(#.*)$/.exec(raw)?.[1];
+      const prefix = /^(\s*-[ \t]+id[ \t]*:[ \t]*)/.exec(raw)?.[1] ?? `${dashField[1]}- id: `;
+      const trailingSpace = (!comment && /[ \t]+$/.test(raw)) ? raw.match(/[ \t]+$/)[0] : "";
+      lines[i] = `${prefix}${ENTRY_ID}${trailingSpace}${comment ? " " + comment : ""}${cr}`;
+      continue;
+    }
+    const standalone = /^(\s*)-[ \t]*(?:#.*)?$/.exec(raw);
+    if (!standalone) continue;
+    const dashIndent = standalone[1].length;
+    let idIndex = -1;
+    let fieldIndent = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (isSkipped(j)) continue;
+      if (isBlankOrComment(lines[j])) continue;
+      const lineLead = (/^\s*/.exec(lines[j].replace(/\r$/, "")) ?? [""])[0].length;
+      if (lineLead <= dashIndent) break;
+      const field = parseField(lines[j], null);
+      if (field !== null && fieldIndent < 0) fieldIndent = field.lead;
+      if (field?.key === "id" && fieldIndent === field.lead) { idIndex = j; break; }
+    }
+    if (idIndex < 0 || fieldIndent < 0) continue;
+    const idField = parseField(lines[idIndex], fieldIndent);
+    if (!idField || !LEGACY_ENGINE_IDS.has(idField.value)) continue;
+    const nameInfo = memberEngineName(i, dashIndent, fieldIndent, idIndex);
+    if (nameInfo === null) continue;
+    migrateConfirmedMemberName(nameInfo);
+    const idRaw = lines[idIndex].replace(/\r$/, "");
+    const idCr = lines[idIndex].endsWith("\r") ? "\r" : "";
+    const comment = /\s+(#.*)$/.exec(idRaw)?.[1];
+    lines[idIndex] = `${" ".repeat(fieldIndent)}id: ${ENTRY_ID}${comment ? " " + comment : ""}${idCr}`;
   }
-  return changed ? lines.join("\n") : null;
+  const next = lines.join("\n");
+  return next === text ? null : next;
 }
 
 /**
@@ -371,7 +496,17 @@ export function run(argv = process.argv.slice(2)) {
     return 1;
   }
 
-  const targets = presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true));
+  // `--preset` 名称筛选之后再按物理文件去重：不同 bundle/声明路径可经软链接指向同一份 preset，
+  // 同一物理文件在一次 install/revert 中只能被修改/备份/还原一次。
+  const targets = [];
+  const seenTargetReal = new Set();
+  for (const candidate of presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true))) {
+    let real = candidate.file;
+    try { real = nodeFs.realpathSync(candidate.file); } catch { /* 保留原路径 */ }
+    if (seenTargetReal.has(real)) continue;
+    seenTargetReal.add(real);
+    targets.push(candidate);
+  }
   if (targets.length === 0) {
     // 两代都找过：新版看 profile 的 dsh.profile.bundles，旧版看 preset-bundles/ —— 报错要把两处都点出来。
     console.error(
@@ -424,6 +559,19 @@ export function run(argv = process.argv.slice(2)) {
     }
   }
 
+  // 链接重建后必须按新 profile 链接重新发现真实补丁路径；否则会继续备份/写入旧 checkout 的目标。
+  if (!copiedInstall) {
+    targets.length = 0;
+    seenTargetReal.clear();
+    for (const candidate of presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true))) {
+      let real = candidate.file;
+      try { real = nodeFs.realpathSync(candidate.file); } catch { /* 保留原路径 */ }
+      if (seenTargetReal.has(real)) continue;
+      seenTargetReal.add(real);
+      targets.push(candidate);
+    }
+  }
+
   /* 依赖声明：不能只看「有没有这个键」，必须解析到真实目标。
      键存在但指向不存在的目录 = 重装即坏（pnpm 只 WARN、退出码 0、不建链接）。 */
   if (!copiedInstall) {
@@ -455,59 +603,40 @@ export function run(argv = process.argv.slice(2)) {
     }
   }
 
-  /* ② 换 preset 里的压缩后端 */
+  /* ② 换 preset 里的压缩后端（按文件内声明成员逐个处理；物理文件已去重） */
   for (const t of targets) {
-    const hasOurs = t.text.includes(PKG_NAME);
-    const hasOurId = /^\s*- id: gokifu-compact\s*$/m.test(t.text);
-    const hasEngineName = t.text.includes(`${PKG_NAME}/engine`);
-    if (hasOurs && hasOurId && hasEngineName) {
+    let current = t.text;
+    const actions = [];
+    // 旧 name 迁移必须处理文件里的每个引擎成员，而不是只看第一个块。
+    const migrated = rewriteEngineNamesDetailed(current);
+    if (!migrated.ok) {
+      log(`  ! ${t.file}: 无法确认部分引擎 name 行边界，保留该成员原样（其余成员继续处理）`);
+    } else if (migrated.changed) {
+      current = migrated.text;
+      actions.push(`引擎名迁移为 ${PKG_NAME}/engine`);
+    }
+    // 旧 id 也逐个成员处理（不限文件里是否已有其它已转换成员）。
+    const renamed = renameLegacyId(current);
+    if (renamed !== null) {
+      current = renamed;
+      actions.push(`旧 id 改名为 ${ENTRY_ID}`);
+    }
+    const converted = replaceAllCompactionBlocks(current, engineBlock());
+    if (converted.count > 0) {
+      current = converted.text;
+      actions.push(`compaction-basic → ${ENTRY_ID}（${converted.count} 处）`);
+    }
+    if (actions.length === 0) {
       log(`  · ${nodePath.basename(nodePath.dirname(t.file))}: 已是 ${ENTRY_ID}，跳过`);
       continue;
     }
-    if (hasOurs && hasOurId && !hasEngineName) {
-      // 迁移：v1.8 之前 preset 里写的是包根名（那时根就是引擎）；现在根是 UI，引擎在 /engine。
-      const parsed = parseEngineBlock(t.text);
-      const next = parsed === null ? null : t.text.replace(parsed.raw, renderEngineBlock(parsed.config, parsed.indent));
-      if (next === null) {
-        log(`  ! ${t.file}: 找不到引擎块，跳过迁移`);
-        continue;
-      }
-      if (dryRun) {
-        log(`  [dry] ${t.file}: 引擎名迁移为 ${PKG_NAME}/engine`);
-        continue;
-      }
-      const backup = backupFile(t.file);
-      nodeFs.writeFileSync(t.file, next, "utf8");
-      log(`  ✓ ${t.file} 引擎名迁移为 ${PKG_NAME}/engine（备份 ${nodePath.basename(backup)}）`);
-      continue;
-    }
-    if (hasOurs && !hasOurId) {
-      const renamed = renameLegacyId(t.text);
-      if (renamed === null) {
-        log(`  ! ${t.file}: 有 ${PKG_NAME} 但找不到可改的旧 id 行，跳过（请手工检查）`);
-        continue;
-      }
-      if (dryRun) {
-        log(`  [dry] ${t.file}: 旧 id 改名为 ${ENTRY_ID}`);
-        continue;
-      }
-      const backup = backupFile(t.file);
-      nodeFs.writeFileSync(t.file, renamed, "utf8");
-      log(`  ✓ ${t.file} 已把旧 id 改名为 ${ENTRY_ID}（备份 ${nodePath.basename(backup)}）`);
-      continue;
-    }
-    const next = replaceCompactionBlock(t.text, engineBlock());
-    if (next === null) {
-      log(`  ! ${t.file}: 找不到 compaction-basic 块，跳过`);
-      continue;
-    }
     if (dryRun) {
-      log(`  [dry] ${t.file}: compaction-basic → ${ENTRY_ID}`);
+      log(`  [dry] ${t.file}: ${actions.join("；")}`);
       continue;
     }
     const backup = backupFile(t.file);
-    nodeFs.writeFileSync(t.file, next, "utf8");
-    log(`  ✓ ${t.file} 已换后端（备份 ${nodePath.basename(backup)}）`);
+    nodeFs.writeFileSync(t.file, current, "utf8");
+    log(`  ✓ ${t.file}：${actions.join("；")}（备份 ${nodePath.basename(backup)}）`);
   }
 
   /* ③ 挂 UI 的 host 半：**bundle 通道优先**（本包自带 cordis.patch.yml，声明在 dsh.bundle.patch）。

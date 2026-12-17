@@ -17,7 +17,7 @@
 | `重启验收清单-2026-11-02.md` | 人工整理（**1.17.6 版**：8 步判断新代码是否接管，每步给期望输出与不符处置） | 2026-11-02 | ①版本/进程 ②三条等重启的观测（注入动作 / fold 缓存命中 / 我们的指令占输入 / 归档收尾）③面板两卡+已修正失败 ④补账 dryRun→真跑 ⑤**真的归档一个会话**看 `closeout`（C216 最终判据）⑥bench 417 + graph-audit + boundary + handoff ⑦legacy foldMark（须先退出 DSH）⑧全套回归 971 passed |
 | `发布核对-2026-11-02.md` | 只读核对（`npm view` / `npm pack --dry-run` / `git tag` / `check-maintenance`） | 2026-11-02 | 本地 **1.17.1** vs registry **1.16.0**（1.17.0/1.17.1 均未发布）；8 个 tag 最后一个 `v1.16.0`；`check-maintenance` 失败 1；pack **128 files / 2.8 MB** 且全部来自 git 跟踪；附三步发布命令与逐步回滚 |
 | `变更审查包-C110-C140-2026-11-02.md` | 人工整理（把本轮 31 条提交按「行为变更 / 只增判据 / 文档判据」分开 + 5 个请审查者回答的问题） | 2026-11-02 | 供独立审查视角逐条挑错：B1–B7 行为变更（含 **B2 会删文件**）、随机化判据的假红/假绿风险、**已标注的 4 条诚实缺口**、边界自查 |
-| `持续优化-总览-2026-11-02.md` | 人工汇总（C1–C706 六条线 + 剩余待办；条目数只认仓库根 CHANGELOG 当次，不在本行抄第二份） | 2026-11-02 | 六条线的 2 分钟版：压缩质量/边界审计/落盘回滚/发布共存/文档一致性/调研否决；**唯一待办 = 重启 DSH** |
+| `持续优化-总览-2026-11-02.md` | 人工汇总（C1–C741 六条线 + 剩余待办；条目数只认仓库根 CHANGELOG 当次，不在本行抄第二份） | 2026-11-02 | 六条线的 2 分钟版：压缩质量/边界审计/落盘回滚/发布共存/文档一致性/调研否决；**唯一待办 = 重启 DSH** |
 | `k2-prune-ab-2026-11-06.json` | `node scripts/tool-result-prune-ab.mjs --home <DSH_HOME> --limit 10 --json`（只读离线 A/B） | 2026-11-06 | **已取代（SUPERSEDED）**：旧 10 会话因 raw/ norm 空白差异误报 14/23 条 missing；原 failureRecall **80.23%→77.26%** 与 REJECT 不再作为结论；仅保留作历史 |
 | `k32-snippet-normalization-2026-11-06.json` | 修复后 `isRememberedByGraph` + 受控 K-2（≤5MB、排除当前会话） | 2026-11-06 | P2：285 条 snippet，raw 缺 **14** → 归一化后缺 **0**；K-2 受控 10 会话 saved≈**1,122,809 tok**，failure/constraint **1→1**，**CANDIDATE**；仍不默认开启、未跑 reader |
 | `k2-controlled-2026-11-06.json` | 受控 K-2 原始输出（`MAX_MB=5`、排除当前根会话、10 条） | 2026-11-06 | evaluated=10 / failureEdges=30 / constraints=32；baseline 2,025,951 tok → every-step 903,142 tok，saved **1,122,809**；failure/constraint 1→1；decision=CANDIDATE；无会话 id |
@@ -81,6 +81,7 @@
 | `fold触发验证.json` / `.md` | `node test/real-fold-trigger.mjs`（真实模型） | 2026-11-02T18:50Z | 自动 fold 触发 5/5 + **fold-fields 字段 gate = 6/6**；字段样例 `closure n/e=22/1 preGraph=false graphNodes=26 boundary={overlapping:1,openAtEnd:0,unsettled:0}`；保真度 cRecall=1 / fRecall=0（桩 prompt，见 qualityNote） |
 | `真实模型测试.json` / `.md` | `node test/real-model.mjs --runs 3` | 2026-11-01T15:13Z | 失败边 **6.67/8 vs 官方 5.67/8**；**约束 2/2 vs 官方 0/2**；续跑 8/8；热上下文 594 prompt tokens |
 
+| `dsh-0.3.0-rc.3-baseline.json` | 解包 npm `@deepseek-ai/dsh@0.3.0-rc.3` 关键包对比 + 隔离 `DSH_HOME` 装本包 tgz / `--dump-config` / 启动验证 | 2026-12-16 | DSH **0.3.0-rc.3** 兼容：四个核心包与 rc.1 源码一致，四个被接管 preset 文件哈希与 rc.1 相同，仓库 patch 现算逐字一致（23731 B / sha256 `1cea76ea…`）；rc.3 chat/CUA 新配置不接管（H6 守住）；隔离安装、配置 dump 与 web 启动成功（buildId `10b5cdb8…`，ui-route state=open） |
 ---
 
 ## ⚠ 历史（1.15 及更早，**数字不要当现值**）

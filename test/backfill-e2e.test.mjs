@@ -22,10 +22,14 @@ tests["C598 自动补账端到端：合成 target 也能真的折出 foldMark"] 
   const { Engine } = await load();
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "bf-e2e-"));
   const sid = "bf-e2e";
+  const previousProfile = process.env.DSH_PROFILE;
+  let realFetch = null;
+  process.env.DSH_PROFILE = "desktop";
+  try {
   // ① 会话日志（离线补折唯一的数据源）
   const logDir = nodePath.join(home, "sessions", "--ws--", `session-${sid}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: `session-${sid}` }];
   for (let i = 1; i <= 200; i += 1) {
     events.push({ seq: i, type: i % 2 ? "user/message" : "assistant/message", data: { message: { content: [{ type: "text", text: `第 ${i} 步：把构建跑通` }] } } });
   }
@@ -86,7 +90,7 @@ tests["C598 自动补账端到端：合成 target 也能真的折出 foldMark"] 
   //   （真机：`Error: cannot get required service "llm" in inactive context`）
   //   ⇒ 必须自动回退到本地网关 HTTP 直连（C599）。
   let httpCalls = 0;
-  const realFetch = globalThis.fetch;
+  realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     httpCalls += 1;
     const body = JSON.parse(String(init?.body ?? "{}"));
@@ -133,8 +137,12 @@ tests["C598 自动补账端到端：合成 target 也能真的折出 foldMark"] 
   const state = JSON.parse(nodeFs.readFileSync(stateFile, "utf8"));
   t.eq(Array.isArray(state.results) && state.results.length >= 1, true, "状态文件要有每个会话的结局");
   t.eq(state.results.every((x) => x.error === null || x.error === undefined), true, "结局里不许有 error");
-  globalThis.fetch = realFetch;
   // ★ C600：**不许直连网关端口**（C500 红线）—— 这条守卫改成"一张 fetch 都不许打"
   t.eq(httpCalls, 0, `不许直连网关（实际打了 ${httpCalls} 次）`);
-  nodeFs.rmSync(home, { recursive: true, force: true });
+  } finally {
+    if (realFetch !== null) globalThis.fetch = realFetch;
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
 };

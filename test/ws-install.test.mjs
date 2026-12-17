@@ -222,7 +222,7 @@ tests["S10c-3 manifestError 进 ✗ 详情：profile/package.json 缺失时说�
     t.includes(declares.detail, "profile/package.json 不存在");
     t.includes(declares.detail, nodePath.join(home, "profiles", "desktop", "package.json"));
     t.includes(resolves.detail, "profile/package.json 不存在");
-    t.eq(result.checks.length, 19, "缺清单时检查项数量仍必须是 19（门禁才可比对；19 = 18 + 用户层 patch 遮蔽检查）");
+    t.eq(result.checks.length, 19, "缺清单时检查项数量仍必须是 19（19 = 18 + 用户层 patch 遮蔽检查；装不上包就读不到 manifest，C707 那项要包在才判，所以这里仍 19）");
     t.eq(result.failed, 18, "空 home ⇒ 18 项全红");
 
     // 清单在但不是 JSON ⇒ manifestError 必须分档说「不是合法 JSON」（不是笼统的「读不到」）
@@ -234,7 +234,7 @@ tests["S10c-3 manifestError 进 ✗ 详情：profile/package.json 缺失时说�
     t.notIncludes(st.manifestError, "不存在");
     // verify-install 这边：清单读不出内容时不许谎报绿灯（dsh.profile.bundles 那条必须跟着红）
     const bad = verify(home);
-    t.eq(bad.checks.length, 19, "坏 JSON 时检查项数量仍 19");
+    t.eq(bad.checks.length, 19, "坏 JSON 时检查项数量仍 19（同上：读不到 manifest 就没有 C707 那项）");
     t.eq(bad.failed, 18, "坏 JSON ⇒ 18 项全红");
     const badDeclares = named(bad, "profile/package.json 声明了本包依赖");
     t.includes(badDeclares.detail, "不是合法 JSON");
@@ -413,14 +413,14 @@ tests["S10c-5 分档函数边界：dir 是文件 / package.json 是目录 / 读�
 
 /* ═════════════════════ S10e · 缺失形态占位红 + EOF 换行 ═════════════════════ */
 
-tests["S10e-1 preset 缺失：4 条占位红 + 1 条路径，总数仍 19"] = (t) => {
+tests["S10e-1 preset 缺失：4 条占位红 + 1 条路径，总数仍 20"] = (t) => {
   const fixture = makeHealthyHome("s10e1");
   try {
     rmrf(nodePath.join(fixture.home, "preset-bundles"));
     const result = verify(fixture.home);
     const presetFile = nodePath.join(fixture.home, "preset-bundles", PRESET, "cordis.patch.yml");
     t.ok(!nodeFs.existsSync(presetFile), "前置：预设文件应不存在");
-    t.eq(result.checks.length, 19, "检查项数量");
+    t.eq(result.checks.length, 20, "检查项数量");
     const presetChecks = result.checks.filter((c) => c.name.startsWith("preset "));
     t.eq(presetChecks.length, 5, "preset 组必须是 5 条（1 条路径 + 4 条占位）");
     t.ok(presetChecks.every((c) => c.ok === false), "preset 组 5 条必须全红");
@@ -439,14 +439,15 @@ tests["S10e-1 preset 缺失：4 条占位红 + 1 条路径，总数仍 19"] = (t
   }
 };
 
-tests["S10e-2 profile/package.json 缺失：5 条占位红（首条带路径），总数仍 19，且首条不是含糊话"] = (t) => {
+tests["S10e-2 profile/package.json 缺失：5 条占位红（首条带路径），总数仍 20，且首条不是含糊话"] = (t) => {
   const fixture = makeHealthyHome("s10e2");
   try {
     const profilePkg = nodePath.join(fixture.profileDir, "package.json");
     nodeFs.rmSync(profilePkg);
-    const result = verify(fixture.home);
+    // 固定稳定宿主版本：外部若带 DSH_RUNTIME_VERSION=0.2.1-rc.5，C707 预发布警告会占掉一个成功项。
+    const result = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1" });
     t.ok(!nodeFs.existsSync(profilePkg), "前置：清单应不存在");
-    t.eq(result.checks.length, 19, "检查项数量");
+    t.eq(result.checks.length, 20, "检查项数量（包仍能加载，C707 那项在）");
     // ② 组：从「声明了本包依赖」到「UI 挂载通道二选一」共 5 条
     const names = [
       "profile/package.json 声明了本包依赖",
@@ -466,9 +467,9 @@ tests["S10e-2 profile/package.json 缺失：5 条占位红（首条带路径）�
     // 旧版这条只说 "profile/package.json 不存在：<路径>"；新版必须带上 manifestError 的整句（含路径与原因）
     t.includes(first.detail, `不存在：${profilePkg}`);
     // 检查顺序恒定：①7 条（含 F1 的 3 条版本闸） → ②5 条 → ③④⑤5 条 → ⑥1 条 + ⑦用户层遮蔽 1 条 = 19
-    t.eq(result.checks.length, 19, "顺序与数量都要恒定");
+    t.eq(result.checks.length, 20, "顺序与数量都要恒定");
     t.eq(result.failed, 5, "只有 ② 组 5 条红、①③④⑤⑥ 仍绿（其余部分没被牵连）");
-    t.ok(result.checks.filter((c) => c.ok).length === 14, "绿项必须是 14 条（19 - 5 红）");
+    t.ok(result.checks.filter((c) => c.ok).length === 15, "绿项必须是 15 条（20 - 5 红）");
     // 反例：清单缺失时，②组第一项以外的 4 条不能各说各话
     for (const c of result.checks.filter((x) => names.slice(1).includes(x.name))) {
       t.includes(c.detail, "profile/package.json 不存在");
@@ -819,7 +820,7 @@ tests["F1-1 范围语义与宿主一致：^0.2.0-rc.2 收 0.2.1-rc.5，精确 0.
   t.ok(!satisfies("0.2.1-rc.5", "0.2.0-rc.2"), "精确 0.2.0-rc.2 必须不收 0.2.1-rc.5 —— 这就是装不回去的硬墙");
   t.ok(satisfies("0.2.0-rc.2", "^0.2.0-rc.2"), "下界分支也别漏");
   t.ok(satisfies("0.2.1", "^0.2.0-rc.2"), "正式版 0.2.1 也在范围内");
-  t.ok(!satisfies("0.3.0-rc.1", "^0.2.0-rc.2"), "caret 上界是 <0.3.0-0：下一个版本的预发布不收");
+  t.ok(!satisfies("0.3.0-rc.3", "^0.2.0-rc.2"), "caret 上界是 <0.3.0-0：下一个版本的预发布（当前最新 rc.3）不收");
 };
 
 tests["F1-2 健康清单在宿主 0.2.1-rc.5 上过闸；旧形状（精确钉死）必须红"] = (t) => {
@@ -868,7 +869,38 @@ tests["F1-4 缺 engines.dsh / engines 与 peer 口径不一致 → 各自红（�
   t.ok(bad.enginesProblems.some((line) => line.includes("口径不一致")), bad.enginesProblems.join("；"));
 };
 
-tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.1-rc.5 下 19/19 全绿，改回精确钉死即转红"] = (t) => {
+tests["F1-4b 范围交集语义：caret/精确版不覆盖已有边界，<= 不放松排他上界，排他下界与同形 peer 自洽"] = (t) => {
+  t.eq(satisfies("0.2.1", ">=0.3.0 ^0.2.0"), false, "caret 下界不能覆盖更紧的 >=0.3.0");
+  t.eq(satisfies("0.4.0", "<0.3.0 =0.4.0"), false, "精确版不能覆盖更紧的 <0.3.0");
+  t.eq(satisfies("0.2.1", "^0.2.0"), true, "单独 caret 语义不变");
+  t.eq(satisfies("0.4.0", "=0.4.0"), true, "单独精确版语义不变");
+  t.eq(satisfies("0.3.0", ">=0.2.0 <0.3.0 <=0.3.0"), false, "<= 与已有 < 同界时必须保留排他限制");
+  t.eq(satisfies("0.3.0", ">=0.2.0 <=0.3.0"), true, "单独 <= 仍接受相等上界");
+
+  const exclusiveRange = ">0.2.0 <0.3.0";
+  const peersExclusive = Object.fromEntries(DSH_PEERS.map((name) => [name, exclusiveRange]));
+  const exclusiveOk = evaluateManifest(
+    manifestFixture({
+      engines: { node: ">=20", dsh: exclusiveRange },
+      peerDependencies: { ...manifestFixture().peerDependencies, ...peersExclusive },
+    }),
+    { hostVersion: "0.2.1" },
+  );
+  t.eq(exclusiveOk.ok, true, `同样排他范围不该误报口径不一致：${JSON.stringify(exclusiveOk.enginesProblems)}`);
+
+  const inclusiveRange = ">=0.2.0 <0.3.0";
+  const peersInclusive = Object.fromEntries(DSH_PEERS.map((name) => [name, inclusiveRange]));
+  const inclusiveOk = evaluateManifest(
+    manifestFixture({
+      engines: { node: ">=20", dsh: inclusiveRange },
+      peerDependencies: { ...manifestFixture().peerDependencies, ...peersInclusive },
+    }),
+    { hostVersion: "0.2.1" },
+  );
+  t.eq(inclusiveOk.ok, true, `同样包含范围应通过：${JSON.stringify(inclusiveOk.enginesProblems)}`);
+};
+
+tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.1-rc.5 下 20 项、0 个失败并保留 C707 警告，改回精确钉死即转红"] = (t) => {
   const fixture = makeHealthyHome("f1-5");
   try {
     const result = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1-rc.5" });
@@ -877,8 +909,12 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
       t.ok(check !== undefined, `「${fragment}」这条不许消失（少了 = 闸门没查）`);
       t.ok(check?.ok === true, `「${fragment}」在健康夹具上必须绿：${check?.detail}`);
     }
-    t.eq(result.checks.length, 19, "检查项数量");
-    t.eq(result.failed, 0, `健康夹具应 0 红：${result.checks.filter((c) => !c.ok).map((c) => `${c.name} — ${c.detail}`).join(" / ")}`);
+    t.eq(result.checks.length, 20, "检查项数量");
+    t.eq(result.failed, 0, `健康夹具应 0 个失败：${result.checks.filter((c) => !c.ok).map((c) => `${c.name} — ${c.detail}`).join(" / ")}`);
+    const c707 = named(result, "范围在标准 semver 下也成立");
+    t.eq(c707?.ok, false, "0.2.1-rc.5 在标准预发布语义下应触发 C707 警告");
+    t.eq(c707?.severity, "warn", "C707 警告不得标绿或算成失败");
+    t.includes(c707?.detail ?? "", "标准", "警告详情要说明声明面的标准 semver 问题");
 
     // 反例：把夹具清单改回精确钉死 ⇒ 版本闸必须转红（证明这 3 条不是常量绿）
     const pkgFile = nodePath.join(fixture.pkgSrc, "package.json");
@@ -887,7 +923,93 @@ tests["F1-5 verify-install 真的挂上了这 3 条判据，健康夹具在 0.2.
     write(pkgFile, JSON.stringify(manifest, null, 2) + "\n");
     const after = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.2.1-rc.5" });
     t.eq(named(after, "peer 范围覆盖宿主版本")?.ok, false, "精确钉死 ⇒ 版本闸这条必须红");
-    t.eq(after.failed, 1, "只该红这一条（其余判据不受影响）");
+    t.eq(named(after, "engines.dsh 存在且与 peer 口径一致")?.ok, false, "精确钉死的 peer 区间不覆盖 engines.dsh 范围 ⇒ 口径一致闸同样红");
+    t.eq(after.failed, 2, "版本闸与 engines/peer 口径闸各红一条（其余判据不受影响）");
+
+    // 反例：四条 peer 与 engines.dsh 都是 ^0.2.0、宿主 0.3.0 ⇒ 宽松检查失败，严格检查没跑，
+    // 标准 semver 这一项必须显示「未核对」而不是绿灯通过。
+    for (const key of Object.keys(manifest.peerDependencies)) manifest.peerDependencies[key] = "^0.2.0";
+    manifest.engines.dsh = "^0.2.0";
+    write(pkgFile, JSON.stringify(manifest, null, 2) + "\n");
+    const failedLoose = verifyInstall({ dshHome: fixture.home, profile: "desktop", preset: PRESET, dshVersion: "0.3.0" });
+    t.eq(named(failedLoose, "peer 范围覆盖宿主版本")?.ok, false, "0.3.0 不在 ^0.2.0 内 ⇒ 版本闸必须红");
+    const meta = named(failedLoose, "范围在标准 semver 下也成立");
+    t.eq(meta?.ok, false, "前置检查失败时这一项不能报通过");
+    t.eq(meta?.severity, "warn", "未核对不额外放大 failed（其余闸门已经红了）");
+    t.includes(meta?.detail ?? "", "未核对", "详情要明确写未核对");
+  } finally {
+    fixture.cleanup();
+  }
+};
+
+/* ═════════════════════ 1.21.0 · file:*.tgz 本地 tarball ═════════════════════ */
+
+tests["TGZ-1 file:…tgz 本地 tarball 规格：目标是个 .tgz 文件也是合法安装（pnpm 解包进 node_modules）"] = (t) => {
+  const fixture = makeHealthyHome("tgz");
+  try {
+    const { home, profileDir } = fixture;
+    // 把「链接安装」改成「tgz 安装」：依赖写 file:*.tgz（绝对路径 + 正斜杠），node_modules 里是解包后的真目录
+    const tgz = nodePath.join(home, "packages", "dsh-gokifu-compact-1.20.1.tgz");
+    write(tgz, "pretend-tarball");
+    const nm = nodePath.join(profileDir, "node_modules", PKG);
+    nodeFs.rmSync(nm, { recursive: true, force: true });
+    writePkg(nm); // 真目录（pnpm 解包结果），不是 junction
+    const pkgFile = nodePath.join(profileDir, "package.json");
+    const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
+    pkg.dependencies[PKG] = `file:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+
+    const st = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(st.local, true, "file: 按本地规格处理");
+    t.eq(st.spec.target.isTarball, true, "目标认成 tarball");
+    t.ok(st.checks.specResolves, "tgz 解析成功（旧判据要求「必须是目录」在这里是红的）");
+    t.eq(st.checks.packageMatches, true, "包名改看 node_modules 那一侧");
+    t.eq(st.checks.linkConsistent, true, "解包目录在 profile 内、包名对 ⇒ 一致");
+    t.eq(st.failure, null, `不该有失败原因：${st.failure}`);
+
+    const r = verify(home);
+    const resolveCheck = named(r, "依赖规格解析后目标存在");
+    t.ok(resolveCheck?.ok === true, `verify-install 的解析检查必须绿：${resolveCheck?.detail}`);
+    t.includes(resolveCheck.detail, "tarball", "详情要说清是本地 tarball");
+    const packageCheck = named(r, "解析到的包名是本包");
+    t.ok(packageCheck?.ok === true, "tarball 包名检查必须绿");
+    t.includes(packageCheck.detail, PKG, "健康 tarball 的包名详情要显示真实包名");
+    t.ok(!packageCheck.detail.includes("包名读不出"), "健康 tarball 不该显示包名读不出");
+
+    // 负例：普通文件（不是 .tgz）仍按「解析到的不是目录」判红 —— 不放水
+    const plain = nodePath.join(home, "packages", "不是包.txt");
+    write(plain, "x");
+    pkg.dependencies[PKG] = `file:${plain.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    const bad = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(bad.checks.specResolves, false, "非 .tgz 的普通文件仍不可解析");
+    t.includes(bad.failure, "解析到的不是目录");
+
+    // 负例：`link:` 指向 .tgz 是目录规格，不许按 file: tarball 放行
+    pkg.dependencies[PKG] = `link:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    const linkSpec = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(linkSpec.spec.target.isTarball, false, "link: 指向 .tgz 不能认成 tarball");
+    t.eq(linkSpec.checks.specResolves, false, "link: 必须指向目录，普通文件应判红");
+    t.includes(linkSpec.failure, "解析到的不是目录");
+
+    // 失败诊断：tarball 解包目录里包名读不出时，应报解包目录而不是 .tgz 文件路径
+    pkg.dependencies[PKG] = `file:${tgz.replace(/\\/g, "/")}`;
+    nodeFs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    nodeFs.rmSync(nodePath.join(nm, "package.json"));
+    const noName = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(noName.checks.packageMatches, false, "缺 package.json 读不出包名应判红");
+    t.includes(noName.failure, "解包目录", "诊断要指向 tarball 解包目录");
+    t.includes(noName.failure, nm, "诊断路径应是 node_modules 里的解包目录");
+    t.ok(!noName.failure.includes(".tgz"), "tarball 包名失败不能把 .tgz 文件当目录报告");
+
+    // 解包目录整体缺失/断链：先明确报告未解包，不能退化成「package.json 读不出：原因未知」
+    nodeFs.rmSync(nm, { recursive: true, force: true });
+    const missingUnpack = inspectProfileInstall({ dshHome: home, profile: "desktop", pkgName: PKG });
+    t.eq(missingUnpack.linked.targetExists, false, "node_modules 里已没有解包目录");
+    t.includes(missingUnpack.failure, "解包目录不存在或已断链", "先报告安装目录缺失/断链");
+    t.includes(missingUnpack.failure, nm, "带上期望的解包目录路径");
+    t.ok(!missingUnpack.failure.includes("原因未知"), "不能把未解包说成未知原因");
   } finally {
     fixture.cleanup();
   }

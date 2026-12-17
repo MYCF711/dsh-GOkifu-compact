@@ -251,7 +251,85 @@ export function sanitizeSummaryIds(text, graph, range) {
   for (const edge of Object.values(graph?.edges ?? {})) extend(Number(evidenceSpan(edge)?.end));
   const removed = [];
   let checked = 0;
+  // 先圈出 URL / URI / re-access handle 整段 token：里面的 n123/e456 是地址内容，不是棋谱 id。
+  const protectedRanges = [];
+  // 方案前必须是非 scheme 字符边界：长无冒号字母串只在起点做一次贪心+回溯，后续位置被
+// lookbehind 直接跳过，避免 `scheme*` 在每个下标重复扫描导致 O(n²)。
+  // 全角标点直接作为 URL 终止符纳入否定类：否则同一行的多个 URL 会被贪心并成一个 token，
+  // 截断只留下第一个，后面 URL 内的 n9999 就失去保护。
+  const uriRe = /(?:(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+|(?<![A-Za-z0-9._-])www\.[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+)/gi;
+  // 用可控制扫描位置的 exec 循环：如果 URL 因未配对右括号被截断，下一次从实际保留的
+  // URL 末尾继续找后续链接（matchAll 会跳到原始匹配末尾，漏掉被一并吞进 raw token 的第二条链接）。
+  uriRe.lastIndex = 0;
+  let uriMatch = uriRe.exec(src);
+  while (uriMatch !== null) {
+    const rawMatch = uriMatch[0] ?? "";
+    const matchIndex = uriMatch.index;
+    if (rawMatch.length === 0) {
+      uriRe.lastIndex = matchIndex + 1;
+      uriMatch = uriRe.exec(src);
+      continue;
+    }
+    let token = rawMatch;
+    // 中文括注/句读（如 `https://…/n123（对应节点 n999）`）不属于 URL：遇全角标点立即截断，
+    // 否则括注里的 n999 会被当成 URL 内容而跳过保护检查。
+    const cjkStop = token.search(/[\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]/);
+    if (cjkStop >= 0) token = token.slice(0, cjkStop);
+    // 保留 URL 内部配对的圆括号/方括号（如 Foo_(bar)、[::1]），只去掉句尾未配对的右括号。
+    while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
+    const trimUnmatchedClose = (text, open, close) => {
+      let opens = 0;
+      for (let k = 0; k < text.length; k += 1) {
+        if (text[k] === open) opens += 1;
+        else if (text[k] === close) {
+          // 第一个没有内部配对的开括号对应的右括号就是 Markdown 链接/括注的结束边界；
+          // 后面紧跟的 `,n999` 等普通文本不能再并进受保护 URL。
+          if (opens === 0) return text.slice(0, k);
+          opens -= 1;
+        }
+      }
+      return text;
+    };
+    token = trimUnmatchedClose(token, "(", ")");
+    token = trimUnmatchedClose(token, "[", "]");
+    while (/[.,;:!?]$/.test(token)) token = token.slice(0, -1);
+    if (token === "") {
+      uriRe.lastIndex = matchIndex + 1;
+      uriMatch = uriRe.exec(src);
+      continue;
+    }
+    const actualUrlEnd = matchIndex + token.length;
+    // 标签紧贴 URL 时（如 `URL:https://example.com/n123`），整段 token 以标签开头但不是 URI 本体；
+    // 仅保护标签后实际保留的 URL 部分，避免把 `URL:` 当 scheme 后反而丢掉内部地址。
+    const labeled = /^(?:URL|Link):(?=(?:https?:\/\/|www\.))/i.exec(token);
+    if (labeled !== null) {
+      protectedRanges.push([matchIndex + labeled[0].length, actualUrlEnd]);
+    } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^(?:https?|mailto|file|data|urn|offload|attachment|image|blob):/i.test(token) || /^www\./i.test(token)) {
+      // 仅保护像 URI/handle 的 token（带 scheme://、mailto:/file:/data: 等已知前缀或含 / 的路径）
+      protectedRanges.push([matchIndex, actualUrlEnd]);
+    } else {
+      // 外层不是可接受 URI（如 `source:https://example.com/...`）：从 token 内真实 URL 起点重扫，
+      // 不能直接跳到 token 末尾而漏保护内部链接。
+      const innerUrl = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|www\.)/.exec(token);
+      if (innerUrl !== null && innerUrl.index > 0) {
+        uriRe.lastIndex = matchIndex + innerUrl.index;
+        uriMatch = uriRe.exec(src);
+        continue;
+      }
+    }
+    uriRe.lastIndex = Math.max(matchIndex + 1, actualUrlEnd);
+    uriMatch = uriRe.exec(src);
+  }
+  // 可识别的文件坐标（路径:行号，含 Markdown 行内代码里的写法）是凭据引用而非棋谱实体 ID，
+  // 避免 `src/rooms/n999.mjs:42` 被截成 `src/rooms/n?.mjs`；普通正文里的独立 n999 仍校验。
+  const fileCoordRe = /(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_]+:\d+(?::\d+)?/g;
+  fileCoordRe.lastIndex = 0;
+  for (let m = fileCoordRe.exec(src); m !== null; m = fileCoordRe.exec(src)) {
+    protectedRanges.push([m.index, m.index + m[0].length]);
+  }
+  const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {
+    if (isProtected(offset, id.length)) return id;
     const before = offset > 0 ? src[offset - 1] : "";
     const after = src[offset + id.length] ?? "";
     if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) return id; // 不是独立 id（比如文件名里的一段）

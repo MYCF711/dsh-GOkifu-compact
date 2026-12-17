@@ -95,7 +95,8 @@ tests["混合非消息事件：连续两轮补折必须覆盖 seq 1/3/5/9/10，s
     const logDir = nodePath.join(home, "sessions", "--gap-coordinate--", `session-${sid}`);
     nodeFs.mkdirSync(logDir, { recursive: true });
     const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
-    nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${events.map((e) => JSON.stringify(e)).join("\n")}\n`)));
+    const header = JSON.stringify({ type: "session", version: 4, id: `session-${sid}` });
+    nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${header}\n${events.map((e) => JSON.stringify(e)).join("\n")}\n`)));
     const old = (Date.now() - 600_000) / 1000;
     nodeFs.utimesSync(logFile, old, old);
     nodeFs.mkdirSync(sessionGraphDir, { recursive: true });

@@ -128,6 +128,46 @@ tests["文档数字 5：锚点失配必须报错（文案改了、脚本没改 �
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 };
+tests["文档数字 13：HANDOFF 历史追加日志里的全量数字不得被同步改写"] = (t) => {
+  const dir = makeFixture();
+  try {
+    const file = nodePath.join(dir, "HANDOFF.md");
+    const before = nodeFs.readFileSync(file, "utf8");
+    const historyBefore = before.slice(before.indexOf("\n---", before.indexOf("## ✅ 当前状态")));
+    breakPassedIn(dir);
+    const w = run(["--write", `--root=${dir}`]);
+    t.eq(w.status, 0, `--write 必须成功：${String(w.stdout ?? "")}${String(w.stderr ?? "")}`);
+    const after = nodeFs.readFileSync(file, "utf8");
+    const historyAfter = after.slice(after.indexOf("\n---", after.indexOf("## ✅ 当前状态")));
+    t.eq(historyAfter, historyBefore, "历史追加日志必须逐字保持（包括当时的 passed/skipped/failed 与日期）");
+    t.includes(after.slice(0, after.indexOf("\n---", after.indexOf("## ✅ 当前状态"))), "failed（", "现行块必须带实测日期说明");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+
+tests["文档数字 14：research 快照同步完整 skipped/failed，不只同步 passed"] = (t) => {
+  const dir = makeFixture();
+  try {
+    const baselineFile = nodePath.join(dir, "test", "counts-baseline.json");
+    const json = JSON.parse(nodeFs.readFileSync(baselineFile, "utf8"));
+    json.skipped = 7;
+    json.failed = 3;
+    json.passedAt = "2031-02-03T04:05:06.000Z";
+    nodeFs.writeFileSync(baselineFile, JSON.stringify(json, null, 2), "utf8");
+    const w = run(["--write", `--root=${dir}`]);
+    t.eq(w.status, 0, `--write 必须成功：${String(w.stdout ?? "")}${String(w.stderr ?? "")}`);
+    const doc = nodeFs.readFileSync(nodePath.join(dir, "docs", "research", "00-蒸馏-对本插件的可执行结论.md"), "utf8");
+    const progress = nodeFs.readFileSync(nodePath.join(dir, "docs", "knowledge", "进度.md"), "utf8");
+    t.includes(doc, `${json.passed} passed / 7 skipped / 3 failed`, "完整结果三项与时间说明必须跟基线一致");
+    t.includes(doc, "2031-02-03", "research 快照必须使用基线新日期");
+    t.includes(progress, "2031-02-03", "进度页当前快照也必须使用基线新日期");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
 
 tests["文档数字 6：解析口径 —— C36.1 / C322（已回滚）同样算「一条条目」"] = (t) => {
   const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "docnums-cl-"));

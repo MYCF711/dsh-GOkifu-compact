@@ -747,4 +747,48 @@ export const tests = {
     const noUsage = panelRenderer(fixture({ latest: null }), SOURCE, null, null, catalog);
     t.eq(barsIn(noUsage).length, 0, "没有 fold 记录就不画占用条");
   },
+  "⑤c 客户端 host 扩展字段与恢复默认：保留 desc 回退 hint 与只读来源值，不虚报 dirty"(t) {
+    const extra = T.fieldsFromState({
+      fields: [
+        { key: "foreignPresets", type: "text", label: "第三方预设", desc: "旧字段描述", where: "preset", readOnly: true },
+        { key: "extraText", type: "text", label: "扩展项", hint: "新提示", desc: "不同描述的 desc 回退项", where: "preset" },
+      ],
+    });
+    t.eq(extra.length, 2, "两个 host 扩展字段都进入面板");
+    t.eq(extra[0].hint, "旧字段描述", "host 没有 hint 时回退 desc");
+    t.eq(extra[0].readOnly, true, "host 只读标记保留到客户端字段");
+    t.eq(extra[1].hint, "新提示", "hint 与 desc 并存时优先读 hint（desc 仅作回退）");
+    t.eq(Object.prototype.hasOwnProperty.call(extra[1], "readOnly"), false, "非只读字段不误加 readOnly");
+
+    const state = fixture({
+      config: { ...DEFAULTS, thresholdRatio: 0.65, foreignPresets: "all" },
+      defaults: { ...DEFAULTS, foreignPresets: "" },
+      fields: [
+        { key: "foreignPresets", type: "text", label: "第三方预设", desc: "来自用户层的只读说明", where: "preset", readOnly: true },
+      ],
+    });
+    const panel = panelRenderer(state);
+    const tree = clickTab(panel, "config");
+    const rows = () => findAll(panel.runtime.tree(), (node) => node.props?.["data-field-key"] !== undefined);
+    const rowOf = (key) => rows().find((row) => row.props["data-field-key"] === key);
+    const foreignRow = rowOf("foreignPresets");
+    t.ok(foreignRow !== undefined, "host 扩展只读字段出现在配置页");
+    t.includes(textOf(foreignRow), "来自用户层的只读说明", "desc 作为可见提示渲染");
+    const foreignInput = findAll(foreignRow, (node) => node.type === "input")[0];
+    t.eq(foreignInput.props.value, "all", "初始展示用户层生效值");
+    t.eq(foreignInput.props.readOnly, true, "输入框只读");
+
+    const resetButton = findAll(tree, (node) => node.type === "button" && textOf(node) === "恢复默认")[0];
+    t.ok(resetButton !== undefined, "配置页有恢复默认按钮");
+    resetButton.props.onClick();
+    panel.runtime.render(panel.T.Page);
+    const afterForeign = rowOf("foreignPresets");
+    const afterForeignInput = findAll(afterForeign, (node) => node.type === "input")[0];
+    t.eq(afterForeignInput.props.value, "all", "恢复默认不得把只读字段覆盖成默认空值");
+    t.eq(afterForeign.props["data-field-dirty"], "false", "保留只读当前值后不虚报未保存改动");
+    const thresholdRow = rowOf("thresholdRatio");
+    t.eq(thresholdRow.props["data-field-dirty"], "true", "普通字段恢复为默认值后如实标脏");
+    const thresholdSelect = findAll(thresholdRow, (node) => node.type === "select")[0];
+    t.eq(thresholdSelect.props.value, "0.45", "普通字段确实恢复到 defaults 中的值");
+  },
 };

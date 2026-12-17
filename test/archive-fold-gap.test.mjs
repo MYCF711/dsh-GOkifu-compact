@@ -106,7 +106,7 @@ async function automaticGap(events, { rangeEnd, maxChars = 60_000 }) {
 }
 
 tests["T64 手工① 头部 8 个非消息事件：缺口 0（旧坐标差为 8）"] = async (t) => {
-  const manual = await manualGap(allNonMessageHead, { rangeEnd: 8 });
+  const manual = await manualGap(allNonMessageHead, { rangeEnd: 10 });
   console.log(`FIXTURE 全非消息头部：manual uncoveredHead=${manual.uncoveredHead}, uncoveredTail=${manual.uncoveredTail}; 旧坐标差=${manual.legacyCoordinateHead}`);
   t.eq(manual.coveredStart, 9, "第一条可折消息在 seq 9");
   t.eq(manual.legacyCoordinateHead, 8, "失败分支前提：旧坐标差确实为 8");
@@ -125,7 +125,7 @@ tests["T64 手工② 混合头部 3 条消息 + 5 个非消息：缺口 3"] = as
 
 tests["T64 ③ 同一输入：手工与自动两条路径给出同一个数"] = async (t) => {
   for (const [name, events, options, expected] of [
-    ["全非消息头部", allNonMessageHead, { rangeEnd: 8 }, 0],
+    ["全非消息头部", allNonMessageHead, { rangeEnd: 10 }, 0],
     ["混合头部", mixedHead, { rangeEnd: 10, maxChars: 12 }, 3],
   ]) {
     const manual = await manualGap(events, options);

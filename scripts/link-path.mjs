@@ -24,6 +24,8 @@ const WIN = process.platform === "win32";
 
 /** `link:` / `file:` 前缀（pnpm 的两种本地协议；`portal:` 语义不同，不收）。 */
 const LOCAL_SPEC_RE = /^(link|file):(.*)$/i;
+/** 本地 tarball 依赖（`file:.../pkg.tgz` / `.tar.gz`）—— 目标可以是普通文件而不是目录。 */
+const TARBALL_RE = /\.(tgz|tar\.gz)$/i;
 
 /**
  * 把一条依赖规格拆成「协议 + 路径文本」。
@@ -168,19 +170,30 @@ export function inspectSpec(spec, baseDir) {
   const abs = parsed.kind === "link" || parsed.kind === "file" ? resolveSpecPath(parsed.pathText, baseDir) : null;
   const real = realPathOrNull(abs);
   let isDirectory = false;
+  let isTarball = false;
   if (real !== null) {
     try {
-      isDirectory = nodeFs.statSync(real).isDirectory();
+      const st = nodeFs.statSync(real);
+      isDirectory = st.isDirectory();
+      // ★ 1.21.0：`file: .../x.tgz` 是**合法**的本地规格（`dsh plugin add file:<tgz>` 的产物）：
+      //   pnpm 把 tarball 解进 `node_modules/<pkg>/`（真目录，不在 profile 外）。旧判据要求
+      //   「目标必须是目录」⇒ 把每个用 tgz 装的人都报成「依赖解析到的不是目录」（doctor 唯一红字）。
+      //   这里认成「包文件」，其余判据（包名 / 指向一致性）改看 node_modules 那一侧。
+      // 只有 `file:` 规格才会被 pnpm 当 tarball 解析；`link:` 永远要求目录。
+      // O20：pnpm 按声明的 `file:` 路径后缀决定是否按 tarball 解包，不跟随符号链接名；
+      // 同时仍确认实际目标是普通文件（空目录/目录不能冒充归档）。
+      isTarball = parsed.kind === "file" && st.isFile() && TARBALL_RE.test(abs ?? "");
     } catch {
       isDirectory = false;
+      isTarball = false;
     }
   }
   const packageName = isDirectory ? readPackageName(real) : null;
   return {
     ...parsed,
     path: abs,
-    target: { exists: real !== null, isDirectory, realPath: real, packageName },
-    ok: real !== null && isDirectory,
+    target: { exists: real !== null, isDirectory, isTarball, realPath: real, packageName },
+    ok: real !== null && (isDirectory || isTarball),
   };
 }
 
@@ -238,15 +251,19 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
 
   const hasDependency = declared !== null && String(declared).trim().length > 0;
   const specResolves = local ? spec.ok : linked.targetExists;
-  const specPackageName = local ? spec.target.packageName : linkedPackageName;
+  // ★ 1.21.0：tarball 规格（`file:...tgz`）没有可读的目录 —— 包名与「指向一致」都改看 node_modules 那一侧。
+  const specIsTarball = local && spec?.target?.isTarball === true;
+  const specPackageName = local ? (specIsTarball ? linkedPackageName : spec.target.packageName) : linkedPackageName;
   /** 本地目录读不到包名时的**具体**原因（目录里的 package.json 缺失 / 不是 JSON / 没有 name）；读到了为 null。 */
-  const specPackageNameHint = local && specPackageName === null && spec.target.isDirectory
+  const specPackageNameHint = local && !specIsTarball && specPackageName === null && spec.target.isDirectory
     ? describePackageNameFailure(spec.target.realPath)
     : null;
-  const packageNameHint = local ? specPackageNameHint : linkedPackageNameHint;
+  const packageNameHint = local && !specIsTarball ? specPackageNameHint : linkedPackageNameHint;
   const packageMatches = specPackageName === pkgName;
   const linkConsistent = local
-    ? linked.targetExists && spec.ok && samePath(linked.realPath, spec.target.realPath)
+    ? specIsTarball
+      ? linked.targetExists && linkedInsideProfile && linkedPackageName === pkgName
+      : linked.targetExists && spec.ok && samePath(linked.realPath, spec.target.realPath)
     : linked.targetExists && linkedInsideProfile;
 
   return {
@@ -265,6 +282,7 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
     linked,
     linkedPackageName,
     linkedPackageNameHint,
+    specPackageName,
     specPackageNameHint,
     packageNameHint,
     linkedInsideProfile,
@@ -286,12 +304,15 @@ export function inspectProfileInstall({ dshHome, profile = "desktop", pkgName })
         if (!spec.target.isDirectory) return `依赖 ${declared} 解析到的不是目录：${p}`;
         return `依赖 ${declared} 解析后不可用：${p}`;
       }
+      if (specIsTarball && !linked.targetExists) {
+        return `本地 tarball 解包目录不存在或已断链：${linkedPath}`;
+      }
       if (!packageMatches) {
         if (specPackageName !== null) return `解析到的包名是 ${specPackageName}，不是 ${pkgName}`;
         const hint = packageNameHint ?? "原因未知";
-        return local
-          ? `目标目录 ${spec.target.realPath ?? spec.path ?? "(未知)"} 里的 package.json 读不出包名：${hint}`
-          : `profile/node_modules 里的 ${pkgName} 读不出包名：${hint}`;
+        if (!local) return `profile/node_modules 里的 ${pkgName} 读不出包名：${hint}`;
+        if (specIsTarball) return `本地 tarball 解包目录 ${linkedPath} 里的 package.json 读不出包名：${hint}`;
+        return `目标目录 ${spec.target.realPath ?? spec.path ?? "(未知)"} 里的 package.json 读不出包名：${hint}`;
       }
       if (!linkConsistent) {
         return `node_modules 实际指向 ${linked.realPath ?? "(断链)"}，与依赖规格 ${spec?.target?.realPath ?? declared} 不一致`;

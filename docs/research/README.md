@@ -18,6 +18,7 @@
 | `07-trigger-and-budget.md` | 没有统一触发比例；**太晚压的第一后果是压缩请求自身超窗**；「提前预热」在生产产品里也没做成 | `headroomTokens` 小窗口封顶（C21）；`thresholdRatio 0.45` 的合法性论证 |
 | `08-2026-11-上下文压缩前沿.md` | 2026-11 新研究的取舍：**不换摘要模型，先做代码锚点按需召回**；QRAE/soft token 需要模型内部能力，SumOne 在 DSH 仅比 self-summary +0.01 | Q1 实验线（默认 NOT_ADOPTED）+ 离线证据遮蔽重建审计 + Stage A/B 冻结闸门 |
 | `09-q1-stage-b-runner.md` | Stage B 是「可证伪装置」：120 次硬上限、dry-run 0 网络，冻结 sha / Stage A 任一不过都在联网前退出 | 私有明细与公开聚合两套 schema、判定顺序与饱和上限、CRLF 冻结字节的坑 |
+| `10-nano-billion-cross-optimization.md` | 三套压缩接缝不同，**不能叠运行时**；可立即迁移的是两边生产打磨的写入侧 doctrine：数据/指令边界、工件逐字、历史口吻、媒体句柄 | C718 摘要 prompt 交叉优化；nano `stripRefTags` 非全局替换 bug 与双向建议（未改外部仓） |
 
 ## 相关成文法（不在本目录，但必须先读）
 

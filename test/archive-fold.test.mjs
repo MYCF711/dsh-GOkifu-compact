@@ -198,3 +198,35 @@ tests["C538 摘要里的状态节点必须能回溯：消息要带棋谱节点 i
   t.includes(room, "nearestId", "落在两个节点之间时用最近的节点（否则大多消息没有 id）");
   t.includes(room, "· ${m.nodeId}", "id 要单独标在标题行（混在正文里模型不认）");
 };
+
+tests["C724 archive-fold main 从传入的 env 读取 DSH_PROFILE（不被进程环境抢先）"] = async (t) => {
+  const m = await import("../scripts/archive-fold.mjs");
+  const os = await import("node:os");
+  const home = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "archive-fold-env-"));
+  const saved = process.env.DSH_PROFILE;
+  process.env.DSH_PROFILE = "desktop";
+  const logs = [];
+  const oldLog = console.log;
+  try {
+    nodeFs.mkdirSync(nodePath.join(home, "profiles", "desktop"), { recursive: true });
+    nodeFs.mkdirSync(nodePath.join(home, "profiles", "web"), { recursive: true });
+    const writeModel = (profile, model) =>
+      nodeFs.writeFileSync(
+        nodePath.join(home, "profiles", profile, "cordis.patch.yml"),
+        `- id: agent-default-model\n  config:\n    provider: magpie\n    model: ${model}\n`,
+        "utf8",
+      );
+    writeModel("desktop", "group/desktop-model");
+    writeModel("web", "group/web-model");
+    console.log = (line) => logs.push(String(line));
+    await m.main([], { DSH_HOME: home, DSH_PROFILE: "web" });
+    const out = logs.join("\n");
+    t.includes(out, "profiles/web/cordis.patch.yml（group/web-model）", "应按传入 env 的 web profile 选默认模型");
+    t.eq(out.includes("desktop-model"), false, "不得误读进程环境里的 desktop profile");
+  } finally {
+    console.log = oldLog;
+    if (saved === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = saved;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

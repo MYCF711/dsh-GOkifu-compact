@@ -39,23 +39,171 @@ import { GRAPH_VERSION, fromJSON, countResolvedFailures, isTruncatedFinish } fro
 import { measureLedgerTimings } from "../src/rooms/ledger.mjs";
 import { inspectProfileInstall } from "./link-path.mjs";
 import { selectSessionLogs } from "./log-window.mjs";
-import { accumulateCacheUsage, createCacheUsage, summarizeCacheUsage } from "./cache-usage.mjs";
+import { summarizeCacheUsage } from "./cache-usage.mjs";
 // ★ W5/W-B（2026-11-01）：preset 发现复用 install.mjs 的两代兼容实现（与 UI 半的 findPresetFiles 同构），
 //   不再写死「旧 home 的某个固定 preset 目录/名字」—— 新版 DSH 没有 preset-bundles，旧 home 才走它。
 //   选 `./install.mjs` 而不是 `../src/ui.mjs`：doctor 是 CLI 侧脚本，install.mjs 就在同目录、
 //   模块级零副作用；ui.mjs 是**宿主半**（webServer 路由 + DEFAULTS），CLI 不该为一段发现逻辑拉它进来。
 import { presetsWithCompaction } from "./install.mjs";
 import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
-import { planHomePatch } from "../src/rooms/user-patch.mjs";
+import { extractForeignRows, planHomePatch, profileExistsUnderHome } from "../src/rooms/user-patch.mjs";
+// ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
+//   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
+import { buildOverrideRow, createBlockScalarTracker, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
 //   doctor 自己再写一遍"还欠多少"，迟早会和补账的口径打架。
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
+import { readProfileBundlesState } from "../src/rooms/profile-io.mjs";
 
 const asJson = process.argv.includes("--json");
 const home = process.env.DSH_HOME ?? nodePath.join(os.homedir(), ".dsh");
 const profilePatch = nodePath.join(home, "profiles", "desktop", "cordis.patch.yml");
+
+/**
+ * 从补丁文本提取全部条目 ID：只认顶层序列条目与顶层宿主 `- insert:`（含 `-\n  insert:`）
+ * 的直接子项；块标量里的示例、嵌套 config/plugins 列表都不算。ID 支持引号与行尾注释。
+ */
+export function extractPatchEntryIds(text) {
+  return extractPatchEntrySets(text).ids;
+}
+
+/** 仅返回顶层 host insert 的直接子项 ID（普通覆盖/更新条目的 id 不算 insert 挂载）。 */
+export function extractInsertedEntryIds(text) {
+  return extractPatchEntrySets(text).inserted;
+}
+
+/** 仅返回顶层 host insert 中未被直接 `disabled: true` 停用的子项 ID。 */
+export function extractActiveInsertedEntryIds(text) {
+  return extractPatchEntrySets(text).activeInserted;
+}
+
+function extractPatchEntrySets(text) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const tracker = createBlockScalarTracker();
+  const skip = lines.map((line) => tracker.skipLine(line));
+  const isSignificant = (idx) => !skip[idx] && lines[idx].trim() !== "" && !lines[idx].trim().startsWith("#");
+  const parseEntryId = (entryContent) => {
+    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(String(entryContent ?? "").trim());
+    if (m === null) return null;
+    let raw = m[1].trim();
+    if (raw === "" || raw.startsWith("#")) return null;
+    const quote = raw[0];
+    if (quote === "'" || quote === '"') {
+      let value = "";
+      let i = 1;
+      let closed = false;
+      for (; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (quote === "'" && ch === "'" && raw[i + 1] === "'") { value += "'"; i += 1; continue; }
+        if (quote === '"' && ch === "\\" && i + 1 < raw.length) { value += raw[i + 1]; i += 1; continue; }
+        if (ch === quote) { closed = true; break; }
+        value += ch;
+      }
+      if (!closed || !/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+      raw = value;
+    } else {
+      const hash = raw.search(/[ \t]#/);
+      raw = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+    }
+    return raw === "" ? null : raw;
+  };
+  const ids = [];
+  const inserted = [];
+  const activeInserted = [];
+  const isChildDisabled = (startIndex, childIndent, upperEnd) => {
+    let fieldIndent = null;
+    for (let j = startIndex + 1; j < upperEnd; j += 1) {
+      if (!isSignificant(j)) continue;
+      const line = lines[j];
+      const lead = line.match(/^[ \t]*/)[0].length;
+      if (lead <= childIndent) break;
+      if (fieldIndent === null) fieldIndent = lead;
+      if (lead !== fieldIndent) continue;
+      const m = /^(?:disabled|'disabled'|"disabled")[ \t]*:(.*)$/.exec(line.slice(lead));
+      if (m === null) continue;
+      let rawValue = m[1].trim();
+      if (rawValue === "" || rawValue.startsWith("#")) {
+        for (let k = j + 1; k < upperEnd; k += 1) {
+          if (!isSignificant(k)) continue;
+          const nextLead = lines[k].match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent) break;
+          let nextValue = lines[k].trim();
+          const nextHash = nextValue.search(/[ \t]#/);
+          if (nextHash >= 0) nextValue = nextValue.slice(0, nextHash).trim();
+          if (nextValue !== "") { rawValue = nextValue; break; }
+        }
+      } else {
+        const hash = rawValue.search(/[ \t]#/);
+        if (hash >= 0) rawValue = rawValue.slice(0, hash).trim();
+      }
+      if ((rawValue.startsWith("'") && rawValue.endsWith("'")) || (rawValue.startsWith('"') && rawValue.endsWith('"'))) {
+        rawValue = rawValue.slice(1, -1);
+      }
+      return rawValue.trim().toLowerCase() === "true";
+    }
+    return false;
+  };
+  const allowedChildren = new Set();
+  const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!isSignificant(i)) continue;
+    const raw = lines[i];
+    const lead = raw.match(/^[ \t]*/)[0].length;
+    if (lead !== 0 || !/^-(?:[ \t]|$)/.test(raw)) continue;
+    const content = raw.replace(/^-[ \t]*/, "");
+    const id = parseEntryId(content);
+    if (id !== null) ids.push(id);
+    // 找这个顶层操作的范围与顶层 insert 的直接子项。
+    let opEnd = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!isSignificant(j)) continue;
+      if (lines[j].match(/^[ \t]*/)[0].length === 0) { opEnd = j; break; }
+    }
+    let insertKeyIndent = null;
+    let searchFrom = i + 1;
+    if (INSERT_KEY_RE.test(content.trim())) {
+      insertKeyIndent = 0;
+    } else if (/^-[ \t]*(?:#.*)?$/.test(raw.trim())) {
+      let mapIndent = null;
+      for (let j = i + 1; j < opEnd; j += 1) {
+        if (!isSignificant(j)) continue;
+        const lineLead = lines[j].match(/^[ \t]*/)[0].length;
+        if (lineLead === 0) break;
+        if (mapIndent === null) mapIndent = lineLead;
+        if (lineLead === mapIndent && INSERT_KEY_RE.test(lines[j].slice(lineLead).trim())) {
+          insertKeyIndent = mapIndent;
+          searchFrom = j + 1;
+          break;
+        }
+      }
+    }
+    if (insertKeyIndent === null) continue;
+    let childIndent = null;
+    for (let j = searchFrom; j < opEnd; j += 1) {
+      if (!isSignificant(j)) continue;
+      const lineLead = lines[j].match(/^[ \t]*/)[0].length;
+      const lineContent = lines[j].slice(lineLead);
+      if (lineLead <= insertKeyIndent) break;
+      if (!/^-[ \t]/.test(lineContent)) {
+        // 兄弟字段缩进不大于子项列（如 config:）时 insert 子项已结束；更深内容才忽略。
+        if (childIndent === null || lineLead <= childIndent) break;
+        continue;
+      }
+      if (childIndent === null) childIndent = lineLead;
+      if (lineLead === childIndent) {
+        const childId = parseEntryId(lineContent.replace(/^-[ \t]*/, ""));
+        if (childId !== null) {
+          ids.push(childId);
+          inserted.push(childId);
+          if (!isChildDisabled(j, childIndent, opEnd)) activeInserted.push(childId);
+        }
+      }
+    }
+  }
+  return { ids, inserted, activeInserted };
+}
 /* ★ W5：preset 两代兼容发现（新版：profiles/desktop/package.json 的 dsh.profile.bundles 声明的
    bundle 包；旧版：<home>/preset-bundles/<dir>/cordis.patch.yml）。
    语义：两代都没有 ⇒ warn「合法中间态」；有 preset 但没挂 gokifu 引擎行 ⇒ error。 */
@@ -67,6 +215,51 @@ const sessionsRoot = nodePath.join(home, "sessions");
 
 const checks = [];
 const add = (name, status, detail) => checks.push({ name, status, detail });
+
+/* ★ 重构（C723）：profile 清单与 bundle patch 文本各读一次，多个检查项共享。
+   之前 C94 / C96 / C95 各自 JSON.parse(profile/package.json)、各自 readFileSync(cordis.patch.yml)，
+   同一个 profile 读 4 次清单、同一批 patch 读 2 次；读取语义还和 UI 不一致（根对象/坏 JSON）。 */
+const profileBundlesCache = new Map();
+function profileBundlesStateOf(profileDir) {
+  const key = String(profileDir);
+  if (!profileBundlesCache.has(key)) profileBundlesCache.set(key, readProfileBundlesState(key));
+  return profileBundlesCache.get(key);
+}
+function bundlesOfProfile(profileDir) {
+  return profileBundlesStateOf(profileDir).bundles;
+}
+const patchTextCache = new Map();
+function cachedPatchText(file) {
+  const key = String(file);
+  if (!patchTextCache.has(key)) {
+    let text = null;
+    try {
+      if (nodeFs.statSync(key).isFile()) text = nodeFs.readFileSync(key, "utf8");
+    } catch {
+      text = null;
+    }
+    patchTextCache.set(key, text);
+  }
+  return patchTextCache.get(key);
+}
+const bundlePatchReadCache = new Map();
+function bundlePatchTextsFor(profileDir, name) {
+  const pkgDir = nodePath.join(profileDir, "node_modules", name);
+  if (bundlePatchReadCache.has(pkgDir)) return bundlePatchReadCache.get(pkgDir);
+  const errors = [];
+  const texts = [];
+  const files = listBundlePatchFiles(pkgDir, (message) => errors.push(`${name}: ${message}`));
+  for (const file of files) {
+    try {
+      texts.push({ file, text: nodeFs.readFileSync(file, "utf8") });
+    } catch (error) {
+      errors.push(`${name}: 无法读取声明补丁 ${nodePath.basename(file)}：${String(error?.message ?? error)}`);
+    }
+  }
+  const result = { texts, errors };
+  bundlePatchReadCache.set(pkgDir, result);
+  return result;
+}
 
 /**
  * ★ C464：**一次运行只解一次图**。doctor 有 9 个块各自 `loadSessionGraph()`，
@@ -183,18 +376,31 @@ add(
 {
   let shadowed = [];
   let homeHasEngine = false;
+  let probeError = null;
   try {
-    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
+    const profileText = nodeFs.readFileSync(profilePatch, "utf8");
     shadowed = findShadowedUserPresets(profileText);
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    homeHasEngine = nodeFs.existsSync(homePatch) && nodeFs.readFileSync(homePatch, "utf8").includes("dsh-gokifu-compact/engine");
-  } catch {
-    /* 读不出按未采集处理 */
+    try {
+      homeHasEngine = nodeFs.readFileSync(homePatch, "utf8").includes("dsh-gokifu-compact/engine");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+      homeHasEngine = false;
+    }
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+      shadowed = [];
+      homeHasEngine = false;
+    } else {
+      probeError = `检查未完成：无法读取用户层/机器级 patch：${String(error?.message ?? error)}`;
+    }
   }
   add(
     "用户层 patch 不遮蔽压缩引擎",
-    shadowed.length === 0 || homeHasEngine ? "ok" : "warn",
-    shadowed.length === 0
+    probeError !== null ? "warn" : shadowed.length === 0 || homeHasEngine ? "ok" : "warn",
+    probeError !== null
+      ? probeError
+      : shadowed.length === 0
       ? "用户层 patch 没有把 preset 写回 compaction-basic"
       : homeHasEngine
         ? `${shadowed.join(", ")} 已被机器级层接管（home/cordis.patch.yml 有 engine 覆盖）—— 重启后生效`
@@ -209,24 +415,57 @@ add(
 {
   let drift = false;
   let checked = false;
+  let layoutError = null;
+  let driftProbeError = null;
+  let rejectedSelfIds = [];
+  let profileText = "";
+  let homeText = null;
   try {
-    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
-    const homePatch = nodePath.join(home, "cordis.patch.yml");
-    if (nodeFs.existsSync(homePatch) && findShadowedUserPresets(profileText).length > 0) {
-      checked = true;
-      drift = planHomePatch(profileText, nodeFs.readFileSync(homePatch, "utf8")).needed;
+    try {
+      profileText = nodeFs.readFileSync(profilePatch, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
     }
-  } catch {
-    /* 读不出按未采集处理 */
+    const homePatch = nodePath.join(home, "cordis.patch.yml");
+    try {
+      homeText = nodeFs.readFileSync(homePatch, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    }
+  } catch (error) {
+    driftProbeError = `检查未完成：无法读取用户层/机器级 patch：${String(error?.message ?? error)}`;
+  }
+  if (driftProbeError === null && homeText !== null && findShadowedUserPresets(profileText).length > 0) {
+    checked = true;
+    try {
+      // 与退出钩子使用相同的归属/存在性夹具：自愈行归属其它 profile 时请求会被拒绝，
+      // 此时即使 plan.needed=false 也不能误报“一致”。
+      const plan = planHomePatch(profileText, homeText, {
+        foreignRows: extractForeignRows(homeText),
+        profile: "desktop",
+        profileExists: (name) => profileExistsUnderHome(home, name),
+      });
+      layoutError = typeof plan?.layoutError === "string" && plan.layoutError !== "" ? plan.layoutError : null;
+      drift = plan.needed === true;
+      rejectedSelfIds = plan.selfRequestConflict ? [...(plan.selfRequestRejectedIds ?? [])] : [];
+    } catch (error) {
+      layoutError = `规划机器级 patch 失败：${String(error?.message ?? error)}`;
+    }
   }
   add(
     "机器级层与用户层一致（未漂移）",
-    !drift ? "ok" : "warn",
-    checked === false
-      ? "没有需要复核的机器级层登记（用户层未遮蔽）"
-      : drift
-        ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
-        : "home 层与用户层一致（只差 compaction 成员）",
+    driftProbeError !== null || layoutError !== null || rejectedSelfIds.length > 0 ? "warn" : !drift ? "ok" : "warn",
+    driftProbeError !== null
+      ? driftProbeError
+      : layoutError !== null
+      ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
+      : rejectedSelfIds.length > 0
+        ? `自愈请求被拒绝：机器级托管段归属其它 profile，当前 profile=desktop 请求登记的行未写入：${rejectedSelfIds.join(", ")}`
+        : checked === false
+          ? "没有需要复核的机器级层登记（用户层未遮蔽）"
+          : drift
+            ? "home 层副本比用户层旧（persona/配置已改）—— 插件退出时会自动刷新，下次启动生效"
+            : "home 层与用户层一致（只差 compaction 成员）",
   );
 }
 
@@ -926,41 +1165,181 @@ mark('节点文档一致');
    但用户看到「同一个插件，有的模式记忆行为不一样」时必须能查到原因。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
-  const foreign = [];
-  let scanned = 0;
-  if (nodeFs.existsSync(pkgFile)) {
+  const native = [];
+  const seen = new Set();
+  const c94Errors = [];
+  // 机器级 patch 是宿主最后应用的一层；按块顺序独立追踪每个 preset ID 的引擎归属与 disabled 状态：
+  // disabled:true 抑制接管；后续 disabled:false（未替换引擎）恢复接管；原生块覆盖则清空引擎归属。
+  const effectiveEngineBlocks = new Map();
+  const homePatchFile = nodePath.join(home, "cordis.patch.yml");
+  {
     try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        if (name.includes("gokifu")) continue; // 自己的 patch 不参与
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        // 逐个 preset 块看：块内是否出现 `- id: compaction-basic`
-        // ★ preset 行可能缩进（第三方 patch 常放在 insert: 块里），所以允许前导空白
-        const ids = [...text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)].map((m) => ({ id: m[1], at: m.index }));
-        for (let i = 0; i < ids.length; i += 1) {
-          const end = i + 1 < ids.length ? ids[i + 1].at : text.length;
-          if (/- id:\s*compaction-basic/.test(text.slice(ids[i].at, end))) foreign.push(`${name}:${ids[i].id}`);
+      const states = new Map();
+      for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
+        const disabledInfo = directDisabledInfo(block.text, block.indent, block.keyIndent);
+        const state = states.get(block.id) ?? { engine: false, engineText: null, disabled: false, uncertain: false };
+        // 同 ID 普通更新只提供 config/其它字段而未给 disabled 时，保留先前 disabled/uncertain；
+        // 只有 later.inserted 重新插入才按新条目初始化，显式 disabled:false 仍能恢复启用。
+        const nextDisabled = disabledInfo.value !== null
+          ? disabledInfo.value === true
+          : (block.inserted === true ? false : state.disabled);
+        const nextUncertain = disabledInfo.value !== null
+          ? disabledInfo.uncertain === true
+          : (disabledInfo.uncertain === true ? true : (block.inserted === true ? false : state.uncertain));
+        if (hasEngineCompaction(block.text)) {
+          state.engine = true;
+          state.engineText = block.text.trim();
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
+        } else if (hasNativeCompaction(block.text)) {
+          state.engine = false;
+          state.engineText = null;
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
+        } else if (disabledInfo.value !== null || disabledInfo.uncertain === true) {
+          state.disabled = nextDisabled;
+          state.uncertain = nextUncertain;
         }
+        states.set(block.id, state);
       }
-    } catch {
-      /* 读不出 profile 清单不影响其它检查 */
+      for (const [id, state] of states) {
+        if (state.engine && !state.disabled && !state.uncertain) effectiveEngineBlocks.set(id, [state.engineText]);
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") c94Errors.push(`无法读取机器级 patch：${String(error?.message ?? error)}`);
     }
   }
-  if (scanned === 0) {
+  // 与 foreignPresets 接管共用同一份扫描：listBundlePatchFiles/清单读取失败都进 errors（如实报检查未完成），
+  // 同 ID 后续 config 替换/禁用遮蔽的原生 preset 已由 scan 的 shadowedByLater 标记排除。
+  const profileBundles = readProfileBundlesState(profileDir);
+  if (!profileBundles.ok && profileBundles.missing !== true) c94Errors.push(profileBundles.reason ?? "无法读取 profile 清单");
+  const c94Scan = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: profileBundles.ok ? profileBundles.bundles : [] });
+  for (const error of c94Scan.errors) c94Errors.push(error);
+  const scanned = c94Scan.scanned ?? 0;
+  for (const source of c94Scan.sources) {
+    if (source?.shadowedByLater === true) continue; // 后来的同 ID 配置整块替换/禁用：最终不再走这个原生 preset
+    const label = `${source.pkg}:${source.id}`;
+    if (seen.has(label)) continue;
+    seen.add(label);
+    native.push({ id: source.id, label, expectedText: buildOverrideRow(source)?.text?.trim() ?? null });
+  }
+  const c94Incomplete = c94Errors.length > 0 ? `检查未完成：${[...new Set(c94Errors)].slice(0, 3).join(" / ")}` : "";
+  // C733（Round18 A5）：接管与否只看**最终生效 patch** 里该 id 是否是棋谱引擎，
+  // 不再要求覆盖文本与源块逐字一致（源 preset 升级/手工加一行注释都会让文本漂移，
+  // 但引擎仍是我们的，误报成「未接管」会误导排障）。文本漂移单独列为 warn 提醒重新生成覆盖。
+  const takenBlocks = (entry) => {
+    const blocks = effectiveEngineBlocks.get(entry.id) ?? [];
+    return blocks.length > 0;
+  };
+  const overridden = native.filter((entry) => takenBlocks(entry));
+  const drifted = overridden.filter(
+    (entry) => entry.expectedText === null || !(effectiveEngineBlocks.get(entry.id) ?? []).includes(entry.expectedText),
+  );
+  const overriddenSet = new Set(overridden);
+  const foreign = native.filter((entry) => !overriddenSet.has(entry)).map((entry) => entry.label);
+  const driftNote = drifted.length > 0
+    ? `；${drifted.length} 个已被棋谱引擎接管但覆盖文本与当前源块不一致（源 preset 可能已更新或手工改过，建议重新生成机器级覆盖）：${drifted.map((entry) => entry.label).join(" · ")}`
+    : "";
+  if (c94Errors.length > 0) {
+    const found = foreign.length > 0
+      ? `已发现 ${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）${driftNote}`
+      : (scanned === 0 ? "已扫部分未采集到第三方 bundle patch" : `已扫 ${scanned} 个第三方 bundle patch，未发现问题${overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎` : ""}${driftNote}`);
+    add("第三方 preset 的压缩后端（C94）", "warn", `${c94Incomplete}；${found}`);
+  } else if (scanned === 0) {
     add("第三方 preset 的压缩后端（C94）", "ok", "未采集（profile 里没有其它带 bundle patch 的插件）");
   } else if (foreign.length > 0) {
+    const taken = overridden.length > 0 ? `；另有 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）${driftNote}` : "";
     add(
       "第三方 preset 的压缩后端（C94）",
       "warn",
-      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（不强行覆盖，属设计边界）`,
+      `${foreign.length} 个第三方 preset 仍用 compaction-basic：${foreign.join(" · ")} —— 那些模式下不经过棋谱压缩（默认只登记不覆盖，属设计边界；要接管就配 foreignPresets，见 docs/配置总表.md）${taken}`,
+    );
+  } else if (drifted.length > 0) {
+    add(
+      "第三方 preset 的压缩后端（C94）",
+      "warn",
+      `扫了 ${scanned} 个第三方 bundle patch，所有原生压缩 preset 都已由机器级 patch 接管为棋谱引擎，没有未接管项${driftNote}`,
     );
   } else {
-    add("第三方 preset 的压缩后端（C94）", "ok", `扫了 ${scanned} 个第三方 bundle patch，没有 preset 自带压缩后端`);
+    const taken = overridden.length > 0 ? `，其中 ${overridden.length} 个已由机器级 patch 接管为棋谱引擎（${overridden.map((entry) => entry.label).join(" · ")}）` : "";
+    add("第三方 preset 的压缩后端（C94）", "ok", `扫了 ${scanned} 个第三方 bundle patch，没有未接管的原生压缩 preset${taken}`);
+  }
+}
+
+/* ── 3.4a 压缩后端共存（C722，交叉优化）──
+   billion-context 与 nano-context 都自己接管/改写上下文：
+     · billion-context：DSH gate 只按包名禁 @deepseek-ai/dsh-compaction-basic，不识别 GOkifu 的引擎行；
+     · nano-context：走 llm/stream + 5 个压缩工具，默认与原生 compaction 互补，不是第三个 compaction 后端。
+   同一 profile 同时启用多个接管方会叠加压缩/改写，doctor 只登记告警、不替用户改 profile。 */
+{
+  const profilesRoot = nodePath.join(home, "profiles");
+  const hits = [];
+  const mountIssues = [];
+  const readErrors = [];
+  const COMPETING = [
+    { match: /(^|[/@])billion-context$/i, label: "billion-context" },
+    { match: /(^|[/@])nano-context$/i, label: "nano-context" },
+  ];
+  let entries = null;
+  try {
+    entries = nodeFs.readdirSync(profilesRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== "ENOENT") readErrors.push(`无法读取 profiles 目录 ${profilesRoot}：${String(error?.message ?? error)}`);
+  }
+  if (entries !== null) {
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const profileDir = nodePath.join(profilesRoot, entry.name);
+      let state;
+      try {
+        state = readProfileBundlesState(profileDir);
+      } catch (error) {
+        readErrors.push(`${entry.name}: ${String(error?.message ?? error)}`);
+        continue;
+      }
+      if (!state.ok) {
+        if (state.missing !== true) readErrors.push(`${entry.name}: ${state.reason ?? "无法读取 profile 清单"}`);
+        continue;
+      }
+      // 只有同一 profile 同时启用了 GOkifu 与竞争包才存在“叠加接管”；仅装 nano/billion 的 profile 不报。
+      // C733（Round18 A9）：与 verify-install 的挂载通道判定对齐 ——
+      // bundle 自动注入或 profile 自己的 cordis.patch.yml 手工 `- id: gokifu-ui` 都算启用；
+      // 两条同时存在 = 双挂载（两个 host 半注册同一 /gokifu/api 前缀），单独告警。
+      const inBundle = state.bundles.some((name) => /(^|[/@])dsh-gokifu-compact$/i.test(name));
+      let manualPatch = "";
+      try {
+        const patchFile = nodePath.join(profileDir, "cordis.patch.yml");
+        manualPatch = nodeFs.readFileSync(patchFile, "utf8");
+      } catch (error) {
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
+      }
+      const hasManualUiRow = extractActiveInsertedEntryIds(manualPatch).includes("gokifu-ui");
+      const hasGokifu = inBundle || hasManualUiRow;
+      if (inBundle && hasManualUiRow) mountIssues.push(`${entry.name}（bundle 与手工 gokifu-ui 行并存 = 双挂载）`);
+      if (!hasGokifu) continue;
+      for (const name of state.bundles) {
+        for (const known of COMPETING) {
+          if (!known.match.test(name)) continue;
+          hits.push(`${entry.name}:${name}`);
+          break;
+        }
+      }
+    }
+  }
+  const errorNote = readErrors.length > 0 ? `；检查失败 ${readErrors.length} 个 profile：${readErrors.slice(0, 3).join(" / ")}` : "";
+  const mountNote = mountIssues.length > 0 ? `；另有 UI 双挂载：${mountIssues.join(" / ")} —— bundle 与 profile 手工 gokifu-ui 行只能保留一种` : "";
+  if (hits.length > 0) {
+    add(
+      "压缩后端共存（billion / nano）",
+      "warn",
+      `同一 DSH home 的 profile 还启用了 ${hits.join(" · ")} —— 它们与棋谱压缩会叠加接管/改写上下文（billion 的 DSH gate 不识别 GOkifu 引擎行；nano 走 llm/stream + 工具）。建议同一 profile 只保留一个压缩接管方；说明见 https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md${mountNote}${errorNote}`,
+    );
+  } else if (mountIssues.length > 0) {
+    add("压缩后端共存（billion / nano）", "warn", `未发现同 profile 安装 billion-context / nano-context${mountNote}${errorNote}`);
+  } else if (readErrors.length > 0) {
+    add("压缩后端共存（billion / nano）", "warn", `无法完成压缩后端共存检查：${readErrors.slice(0, 3).join(" / ")}`);
+  } else {
+    add("压缩后端共存（billion / nano）", "ok", "未发现同 profile 安装 billion-context / nano-context");
   }
 }
 
@@ -970,45 +1349,45 @@ mark('第三方 preset');
    被替掉的那个插件等于静默禁用。若撞的是我们的 `gokifu-ui`，设置页/`/gokifu/api` 会消失。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
+  const profileManifest = profileBundlesStateOf(profileDir);
+  const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
-  if (nodeFs.existsSync(pkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
-        for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
-          const id = m[1];
-          if (!owners.has(id)) owners.set(id, []);
-          if (!owners.get(id).includes(name)) owners.get(id).push(name);
-        }
+  const patchReadErrors = [];
+  for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
+    const bundlePatches = bundlePatchTextsFor(profileDir, name);
+    for (const message of bundlePatches.errors) patchReadErrors.push(message);
+    for (const { text } of bundlePatches.texts) {
+      scanned += 1;
+      // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
+      for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
+        const id = m[1];
+        if (!owners.has(id)) owners.set(id, []);
+        if (!owners.get(id).includes(name)) owners.get(id).push(name);
       }
-    } catch {
-      /* 读不出清单不影响其它检查 */
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
   const ours = conflicts.filter(([id]) => id === "gokifu-ui");
-  if (scanned === 0) {
-    add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
+  const c96Incomplete = patchReadErrors.length > 0 ? `；检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）` : "";
+  if (manifestFailed) {
+    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
   } else if (ours.length > 0) {
     add(
       "insert id 唯一性（C96）",
       "error",
-      `**本插件的 gokifu-ui 行被别的 bundle 撞了**：${ours.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 设置页/\`/gokifu/api\` 可能消失`,
+      `**本插件的 gokifu-ui 行被别的 bundle 撞了**：${ours.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 设置页/\`/gokifu/api\` 可能消失${c96Incomplete}`,
     );
   } else if (conflicts.length > 0) {
     add(
       "insert id 唯一性（C96）",
       "warn",
-      `${conflicts.length} 个 insert id 被多个 bundle 使用：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者会替换先写者（被替掉的插件等于静默禁用）`,
+      `${conflicts.length} 个 insert id 被多个 bundle 使用：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者会替换先写者（被替掉的插件等于静默禁用）${c96Incomplete}`,
     );
+  } else if (patchReadErrors.length > 0) {
+    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
+  } else if (scanned === 0) {
+    add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
   } else {
     add("insert id 唯一性（C96）", "ok", `${owners.size} 个 insert id 各只有一个 owner（扫了 ${scanned} 个 bundle patch）`);
   }
@@ -1021,37 +1400,37 @@ mark('insert id');
    live 目前每个 preset 只有一个 owner；这条检查是为了将来出现第二个 owner 时能立刻看见。 */
 {
   const profileDir = nodePath.join(home, "profiles", "desktop");
-  const pkgFile = nodePath.join(profileDir, "package.json");
+  const profileManifest = profileBundlesStateOf(profileDir);
+  const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
-  if (nodeFs.existsSync(pkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8"));
-      const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
-      for (const name of bundles) {
-        const patch = nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml");
-        if (!nodeFs.existsSync(patch)) continue;
-        scanned += 1;
-        const text = nodeFs.readFileSync(patch, "utf8");
-        for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
-          const id = m[1];
-          if (!owners.has(id)) owners.set(id, []);
-          if (!owners.get(id).includes(name)) owners.get(id).push(name);
-        }
+  const patchReadErrors = [];
+  for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
+    const bundlePatches = bundlePatchTextsFor(profileDir, name);
+    for (const message of bundlePatches.errors) patchReadErrors.push(message);
+    for (const { text } of bundlePatches.texts) {
+      scanned += 1;
+      for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
+        const id = m[1];
+        if (!owners.has(id)) owners.set(id, []);
+        if (!owners.get(id).includes(name)) owners.get(id).push(name);
       }
-    } catch {
-      /* 读不出清单不影响其它检查 */
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
-  if (scanned === 0) {
-    add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
+  const c95Incomplete = patchReadErrors.length > 0 ? `；检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）` : "";
+  if (manifestFailed) {
+    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
   } else if (conflicts.length > 0) {
     add(
       "preset 覆盖唯一性（C95）",
       "warn",
-      `${conflicts.length} 个 preset 被多个 bundle 覆盖：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者整体接管 config，压缩后端可能被静默顶掉`,
+      `${conflicts.length} 个 preset 被多个 bundle 覆盖：${conflicts.map(([id, list]) => `${id}←${list.join("+")}`).join(" · ")} —— 后写者整体接管 config，压缩后端可能被静默顶掉${c95Incomplete}`,
     );
+  } else if (patchReadErrors.length > 0) {
+    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
+  } else if (scanned === 0) {
+    add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
   } else {
     add("preset 覆盖唯一性（C95）", "ok", `${owners.size} 个 preset 各只有一个覆盖者（扫了 ${scanned} 个 bundle patch）`);
   }

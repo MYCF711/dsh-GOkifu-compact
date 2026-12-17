@@ -99,7 +99,12 @@ the peak rates」翻倍），**不含宿主侧的 system / tools 开销**；没�
 
 ## 环境要求
 
-- **DeepSeek Harness** `^0.2.0-rc.2`（`package.json` 的 `engines.dsh`）
+- **DeepSeek Harness** `>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`（`package.json` 的 `engines.dsh`）
+  0.2 与 0.3 各开一段：0.3 的 `BasicCompactionEngine` 多要一个 `sessionProjections` 服务，
+  插件不写死注入清单、照父类的走，所以同一份包两代都能装。
+  中间那段 `>=0.2.2-rc.0` 是给标准 semver 的：预发布只有在某个比较子的 core 与它完全相同时
+  才被接纳，少了它 `0.2.2-rc.2` 在默认语义下判不满足（宿主闸用 `includePrerelease`，所以装得上，
+  但别的工具会认为不支持）。
 - **Node ≥ 20**（`engines.node`；宿主自带）
 - **零运行时依赖** —— `dependencies` / `devDependencies` 都是空对象；`peerDependencies` 里的
   `@deepseek-ai/*` 由宿主提供，**不装、不发**（见 [SECURITY.md](SECURITY.md)）
@@ -134,6 +139,8 @@ dsh plugin --profile desktop add <本仓库路径>
 2. **按 id 整体覆盖四个官方 agent preset 的 `config`**：把每个 preset 的 compaction group 里
    `@deepseek-ai/dsh-compaction-basic` 换成 `dsh-gokifu-compact/engine` ——
    标准 / PTC / 极简 / 创造四个模式都变成棋谱压缩，模式本身与选择器不变。
+   0.3 新增的 `chat` 模式（导入的 DeepSeek 对话）**明确不接管**，保持官方压缩 ——
+   聊天的上下文取舍不同于编程回合，改它等于改变用户对「对话本身」的预期。
 
 ⇒ **不新增 preset、不改「新会话默认 preset」**，所以也不会多出一个要学的模式。
 桌面版最省事的是**插件市场 → 安装**（点一下）。
@@ -145,7 +152,7 @@ dsh plugin --profile desktop add <本仓库路径>
 > 若之前装过 1.15.x 的 `dsh-gokifu-preset` 包（或 profile 里留着 `preset-gokifu` 行），
 > 先 `dsh plugin --profile <p> remove dsh-gokifu-preset`，否则同名 preset 会重复注册。
 >
-> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**。
+> ⚠ **`cordis.patch.yml` 是生成物**：里面的 preset 清单是**按宿主版本生成的快照**（当前快照：DSH `0.3.0-rc.3`；四个被接管 preset 与 rc.1 逐字相同）。
 > DSH 升级后需要维护者重跑 `node scripts/make-presets-override.mjs --write` 并发一版新插件
 > （生成器有「不新增 preset / 引擎行恰好 4 条 / `!!js` 表达式逐字保留」的机器判据，漏了会拒绝产出）。
 > 详见 [UPDATING.md](UPDATING.md)。
@@ -214,9 +221,18 @@ dsh plugin --profile <profile> add <本仓库路径>
   逐帧 `applyDelta(g, frame)`。三个函数都从 `dsh-gokifu-compact/graph` 导出
   （源码 `src/rooms/kifu-model.mjs`）；落盘 / 读盘侧（`graphRoot` / `sessionPaths` / `createPersistStore` 等）
   走 `dsh-gokifu-compact/persist`（源码 `src/rooms/kifu-persist.mjs`）。
-- **只覆盖四个官方 preset**。第三方插件自带的 preset（例如 `dsh-design-studio` 的「设计模式」）可能在
+- **默认只覆盖四个官方 preset**。第三方插件自带的 preset（例如 `dsh-design-studio` 的「设计模式」）可能在
   自己的 bundle patch 里重新声明 `compaction-basic` —— 那个模式下就是**原生压缩**。强覆盖别人的 preset
-  属于越权且会被对方升级冲掉，所以本插件**只登记不覆盖**：`doctor` 的「第三方 preset 的压缩后端」会点名。
+  属于越权且会被对方升级冲掉，所以本插件默认**只登记不覆盖**：`doctor` 的「第三方 preset 的压缩后端」会点名。
+- **想接管第三方预设要显式开**（1.21.0 起）。配置 `foreignPresets`：留空=不碰（默认）；`all`=接管所有声明了
+  `compaction-basic` 的第三方 preset；或写 id 列表（`preset-ops-ptc,preset-hub`，可省略 `preset-` 前缀）。
+  覆盖会写进 `$DSH_HOME/cordis.patch.yml`（宿主最后应用的一层，写本包内会被后应用的 `dsh-ops` 盖掉）。**生效方式**：
+  面板保存**只写 `.pending`**（不直接改实时 preset，引擎也不会读取未应用的 `.pending`）；需停机后运行
+  运行前先设置 `PROFILE`（面板使用的 profile，即 `DSH_PROFILE`，默认 `desktop`）与 `DSH_HOME`（未设置时默认 `~/.dsh`；各终端设置方式见 `docs/发布说明-1.21.0.md`），再按终端使用带引号路径（POSIX：`node "$DSH_HOME/profiles/$PROFILE/node_modules/dsh-gokifu-compact/scripts/cli.mjs" apply-pending-preset --write --profile "$PROFILE" --home "$DSH_HOME"`；PowerShell：`node "$env:DSH_HOME\profiles\$env:PROFILE\node_modules\dsh-gokifu-compact\scripts\cli.mjs" apply-pending-preset --write --profile "$env:PROFILE" --home "$env:DSH_HOME"`；CMD：`node "%DSH_HOME%\profiles\%PROFILE%\node_modules\dsh-gokifu-compact\scripts\cli.mjs" apply-pending-preset --write --profile "%PROFILE%" --home "%DSH_HOME%"`；PROFILE 为面板使用的 profile，DSH_HOME 为面板使用的 home） 应用，再启动并正常退出一次，让退出钩子按实时 preset
+  写入/重算机器级覆盖，随后再次启动验证。关闭 `foreignPresets` 时，这次启动并正常退出用于撤销旧机器级覆盖；停机时直接改
+  实时 preset 文件无需 apply-pending，但同样要启动并正常退出一次重算覆盖后再启动验证。关掉（改回空串）会把写下的行清干净。
+  改写是文本级的：只换 `compaction` 的 `id` 与紧邻的 `name` 两行，`!!js` 表达式与其余字节一律原样。
+  共享同一 `DSH_HOME` 的多个 profile 时，第三方覆盖段与自愈登记按 profile 归属（查看 `$DSH_HOME/cordis.patch.yml` 里的 `# gokifu-compact: 第三方覆盖归属 profile=` / `# gokifu-compact: 自愈登记归属 profile=`）：若 profile A 已写入覆盖，profile B 开启不会写 B 请求的 preset，B 关闭也不会清除 A 的覆盖；只有归属 profile 能管理该开关。
 - **服务端改动要重启宿主才生效**（`src/**` 走 ESM 启动时加载；`lib/client.js` 改动刷新即可）。
   在 `link:` 安装下，改完代码不重启 = 跑的还是旧构建。判据看 `build.json` 的 `buildId`，**别看启动时间戳**。
 - **压缩会让 prompt 缓存失效一部分**：DSH 的 surface `replace` 语义决定替换点之后的 KV 前缀会失效。
@@ -237,7 +253,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 
 | 质量基线 | 值 |
 |---|---|
-| 全量测试 | `node test/run.mjs` → **2608 passed**（当次输出 2026-11-09；实测时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
+| 全量测试 | `node test/run.mjs` → **2782 passed / 25 skipped / 6 failed（2026-12-17 UTC 实测；以当次输出为准）**（时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
 | 越界审计 | **0 条**（扫 26 个 `src/**/*.mjs` · **6 条规则** · 豁免 1 条） |
 | 文档索引 | **148 个文件 · 未索引 0** |
 | 文档数字同步 | **9 份文档 / 20 处锚点**全一致 |
@@ -251,7 +267,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 ```bash
 npm run status                            # 一条命令看完：门禁/测试/doctor/面板/补账/真机基准
 npx dsh-gokifu-compact doctor             # 体检：装没装上 / 模型能不能解析 / 最近的压缩 / 棋谱健康
-npx dsh-gokifu-compact config             # 打印配置总表（34 项，由 schema 生成）
+npx dsh-gokifu-compact config             # 打印配置总表（35 项，由 schema 生成）
 node scripts/handoff-check.mjs            # 交接门禁（16 项判据，FAIL 必须 0）
 node scripts/privacy-audit.mjs --changed  # 日常：只扫相对 HEAD 的新增行与未跟踪文件
 node scripts/privacy-audit.mjs --pack     # 发布前：扫完整 npm packlist
@@ -298,7 +314,7 @@ node scripts/pack-check.mjs              # 打包内容可从任意 commit 复�
 | 归档了会话，但 `foldMarks` 是 0、日志里只有 `compaction/start` 没有 `end` | GUI 归档**根本不发** `session/disposed` —— 收尾折叠原来挂在这个信号上，等于从来没被触发 | 已修（C216）：改挂 workspace 域的 durable 写入 `domain/changed`，并给 `doctor` 补上观测 |
 | 手动 `/compact` 抛 `Receiver must be an instance of class ChessCompactionEngine` | 插件装在**两份**（profile 里新旧各一），`this` 拿到的是另一份的类实例 | 卸掉重复的那份重装一次（幂等，会补全所有文件），然后重载 |
 | 装完别的插件后**设置页 / 「上下文压缩」页面不见了** | bundle patch 的 `insert` **id 撞车**：宿主按 id 建索引，后写的替换先写的 | `doctor` 的「insert id 唯一性」在撞到本插件 `gokifu-ui` 时直接报 **error**；两个插件抢同一个 preset 则由「preset 覆盖唯一性」报 warn |
-| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**只登记不覆盖** |
+| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**默认只登记不覆盖**，要接管就配 `foreignPresets`（`all` 或 id 列表）。面板保存只写 `.pending`：停机后运行 按终端使用带引号路径（POSIX：`node "$DSH_HOME/profiles/$PROFILE/node_modules/dsh-gokifu-compact/scripts/cli.mjs" apply-pending-preset --write --profile "$PROFILE" --home "$DSH_HOME"`；PowerShell：`node "$env:DSH_HOME\profiles\$env:PROFILE\node_modules\dsh-gokifu-compact\scripts\cli.mjs" apply-pending-preset --write --profile "$env:PROFILE" --home "$env:DSH_HOME"`；CMD：`node "%DSH_HOME%\profiles\%PROFILE%\node_modules\dsh-gokifu-compact\scripts\cli.mjs" apply-pending-preset --write --profile "%PROFILE%" --home "%DSH_HOME%"`；PROFILE 为面板使用的 profile，DSH_HOME 为面板使用的 home），再启动并正常退出一次重算机器级覆盖，之后再次启动验证（关闭该项时该次退出会撤销旧覆盖） |
 | `doctor` 报「运行实例版本」不一致（buildId 不同） | 磁盘代码已更新、进程还是旧的（本插件以 `link:` 安装） | 重启 DSH，然后 `node scripts/post-restart-check.mjs` 一次核对（buildId + 归因字段 + doctor 0 错 + boundary 0 条） |
 | 两次并发跑 `node test/run.mjs`，通过数出现**四种不同的值** | 两个 `run.mjs` 共用 `test/.harness/graphs`，互相删夹具 ⇒ **假红** | **必须串行**。运行器有锁（`test/.harness.lock`），但别靠它 |
 | fold 一直不触发 | 三个原因，按顺序查：① 上下文没到 `thresholdRatio`（默认 45%）；② `growthFloorTokens` 拦住了（距上次 fold 增长 < 40K）；③ `resolveModelInfo` 拿不到 contextWindow（看日志有没有 `no context capacity`） | 先跑 `npx dsh-gokifu-compact doctor` |
@@ -329,17 +345,24 @@ npx dsh-gokifu-compact doctor
 
 ## 卸载与回滚
 
-**卸插件**（一条命令）：
+**卸插件**（先停宿主，避免退出钩子再写托管段）：
+
+1. 停止 DSH 宿主，确认**所有共享同一 `DSH_HOME` 的实例**都已退出。
+2. 打开 `<DSH_HOME>/cordis.patch.yml`，若有 `# gokifu-compact:` 段头，从第一个段头删到文件末尾（保留前面的自有行）。若同一 `DSH_HOME` 还有其它 profile 在使用托管覆盖，不要直接删除共享段：先隔离 `DSH_HOME`，或先协调处理其它 profile 的托管配置（参见 `UPDATING.md`）。删除后若文件里已没有任何 patch 行，写为 `[]` 或删除该文件，**不要留下空文件或纯注释文件**（宿主启动会失败）。保存后确认文件中已搜不到 `# gokifu-compact:`。
+3. 卸载插件：
 
 ```bash
 dsh plugin --profile <p> remove dsh-gokifu-compact
 ```
+
+4. 重新启动宿主。
 
 **插件留下的东西**（卸插件**不会**自动清，想彻底干净就照下面逐项删）：
 
 | 残留 | 位置 | 里面有什么 | 要不要删 |
 |---|---|---|---|
 | 棋谱与树 | `<DSH_HOME>/chess-context/` | `sessions/<sid>/graph.json`、`graph.json.delta.jsonl`、`index.md`、`nodes/*.md`、`build.json` | 想保留历史就留着；重新装回来还能接着用 |
+| 机器级 patch 托管段 | `<DSH_HOME>/cordis.patch.yml` | 段头 `# gokifu-compact: 自动登记…` / `# gokifu-compact: 第三方 preset 覆盖…` 及其后的 YAML 行（插件退出时写在文件末尾） | **先停所有共享该 `DSH_HOME` 的实例**；共享目录中仍有其它 profile 使用覆盖时先隔离 `DSH_HOME` 或协调处理其它 profile；再从此第一个 `# gokifu-compact:` 段头删到文件末尾并确认无残留，之后才卸载插件或换回旧版本；保留前面的自有行。若清理后无剩余 patch 行，写为 `[]` 或删除文件，不要留空文件 |
 | 迁移 / 修复备份 | `<DSH_HOME>/chess-context/migrate-backups/` | 迁移与修复脚本写的 `.bak-<ts>` + sidecar | 确认不需要回滚后删 |
 | profile 备份 | `profiles/<name>/*.bak-before-chess-context-<ts>` | 安装器改 `cordis.patch.yml` / `package.json` 前的原样副本 | 确认新版稳定后删 |
 | 隔离实例 | `test/.harness/`（仅开发） | 测试用的假 home 与假图 | 可删（下次跑测试会重建） |
@@ -347,11 +370,32 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 **回滚到旧版本**：
 
 ```bash
-dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6   # 换成你要的版本
+# ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
+
+# ①b 备份会话数据并检查基线版本
+cp -a <DSH_HOME>/chess-context/sessions <DSH_HOME>/chess-context/sessions.bak-before-downgrade-$(date +%s)
+grep -RlE '"version"[[:space:]]*:[[:space:]]*3' <DSH_HOME>/chess-context/sessions/*/graph.json || true
+#     有命中就不得直接降级：v3 基线会被旧版拒绝并隔离。先用新版清空待结算交接并全量重写回
+#     version 1，复核无 v3 后再继续；不要手工修改 version 绕过校验。无法回 v1 时保留新版运行。
+
+# ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
+#    先确认所有共享该 DSH_HOME 的实例都已停止；若其它 profile 仍依赖该共享覆盖，先隔离 DSH_HOME 或协调处理。
+#    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
+#    - `# gokifu-compact: 自动登记…`
+#    - `# gokifu-compact: 第三方 preset 覆盖…`
+#    保留文件前面的自有行；若已无任何剩余 patch 行，写为 `[]` 或删除文件（空文件/纯注释文件会让宿主启动失败）。
+#    保存后确认文件中已搜不到 `# gokifu-compact:`（无残留后再换版本）
+
+# ③ 换回旧版本
+dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
+
+# ④ 启动宿主，确认旧版本加载的是用户层原配置
 ```
 
-回滚**不会**回滚 `graph.json` —— 新版本写过的字段旧版本会当未知字段忽略（一般不致命）。
+回滚**不会**回滚 `graph.json` —— 旧版通常忽略未知字段，但 **version 3 基线会被旧版拒绝加载并隔离**，
+所以必须按第 ①b 步先备份、核对并确认已回到 version 1 后再降级；不要只改版本号绕过校验。
 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手。
+机器级覆盖是退出时写、下次启动生效；回滚后必须按上面第 ② 步直接检查 `<DSH_HOME>/cordis.patch.yml` 确认旧覆盖行已移除，不能只看面板保存值或插件版本。
 
 仓库侧**一刀一 commit**，所以 `git revert <sha>` 是安全的；数据侧**只认 `.bak-<ts>` + sidecar**，
 不手改。完整回滚路径见 [UPDATING.md](UPDATING.md)。
@@ -371,7 +415,7 @@ dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6   # 换成你要的版本
 - [`docs/压缩的职责边界.md`](docs/压缩的职责边界.md) —— 压缩只做什么、不做什么
 - [`docs/压缩的重注入契约.md`](docs/压缩的重注入契约.md) —— 热清单 / facts 注入契约 + 逐行对应测试
 - [`docs/落盘与回滚不变量.md`](docs/落盘与回滚不变量.md) —— 三份产物 + 6 条不变量
-- [`docs/配置总表.md`](https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/配置总表.md) —— **由 schema 生成**（34 项），手改会被测试打回；**`docs/` 不随 npm 包发布**，需要看文档请到仓库
+- [`docs/配置总表.md`](https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/配置总表.md) —— **由 schema 生成**（35 项），手改会被测试打回；**`docs/` 不随 npm 包发布**，需要看文档请到仓库
 - [`docs/架构-房间契约.md`](docs/架构-房间契约.md) —— 房间依赖方向与边界（R-A..R-F）
 
 **证据与调研**：

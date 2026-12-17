@@ -27,6 +27,7 @@ import { decodeMultiFrameZstd } from "./session-scan.mjs";
 import { loadSessionGraph } from "./graph-audit.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { applyOfflineFoldToGraph, estimateTokens, foldBudgetFor } from "../src/rooms/offline-fold.mjs";
+import { toJSON as graphToJSON, normalizeHistoryPending } from "../src/rooms/kifu-model.mjs";
 import { COLD_INPUT_PER_MTOK, OUTPUT_PER_MTOK, PEAK_MULTIPLIER, SUMMARY_OUTPUT_TOKENS } from "./backfill-plan.mjs";
 import { measureFoldQuality } from "../src/rooms/fold-quality.mjs";
 
@@ -168,7 +169,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
   const write = argv.includes("--write");
   // ★ C494：默认跟 DSH 走（`agent-default-model`），脚本不再自选模型
-  const dshDefault = readDefaultModel(home);
+  const dshDefault = readDefaultModel(home, env.DSH_PROFILE);
   const model = get("model", env.ARCHIVE_FOLD_MODEL ?? dshDefault.model ?? DEFAULT_MODELS[0]);
   console.log(`  模型来源：${env.ARCHIVE_FOLD_MODEL ? "环境变量 ARCHIVE_FOLD_MODEL" : dshDefault.model ? dshDefault.source : "内置兜底"}（${model}）`);
   const baseUrl = get("base", env.MAGPIE_BASE_URL ?? DEFAULT_BASE_URL);
@@ -213,6 +214,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   for (const dir of targets.slice(0, limit)) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
     const { graph } = loadSessionGraph(graphFile);
+    if (fs.existsSync(`${graphFile}.history-incomplete`) || normalizeHistoryPending(graph?.historyPending) !== null) {
+      console.log(`  ! ${dir.slice(0, 16)} 仍有不完整/待补历史保护，跳过离线补折`);
+      continue;
+    }
     const debt = debtOfGraph(graph);
     const logFile = findLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
@@ -257,7 +262,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       return map;
     })();
-    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, idBySeq });
+    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: rangeEnd, idBySeq });
+    if (messages.length === 0) {
+      // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
+      console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);
+      if (maxChunks > 1) break;
+      continue;
+    }
     // ★ C491：**记录真正覆盖的区间**。预算只装得下尾部若干条消息，
     //   若把 `seqEnd` 写成整个欠账区间的末尾，等于宣称"这段都压过了" —— 剩下的就再也看不见了。
     // ★ C491：**没有可做区间就别写**。真机踩过：`--session` 强制重跑一个已结清的会话，
@@ -274,7 +285,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const end = cov.end;
     const facts = renderFacts(graph, { start, end });
     const prompt = buildOfflinePrompt({ facts, messages, range: { start, end } });
-    const { uncoveredHead, uncoveredTail } = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
+    const { uncoveredHead, uncoveredTail, unverifiedTail, uncoveredTailStart, uncoveredTailEnd } = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
     console.log(
       `  段 ${start}-${end}（欠账区间 ${rangeStart}-${rangeEnd}` +
         `${uncoveredHead > 0 ? `，**前段 ${rangeStart}-${start - 1} 未覆盖（${uncoveredHead} 事件）**` : ""}` +
@@ -368,11 +379,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         coveredEnd: end,
         uncoveredHead,
         uncoveredTail,
+        unverifiedTail,
+        uncoveredTailStart,
+        uncoveredTailEnd,
       },
       { rangeStart, rangeEnd, previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined, provider: "magpie", model: result.model },
     );
     void applied;
-    fs.writeFileSync(graphFile, JSON.stringify(graph, null, 1), "utf8");
+    fs.writeFileSync(graphFile, graphToJSON(graph), "utf8");
     console.log(`  ✓ [${chunkNo}/${maxChunks}] 已写回：段 ${start}-${end} · 摘要 ${text.length} 字符 · ${ms}ms · usage=${JSON.stringify(result.usage)}`);
     // 下一段从这段的末尾继续（分段模式）；单段模式到此为止
     cursor = end + 1;

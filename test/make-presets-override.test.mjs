@@ -134,18 +134,21 @@ tests["C84-6 产物口径：现跑生成器得到的 patch 必须与已提交的
     return;
   }
   const asar = generator.openAsar(asarPath);
-  const entries = [];
-  for (const name of PRESETS) {
-    const official = asar.readFile(`${ASAR_PRESET_DIR}/${name}.patch.yml`);
-    if (!official) {
-      t.skip(`宿主 asar 里读不到 ${name}.patch.yml（宿主版本变了？）；先重跑生成器再验`);
+  let generated;
+  try {
+    // 与 CLI 共用同一个真实生成入口（读取/转换/自检都在里面，测试不再自行组装三步转换）。
+    generated = generator.generateBundlePatch(asar);
+  } catch (error) {
+    if (String(error?.message ?? error).includes("asar 里读不到")) {
+      t.skip(`宿主 asar 里读不到官方 preset（宿主版本变了？）；先重跑生成器再验`);
       return;
     }
-    entries.push({ id: `preset-${name}`, configBlock: generator.swapEngineRow(generator.liftConfigBlock(official)) });
+    throw error;
   }
+  t.eq(generated.problems, [], `生成器自检必须通过：${generated.problems.join("; ")}`);
   // ★ 这条是「preset 输出不许漂」的机器判据：改了文本变换或宿主换版，仓库里的产物就必须重生成。
   t.eq(
-    generator.buildPatch(entries),
+    generated.patch,
     nodeFs.readFileSync(PATCH, "utf8"),
     "生成器产物与已提交的 cordis.patch.yml 不一致 —— 要么重跑 --write，要么是文本变换改坏了",
   );

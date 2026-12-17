@@ -68,6 +68,10 @@ function writeLiveHome(home) {
   );
   // 本包自己的 bundle patch：声明了 preset ⇒ `findPresetFiles` 会把它当 preset 收进来。
   write(
+    nodePath.join(profileDir, "node_modules", PKG, "package.json"),
+    JSON.stringify({ name: PKG, dsh: { bundle: { patch: "./cordis.patch.yml" } } }, null, 2) + "\n",
+  );
+  write(
     nodePath.join(profileDir, "node_modules", PKG, "cordis.patch.yml"),
     [
       "plugins:",
@@ -188,7 +192,7 @@ export const tests = {
    */
   "③ 引擎写过的 home 走真实 /gokifu/api 体检，必须报 installed/mounted 为 true（不许把装好的报成「未启用」）"(t) {
     const home = writeLiveHome(mkFixture("health"));
-    return withEnv({ DSH_HOME: home, DSH_GOKIFU_NO_HEAL: "1" }, async () => {
+    return withEnv({ DSH_HOME: home, DSH_GOKIFU_NO_HEAL: "1", DSH_PROFILE: undefined }, async () => {
       try {
         const ui = await freshUi();
         const routes = [];

@@ -12,6 +12,10 @@
 import { createHash } from "node:crypto";
 
 export const GRAPH_VERSION = 1;
+/** 回滚兼容契约版本：只要基线包含待结算历史交接（historyHandoffs），写盘时提升到 3（2 仍保留为非法版本，沿用既有契约测试）。
+ *  1.x 旧版 fromJSON 只认 version===1，因此会明确拒绝加载而不是“启动成功却漏结算/清空交接”。
+ *  新版同时读取 1/2，内存统一回落到 GRAPH_VERSION，便于继续 1 版 delta。 */
+export const GRAPH_COMPAT_VERSION = 3;
 
 /* ────────────────────────────── 基础 ────────────────────────────── */
 
@@ -546,12 +550,121 @@ export function extractConstraints(text) {
 /* ─────────────────────── 序列化 / 落盘视图 ─────────────────────── */
 
 export function toJSON(g) {
+  const handoffs = normalizeHistoryHandoffs(g?.historyHandoffs);
+  if (handoffs.length > 0) {
+    return JSON.stringify({ ...g, version: GRAPH_COMPAT_VERSION, historyHandoffs: handoffs }, null, 1);
+  }
+  if (Array.isArray(g?.historyHandoffs) && g.historyHandoffs.length === 0) {
+    const { historyHandoffs: _ignored, ...rest } = g;
+    return JSON.stringify(rest, null, 1);
+  }
   return JSON.stringify(g, null, 1);
+}
+
+/** 只接受安全的十进制正截止序号；对象/自有 toString/NaN/负数/小数一律视为非法。 */
+export function normalizeHistoryPending(raw) {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    if (!/^\d+$/.test(text)) return null;
+    const value = Number(text);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  return null;
+}
+
+/** 清洗待补历史期间首个真实 step/end 边界的最小持久化形态（只留事件类型、seq 与可选 turn）。 */
+export function normalizeHistoryBoundary(raw) {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.type !== undefined && raw.type !== "step/end") return null;
+  const rawSeq = raw.seq;
+  let seq;
+  if (typeof rawSeq === "number") seq = rawSeq;
+  else if (typeof rawSeq === "string" && /^\d+$/.test(rawSeq.trim())) seq = Number(rawSeq.trim());
+  else return null;
+  if (!Number.isSafeInteger(seq) || seq <= 0) return null;
+  const rawTurn = raw.turn !== undefined ? raw.turn : raw.data?.turn;
+  const out = { type: "step/end", seq };
+  if (typeof rawTurn === "number" && Number.isFinite(rawTurn)) out.turn = rawTurn;
+  return out;
+}
+
+/** 清洗交接给实时 keeper 的历史未结算调用/待收口边（只留恢复所需最小信息）。 */
+export function normalizeHistoryHandoffs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.edgeId !== "string" || entry.edgeId.trim() === "") continue;
+    const edgeId = entry.edgeId.trim().slice(0, 120);
+    let callId = null;
+    if (typeof entry.callId === "string" && entry.callId.trim() !== "") callId = entry.callId.trim().slice(0, 240);
+    const key = `${edgeId}\u0000${callId ?? ""}`;
+    if (seen.has(key)) continue;
+    const item = { edgeId };
+    if (callId !== null) {
+      item.callId = callId;
+      if (typeof entry.name === "string" && entry.name.trim() !== "") item.name = entry.name.trim().slice(0, 120);
+      // 只保留结算/弱读判定所需的非敏感布尔形态，绝不把完整工具实参复制到棋谱文件。
+      if (typeof entry.readShaped === "boolean") item.readShaped = entry.readShaped;
+    }
+    out.push(item);
+    seen.add(key);
+  }
+  return out;
+}
+
+/** 清洗落盘的孤立工具结果：只接受最小结算证据，丢弃旧版完整事件/未知字段。 */
+function sanitizeHistoryOrphans(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.callId !== "string" || entry.callId === "") continue;
+    const rawSeq = entry.seq;
+    let seq;
+    if (typeof rawSeq === "number") seq = rawSeq;
+    else if (typeof rawSeq === "string" && /^\d+$/.test(rawSeq.trim())) seq = Number(rawSeq.trim());
+    else continue;
+    if (!Number.isSafeInteger(seq) || seq < 0 || !entry.verdicts || typeof entry.verdicts !== "object" || Array.isArray(entry.verdicts)) continue;
+    const verdicts = {};
+    for (const bucket of ["shell", "write", "read", "local", "other"]) {
+      const v = entry.verdicts[bucket];
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      if (v.result !== "success" && v.result !== "failure" && v.result !== "unverified") continue;
+      const rawVerify = v.verify;
+      let verify = { kind: "none", summary: "" };
+      if (rawVerify !== null && rawVerify !== undefined) {
+        if (typeof rawVerify !== "object" || Array.isArray(rawVerify)) continue;
+        if (rawVerify.kind !== undefined && typeof rawVerify.kind !== "string") continue;
+        if (rawVerify.summary !== undefined && typeof rawVerify.summary !== "string") continue;
+        verify = { kind: (rawVerify.kind ?? "none").slice(0, 40), summary: (rawVerify.summary ?? "").slice(0, 200) };
+      }
+      const cleanVerdict = {
+        result: v.result,
+        verify,
+        errorSnippet: typeof v.errorSnippet === "string" ? v.errorSnippet.slice(0, 600) : "",
+      };
+      if (typeof v.weak === "string" && v.weak !== "") cleanVerdict.weak = v.weak.slice(0, 40);
+      verdicts[bucket] = cleanVerdict;
+    }
+    if (Object.keys(verdicts).length === 0) continue;
+    // 旧版把含原文短值/引文的 valueFacts 写进图；加载边界直接丢弃，恢复时从原会话日志重新抽取。
+    out.push({ callId: entry.callId, seq, verdicts });
+  }
+  return out.slice(-100);
 }
 
 export function fromJSON(text, { heal = false } = {}) {
   const obj = JSON.parse(text);
-  if (obj.version !== GRAPH_VERSION) throw new Error(`graph: unsupported version ${obj.version}`);
+  if (obj.version !== GRAPH_VERSION && obj.version !== GRAPH_COMPAT_VERSION) {
+    throw new Error(`graph: unsupported version ${obj.version}`);
+  }
+  const compatV3 = obj.version === GRAPH_COMPAT_VERSION;
+  obj.version = GRAPH_VERSION;
   // ★ C693（AB 复核实测）：`{"version":1}` 这种"合法 JSON 但缺字段"的图能过版本检查，
   //   然后在 `[...g.order]` 处抛 `g.order is not iterable` —— 从 `summarize` 一路抛给宿主。
   //   加载边界必须把**形状**也校验掉：缺 facts 就明确报错，而不是让它在几十行之后炸。
@@ -559,6 +672,31 @@ export function fromJSON(text, { heal = false } = {}) {
     if (obj[key] === null || typeof obj[key] !== "object") throw new Error(`graph: corrupt ${key}`);
   }
   if (!Array.isArray(obj.order)) throw new Error("graph: corrupt order");
+  if (Object.prototype.hasOwnProperty.call(obj, "historyPending")) {
+    // 基线/恢复/flush 统一边界：对象（含 {"toString":null}）不是 Number() 可安全强转的值，
+    // 不能用 Number() 触发 TypeError；非法类型直接丢弃待补标记，由调用方按无待补继续。
+    const pending = normalizeHistoryPending(obj.historyPending);
+    if (pending === null) delete obj.historyPending;
+    else obj.historyPending = pending;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "historyOrphans")) {
+    const clean = sanitizeHistoryOrphans(obj.historyOrphans);
+    if (clean.length > 0) obj.historyOrphans = clean;
+    else delete obj.historyOrphans;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "historyBoundary")) {
+    const clean = normalizeHistoryBoundary(obj.historyBoundary);
+    if (clean !== null) obj.historyBoundary = clean;
+    else delete obj.historyBoundary;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "historyHandoffs")) {
+    const clean = normalizeHistoryHandoffs(obj.historyHandoffs);
+    if (clean.length > 0) obj.historyHandoffs = clean;
+    else delete obj.historyHandoffs;
+  }
+  if (compatV3 && (!Array.isArray(obj.historyHandoffs) || obj.historyHandoffs.length === 0)) {
+    throw new Error("graph: corrupt v3 historyHandoffs compatibility contract");
+  }
   // ★ P0 历史数据修复：v1.3.4 及以前，keeper 把 worldstate.hash() 返回的
   //   { hash, mode, files } 对象直接写进了节点字段。这里在加载边界统一收敛成字符串，
   //   否则 ledger 的 `.slice()` 会抛 "latest?.worldHash?.slice is not a function"，
@@ -777,6 +915,16 @@ function bumpRev(g) {
 /** 只读：当前修订号（测试与诊断用）。 */
 export function graphRevision(g) {
   return GRAPH_REV.get(g) ?? 0;
+}
+
+/** 恢复/原位替换图内容后：递增修订号并清掉挂在图对象上的渲染索引缓存。 */
+export function invalidateGraphCaches(g) {
+  bumpRev(g);
+  try {
+    delete g[TEWARI_CACHE];
+  } catch {
+    /* ignore */
+  }
 }
 
 const TEWARI_CACHE = Symbol("tewariCache");
@@ -1442,6 +1590,15 @@ export function deltaFromDirty(g, dirty = peekDirty(g)) {
       checkpointSeq: g.checkpointSeq,
       lastFoldUsage: g.lastFoldUsage ?? null,
       foldMarks: g.foldMarks ?? [],
+      ...(normalizeHistoryPending(g.historyPending) !== null
+        ? { historyPending: normalizeHistoryPending(g.historyPending) }
+        : {}),
+      ...(normalizeHistoryBoundary(g.historyBoundary) !== null
+        ? { historyBoundary: normalizeHistoryBoundary(g.historyBoundary) }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(g, "historyHandoffs")
+        ? { historyHandoffs: normalizeHistoryHandoffs(g.historyHandoffs) }
+        : {}),
     },
   };
 }
@@ -1462,6 +1619,26 @@ export function applyDelta(g, delta, { heal = false } = {}) {
   }
   if (s.lastFoldUsage !== undefined) g.lastFoldUsage = s.lastFoldUsage;
   if (Array.isArray(s.foldMarks)) g.foldMarks = s.foldMarks;
+  if (Object.prototype.hasOwnProperty.call(s, "historyPending")) {
+    if (s.historyPending === null) delete g.historyPending;
+    else {
+      const pending = normalizeHistoryPending(s.historyPending);
+      if (pending !== null) g.historyPending = pending;
+      // 缺失/非法类型保留旧值，不抛错，也不调用不可信对象的转换钩子。
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(s, "historyBoundary")) {
+    if (s.historyBoundary === null) delete g.historyBoundary;
+    else {
+      const boundary = normalizeHistoryBoundary(s.historyBoundary);
+      if (boundary !== null) g.historyBoundary = boundary;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(s, "historyHandoffs")) {
+    const handoffs = normalizeHistoryHandoffs(s.historyHandoffs);
+    if (handoffs.length > 0) g.historyHandoffs = handoffs;
+    else delete g.historyHandoffs;
+  }
   for (const id of delta.orderDrop ?? []) {
     const at = g.order.indexOf(id);
     if (at >= 0) g.order.splice(at, 1);
@@ -1556,10 +1733,18 @@ export function decodeDeltaFrames(text, baseHash) {
     }
     const frameBase = line.slice(0, p1);
     if (frameBase !== baseHash) {
-      // 基线已重写（压缩后留下的旧帧）⇒ 整段忽略，**且这不是坏帧**。
-      // ★ C695：这里以前置 `badTail = true`，调用方于是把「基线换了」当「文件坏了」——
-      //   既打误导日志（"delta 尾部有坏帧"），又把 delta 文件**重写成空**。
-      //   现在单列成 `staleBase`：`badTail` 只表示"校验和/格式坏了"，语义不再混。
+      // 只有**结构完整且校验/JSON 都合法**的异基线帧才是「基线已重写留下的旧帧」；
+      // 半写/乱码尾部恰好带不同前缀时必须判 badTail（截断并报历史不完整），不能当旧帧静默吞掉。
+      const staleSum = Number(line.slice(p1 + 1, p2));
+      const staleBody = line.slice(p2 + 1);
+      let completeStaleFrame = Number.isFinite(staleSum) && checksum31(staleBody) === staleSum;
+      if (completeStaleFrame) {
+        try { JSON.parse(staleBody); } catch { completeStaleFrame = false; }
+      }
+      if (!completeStaleFrame) {
+        badTail = true;
+        break;
+      }
       staleBase = true;
       break;
     }

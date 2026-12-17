@@ -34,9 +34,15 @@ const SELF = nodePath.join(HERE, "rooms.test.mjs");
  * 这两张表解释 —— 不许「悄悄多一个 import」。
  */
 const ROOMS = {
+  "yaml-block-scalar": {
+    // YAML 块标量跳过器：纯函数，供 foreign-presets / preset-format / ui 共用，零外部依赖。
+    file: "yaml-block-scalar.mjs",
+    allowed: [],
+    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
+  },
   "preset-format": {
     file: "preset-format.mjs",
-    allowed: [],
+    allowed: ["./yaml-block-scalar.mjs"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "loop-guard": {
@@ -49,6 +55,19 @@ const ROOMS = {
     // C498：读宿主会话日志（多帧 zstd）—— 插件进程与脚本共用
     file: "zstd-log.mjs",
     allowed: ["node:zlib", "node:fs", "node:path"],
+    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
+  },
+  "foreign-presets": {
+    // C709：第三方 preset 的可选接管 —— 扫描 / 抽取 / 换引擎 / 筛选全是纯函数，只有 scan 读盘。
+    // 它不许认识引擎：换出来的只是**文本行**，落层由 user-patch 决定。
+    file: "foreign-presets.mjs",
+    allowed: ["node:fs", "node:path", "./yaml-block-scalar.mjs"],
+    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
+  },
+  "offline-tool-guard": {
+    // 归档补折独立 preset 的工具守卫：零 import，宿主权限校验交给注入的 ctx.tools。
+    file: "offline-tool-guard.mjs",
+    allowed: [],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "offline-fold": {
@@ -170,8 +189,8 @@ const ROOMS = {
   },
   "user-patch": {
     file: "user-patch.mjs",
-    // 只读用户层/机器级 patch、写 home 层托管段：允许 node:fs / node:path
-    allowed: ["node:fs", "node:path"],
+    // 只读用户层/机器级 patch、写 home 层托管段：允许 node:fs / node:path / profile 名校验 / 块标量定位
+    allowed: ["node:fs", "node:path", "./profile-io.mjs", "./yaml-block-scalar.mjs"],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
   "world": {
@@ -288,7 +307,24 @@ export function roomDependencyViolations(roomFile) {
 export function specifiersOf(text) {
   const out = [];
   // import ... from "spec" / export ... from "spec"
-  const fromRe = /(?:^|\n)\s*(?:import|export)[^;\n]*?\bfrom\s*["']([^"']+)["']/g;
+  // 静态 import/export 可跨行（命名列表换行），但只匹配真实的声明形态：
+  // 默认/命名/命名空间子句都限制在标识符、逗号、花括号与 `as` 之中，
+  // 不再用 `[^;]*?` 横跨引号/字符串，避免把 `" from '../scripts/x'"` 这种字符串例句当依赖。
+  // Unicode 标识符本身，以及 JS 标识符中的 \uXXXX / \u{...} 转义（默认导入名与命名空间别名都要识别）。
+  const unicodeEscape = String.raw`\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})`;
+  const identStart = String.raw`(?:[\p{ID_Start}_$]|${unicodeEscape})`;
+  const identContinue = String.raw`(?:[\p{ID_Continue}$\u200C\u200D]|${unicodeEscape})`;
+  const ident = `${identStart}${identContinue}*`;
+  // token 级空白/注释：单个外层量词覆盖三类片段，避免相邻 ws 量词在长行上回溯 O(n²)。
+  const ws = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
+  const named = String.raw`\{[^};]*\}`;
+  const moduleExportName = String.raw`(?:${ident}|[\x22\x27](?:[^\x22\x27\x0d\x0a\x5c]|\x5c.)*[\x22\x27])`;
+  const namespace = String.raw`\*${ws}(?:as${ws}${moduleExportName})?`;
+  const clause = String.raw`(?:${ident}${ws},${ws}${named}|${named}|${ident}${ws},${ws}${namespace}|${namespace}|${ident})`;
+  const fromRe = new RegExp(
+    String.raw`(?:^|\n)(?:\uFEFF)?[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
+    "gu",
+  );
   // import "spec"
   const bareRe = /(?:^|\n)\s*import\s*["']([^"']+)["']/g;
   // require("spec") / await import("spec")
@@ -486,10 +522,27 @@ export const tests = {
       ['import a from "../src/graph.mjs";', false],
       ['import b from "./rooms/preset-format.mjs";', false],
       ['import c from "../test/graph-fixtures.mjs";', false],
+      ['const s =\n  " from \'../scripts/install.mjs\'";', false],
+      ['import a, * as ns from "../scripts/x.mjs";', true],
+      ['import /* 注释 */ { x } /* 注释 */ from "../lib/y.mjs";', true],
+      ['export a, * as ns from "../scripts/z.mjs";', true],
+      ['import { 数量 } from "../scripts/install.mjs";', true],
+      ['import 数据 from "../lib/client.js";', true],
+      ['export { 结果 as 输出 } from "../scripts/helper.mjs";', true],
+      ['import { x } from "../src/数量.mjs";', false],
     ];
     for (const [text, expect] of cases) {
       const found = specifiersOf(text).some(isReverseDependency);
       t.eq(found, expect, `判据对 ${JSON.stringify(text)} 应返回 ${expect}`);
+    }
+    const tmpDir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "gokifu-rooms-unicode-"));
+    try {
+      nodeFs.writeFileSync(nodePath.join(tmpDir, "unicode-import.mjs"), 'import { 数量 } from "../scripts/install.mjs";\n', "utf8");
+      const bad = findReverseDependencies(tmpDir);
+      t.eq(bad.length, 1, "非 ASCII 导入绑定名也必须被 findReverseDependencies 检出");
+      t.eq(bad[0]?.spec, "../scripts/install.mjs", "检出的说明符应保持不变");
+    } finally {
+      nodeFs.rmSync(tmpDir, { recursive: true, force: true });
     }
   },
 
@@ -501,20 +554,20 @@ export const tests = {
 
   "A2-1：preset-format 房间的 8 个导出面齐全且 install.mjs 兼容再导一致"(t) {
     const room = nodeFs.readFileSync(nodePath.join(SRC, "rooms", "preset-format.mjs"), "utf8");
-    for (const name of ["PKG_NAME", "ENTRY_ID", "replaceCompactionBlock", "engineBlock", "parseEngineBlock", "renderEngineBlock", "KEY_COMMENTS"]) {
+    for (const name of ["PKG_NAME", "ENTRY_ID", "replaceCompactionBlock", "replaceEngineBlockRaw", "engineBlock", "parseEngineBlock", "renderEngineBlock", "KEY_COMMENTS"]) {
       const declared = room.includes(`export const ${name}`) || room.includes(`export function ${name}`);
       t.eq(declared, true, `房间必须导出 ${name}`);
     }
     const install = nodeFs.readFileSync(nodePath.join(ROOT, "scripts", "install.mjs"), "utf8");
-    t.includes(install, "export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS }", "install.mjs 必须保留兼容再导");
+    t.includes(install, "export { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, KEY_COMMENTS }", "install.mjs 必须保留兼容再导");
     t.notIncludes(install, "export function replaceCompactionBlock", "install.mjs 不得再有自持实现");
   },
 
-  "A2-1：preset 块格式逐字未变（engineBlock 29 行 / 23 个配置键；C524 加 autoBackfill，Q1-UI 加 queryRecall）"(t) {
+  "A2-1：preset 块格式逐字未变（engineBlock 30 行 / 24 个配置键；C524 +autoBackfill，Q1-UI +queryRecall，C709 +foreignPresets）"(t) {
     // 动态 import 房间，直接比对块内容 —— 这是「一个字节都不许变」的机器判据。
     return import(pathToFileURL(nodePath.join(SRC, "rooms", "preset-format.mjs")).href).then((room) => {
       const block = room.engineBlock();
-      t.eq(block.length, 29, "engineBlock 行数（C524 加 autoBackfill；Q1-UI 加 queryRecall；C698 加 autoArchiveBackfill）");
+      t.eq(block.length, 30, "engineBlock 行数（C524 +autoBackfill；Q1-UI +queryRecall；C698 +autoArchiveBackfill；C709 +foreignPresets）");
       t.eq(block[0], "# ★ 压缩后端：棋谱式增量 fold（失败记忆 + 手割 + 置换检测）。", "首行注释");
       t.eq(block[3], "- id: gokifu-compact", "id 行");
       t.eq(block[4], "  name: 'dsh-gokifu-compact/engine'", "name 行（单引号）");
@@ -522,13 +575,15 @@ export const tests = {
       t.eq(block[22], "    queryRecall: false         # 按当前问题里的文件/符号补已有证据（默认关，零模型调用）", "Q1-UI 召回开关行（面板可开关，默认关）");
       t.eq(block[24], "    tier2After: 8", "tier2After 行（Q1-UI 之后整体下移一位）");
       t.eq(block[27], "    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续", "C210 的收尾行");
-      t.eq(block[28], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "末行（C316；C698 加行后下移一位）");
+      t.eq(block[28], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "C316 收尾上限行");
+      t.ok(block[29].startsWith("    foreignPresets: '' "), "末行是 C709 的第三方接管开关（默认空 = 不碰别人的预设）");
       const parsed = room.parseEngineBlock(block.join("\n"));
-      t.eq(Object.keys(parsed.config).length, 23, "配置键数（C524 +1；Q1-UI +1；C698 +1）");
+      t.eq(Object.keys(parsed.config).length, 24, "配置键数（C524 +1；Q1-UI +1；C698 +1；C709 +1）");
       t.eq(parsed.config.queryRecall, false, "queryRecall 解析成布尔 false（不是字符串）");
       t.eq(parsed.config.thresholdRatio, 0.45, "thresholdRatio 数值型");
       t.eq(parsed.config.firstFoldRatio, 0.3, "firstFoldRatio 数值型（0.30 → 0.3）");
       t.eq(parsed.config.summarizationProvider, "", "空字符串写成 ''");
+      t.eq(parsed.config.foreignPresets, "", "foreignPresets 默认空串（= 只接管官方四个）");
     });
   },
 
@@ -549,7 +604,7 @@ export const tests = {
   },
 
   "方向：preset-format / config-schema / kifu-persist / hot-inject / verify / fold-planner / world / kifu-model / keeper / ledger / facts-prompt / migrate 只允许各自的依赖面（不得 import @deepseek-ai/engine/scripts/lib）"(t) {
-    for (const roomFile of ["preset-format.mjs", "config-schema.mjs", "kifu-persist.mjs", "hot-inject.mjs", "verify.mjs", "fold-planner.mjs", "world.mjs", "kifu-model.mjs", "keeper.mjs", "ledger.mjs", "facts-prompt.mjs", "migrate.mjs"]) {
+    for (const roomFile of ["preset-format.mjs", "config-schema.mjs", "kifu-persist.mjs", "hot-inject.mjs", "verify.mjs", "fold-planner.mjs", "world.mjs", "kifu-model.mjs", "keeper.mjs", "ledger.mjs", "facts-prompt.mjs", "migrate.mjs", "foreign-presets.mjs", "offline-tool-guard.mjs", "user-patch.mjs", "yaml-block-scalar.mjs"]) {
       const bad = roomDependencyViolations(roomFile);
       t.eq(bad, [], `${roomFile} 依赖面违规：${bad.map((b) => `${b.spec} (${b.reason})`).join("; ")}`);
     }
@@ -558,6 +613,22 @@ export const tests = {
   "方向：config-schema 必须零 import（单一来源不许拉任何实现）"(t) {
     const text = nodeFs.readFileSync(nodePath.join(SRC, "rooms", "config-schema.mjs"), "utf8");
     t.eq(specifiersOf(text), [], "config-schema 出现任何 import 都必须红");
+    const multilineSource = [
+      "import {",
+      "  alpha,",
+      "  beta as gamma,",
+      '} from "@deepseek-ai/dsh-host-internal";',
+      "export {",
+      "  somethingLong,",
+      '} from "./local.mjs";',
+      "",
+    ].join("\n");
+    const specs = specifiersOf(multilineSource);
+    t.eq(JSON.stringify(specs), JSON.stringify(["@deepseek-ai/dsh-host-internal", "./local.mjs"]), "多行静态 import/export 必须完整抽出说明符");
+    t.ok((ROOMS["config-schema"]?.forbid ?? []).some((re) => re.test(specs[0])), "零依赖房间的 forbid 规则必须能拦住多行导入的宿主内部模块");
+    const bomSource = `\uFEFFimport x from "../scripts/install.mjs";\n`;
+    t.eq(specifiersOf(bomSource), ["../scripts/install.mjs"], "文件开头有 UTF-8 BOM 时仍须抽出首行静态 import");
+    t.eq(specifiersOf(bomSource.slice(1)), ["../scripts/install.mjs"], "无 BOM 对照同样能抽出首行静态 import");
   },
 
   "门禁①（A3-2-fix）：src/ 顶层只允许 engine.mjs / ui.mjs —— 已删的 8 个门面不许复活"(t) {
@@ -586,14 +657,14 @@ export const tests = {
     t.eq(deletedFacadeRepoRefs('await import(nodePath.join(SRC, "graph.mjs"));'), ["graph.mjs"], "join(SRC, *) 旧路径必须被检出");
   },
 
-  "A3-3：rooms 表的最终路径（每个房间 file === <id>.mjs 且都落在 src/rooms/；C444 起 22 个）"(t) {
+  "A3-3：rooms 表的最终路径（每个房间 file === <id>.mjs 且都落在 src/rooms/；C444 起 22 个；C709 +foreign-presets）"(t) {
     const bad = roomPathViolations();
     t.eq(bad, [], `房间最终路径违规：${bad.join("; ")}`);
     // 契约最终路径集合：11 个房间（顺序无关）
     t.eq(
       Object.keys(ROOMS).sort(),
-      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "zstd-log"],
-      "房间集合必须与契约 37 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
+      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "offline-tool-guard", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "yaml-block-scalar", "zstd-log"],
+      "房间集合必须与契约 39 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
     );
     // 判据自检
     t.eq(roomPathViolations({ world: { file: "worldx.mjs" } }), ["world: file=worldx.mjs（契约要求 world.mjs）"], "file 名不符必须被检出");

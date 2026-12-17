@@ -33,6 +33,7 @@ const FS_ALLOWED = {
   "offline-fold.mjs": "离线补折：读会话日志为主，落盘由 persist 承担，仍需读文件",
   "world.mjs": "世界状态哈希：对文件做 stat 取 mtime/size",
   "zstd-log.mjs": "会话日志解压读取",
+  "foreign-presets.mjs": "扫描 profile 的 node_modules 找第三方 preset 文本（只读；不写、不建目录）",
 };
 
 /** 允许读 `process.env` 的房间。 */

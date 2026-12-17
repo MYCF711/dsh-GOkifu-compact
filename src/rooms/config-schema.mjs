@@ -39,7 +39,7 @@ export const FACT_GUARD_DEFAULT = false;
  */
 export const QUERY_RECALL_DEFAULT = false;
 
-/** 34 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
+/** 35 行唯一真值。顺序 = 官方基类键在前、棋谱扩展在后（与 `engine.mjs` 今天的字段顺序一致）。 */
 export const SCHEMA = Object.freeze([
   // —— 与官方后端同名（语义一致，默认值不同）——
   {
@@ -157,11 +157,19 @@ export const SCHEMA = Object.freeze([
       "把机械召回的棋谱条目作为一段附在热清单前（条数与字符上限固定）；无锚点或无匹配时一段都不加。" +
       "关掉（不写或写 false）即恢复逐字不变的旧渲染",
   },
+  {
+    key: "foreignPresets",
+    type: "string",
+    default: "",
+    where: "preset",
+    label: "接管第三方预设的压缩后端",
+    desc: "运行期引擎配置字段（位于引擎成员 `gokifu-compact.config.foreignPresets`，不是 `preset-…` 的 config，也不是 preset 顶层 config）。留空=只接管四个官方预设（标准 / PTC / 极简 / 创造）；填 `all` 接管所有声明了 compaction-basic 的第三方 preset，或填 id（逗号分隔，如 `preset-ops-ptc,preset-hub`；可省略 `preset-` 前缀）只接管指定的。覆盖写到机器级 patch（$DSH_HOME/cordis.patch.yml，宿主最后应用的一层）。**生效方式**：面板保存只写 `.pending`，不会直接改实时 preset，引擎也不会读取未应用的 `.pending`；需停机后运行目标 profile 已安装的 CLI：运行前先设置目标变量：`PROFILE` 取面板使用的 profile（即环境变量 `DSH_PROFILE`，未设置时默认 `desktop`）；`DSH_HOME` 未设置时用面板默认的 `~/.dsh`（实际值与面板不一致时请替换）。POSIX（bash/zsh）：`PROFILE=desktop; DSH_HOME=\"$HOME/.dsh\"; export PROFILE DSH_HOME`；Windows PowerShell：`$env:PROFILE = \"desktop\"; $env:DSH_HOME = \"$HOME\\.dsh\"`；Windows CMD：`set \"PROFILE=desktop\"` 与 `set \"DSH_HOME=%USERPROFILE%\\.dsh\"`。然后按终端运行：POSIX：`node \"$DSH_HOME/profiles/$PROFILE/node_modules/dsh-gokifu-compact/scripts/cli.mjs\" apply-pending-preset --write --profile \"$PROFILE\" --home \"$DSH_HOME\"`；PowerShell：`node \"$env:DSH_HOME\\profiles\\$env:PROFILE\\node_modules\\dsh-gokifu-compact\\scripts\\cli.mjs\" apply-pending-preset --write --profile \"$env:PROFILE\" --home \"$env:DSH_HOME\"`；CMD：`node \"%DSH_HOME%\\profiles\\%PROFILE%\\node_modules\\dsh-gokifu-compact\\scripts\\cli.mjs\" apply-pending-preset --write --profile \"%PROFILE%\" --home \"%DSH_HOME%\"`。应用（不走 `npx` 解析当前目录的包），再启动并正常退出一次，让退出钩子按实时 preset 写入/重算机器级覆盖，随后再次启动验证（关闭该项时，这次启动并正常退出用于撤销旧机器级覆盖）。停机时直接改实时 preset 文件则无需 apply-pending，但同样要启动并正常退出一次重算覆盖后再启动验证。**用户层显式配置优先级**：若当前 profile 的用户层 `cordis.patch.yml` 显式写了 `foreignPresets`，它优先于 bundle preset，面板会把它当作配置来源并拒绝改写该项（请直接修改该文件）。**共享同一 DSH_HOME 的多个 profile**：第三方覆盖段与自愈登记按 profile 归属（查看 `$DSH_HOME/cordis.patch.yml` 中的 `# gokifu-compact: 第三方覆盖归属 profile=` / `# gokifu-compact: 自愈登记归属 profile=`）。若 profile A 已写入覆盖，profile B 开启时不会写 B 请求的 preset，B 关闭也不会清除 A 的覆盖；只有归属 profile 能管理该开关。第三方插件升级后重跑一次即可重新对齐",
+  },
 ]);
 
 const BY_KEY = new Map(SCHEMA.map((entry) => [entry.key, entry]));
 
-/** preset 里允许出现的 24 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
+/** preset 里允许出现的 25 个键（**顺序即 `engineBlock()` 的模板顺序**，`maxTokens` 今天不在模板里）。 */
 export const PRESET_KEYS = Object.freeze([
   "auto",
   "thresholdRatio",
@@ -187,6 +195,7 @@ export const PRESET_KEYS = Object.freeze([
   "closeoutMinEvents",
   "closeoutTimeoutMs",
   "closeoutMaxFoldTokens",
+  "foreignPresets",
 ]);
 
 /** 透传给官方基类的 11 个同名键。 */
@@ -248,6 +257,8 @@ const LABEL_ORDER = Object.freeze([
   "closeoutMaxFoldTokens",
   "summarizationProvider",
   "summarizationModel",
+  // ★ C709：接管第三方预设（默认空 = 不碰别人的预设）。面板可编辑、保存能写回。
+  "foreignPresets",
 ]);
 
 /** preset 可编辑键的中文名（UI 的 `FIELD_LABELS`）。 */
@@ -409,7 +420,11 @@ export function describeConfig(presetConfig = {}) {
  *
  * 变更纪律：只加不改。新增键追加到末尾；删除或重排键必须让版本号 +1 并同步发布说明。
  */
-export const CONFIG_SCHEMA_VERSION = 2;
+/**
+ * 配置面版本号（对外契约）。加键 = +1，删键/重排 = +1 并同步发布说明。
+ * C709：2 → 3（新增 `foreignPresets`，追加在末尾 —— 不改动既有键序）。
+ */
+export const CONFIG_SCHEMA_VERSION = 3;
 
 export function validatePatch(patch = {}) {
   const editable = new Set(Object.keys(configDefaults()));

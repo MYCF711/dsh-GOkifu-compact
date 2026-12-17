@@ -29,6 +29,7 @@ const PKG = JSON.parse(nodeFs.readFileSync(nodePath.join(ROOT, "package.json"), 
 const EXPECTED_EXPORTS = {
   ".": { default: "./src/ui.mjs" },
   "./engine": "./src/engine.mjs",
+  "./offline-guard": "./src/rooms/offline-tool-guard.mjs",
   "./client": "./lib/client.js",
   "./graph": "./src/rooms/kifu-model.mjs",
   "./persist": "./src/rooms/kifu-persist.mjs",
