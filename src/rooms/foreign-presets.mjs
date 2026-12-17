@@ -204,7 +204,7 @@ export function extractPresetBlocks(text) {
       const lineLead = trimStartLength(lines[j]);
       const content = lines[j].slice(lineLead);
       if (lineLead <= insertKeyIndent) break;
-      if (!/^-\s/.test(content)) {
+      if (!/^-(?:\s|$)/.test(content)) {
         // 兄弟键（例如同一顶层补丁操作的 config:）缩进不大于子序列项时，insert 的直接子项已结束；
         // 不能把兄弟配置里更深的示例列表误当成 insert 直接子项。
         if (childIndent === null || lineLead <= childIndent) break;
@@ -217,11 +217,11 @@ export function extractPresetBlocks(text) {
   }
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
-    const startMatch = /^([ \t]*)(-[ \t]+)\S/.exec(lines[i]);
-    if (startMatch === null) continue;
+    const startMatch = /^([ \t]*)(-[ \t]*)(.*)$/.exec(lines[i]);
+    if (startMatch === null || startMatch[3].trim() === "" && !/^[ \t]*-[ \t]*$/.test(lines[i])) continue;
     const indent = startMatch[1].length;
     if (indent !== 0 && !allowedInsertChildren.has(i)) continue;
-    const keyIndent = indent + startMatch[2].length;
+    const keyIndent = indent + Math.max(2, startMatch[2].length);
     let j = i + 1;
     for (; j < lines.length; j += 1) {
       if (skip[j]) continue;
@@ -755,6 +755,8 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       scannedFiles += 1;
       for (const block of extractPresetBlocks(text)) {
         if (official.has(block.id)) continue;
+        // 官方 web-app 的 chat 模式明确保持官方压缩；只按官方包身份排除，同 ID 的第三方 preset 仍可接管。
+        if (name === "@deepseek-ai/dsh-web-app" && block.id === "preset-chat") continue;
         const native = hasNativeCompaction(block.text);
         const hasConfig = hasDirectConfigField(block.text, block.indent, block.keyIndent);
         const disabledInfo = directDisabledInfo(block.text, block.indent, block.keyIndent);
@@ -842,13 +844,23 @@ export function scanForeignPresetSourcesDetailed(profileDir, options = {}) {
       scanPackage(name, fullPath);
     }
   }
+  // 先按 ID 折叠 disabled 状态：普通后续更新缺省保留原值，重新插入才重新初始化。
+  const effectiveDisabledById = new Map();
+  for (const block of blocksSeen) {
+    let effective = block.disabledValue;
+    if (block.inserted) effective = block.disabledValue === true;
+    else if (block.disabledValue === null && effectiveDisabledById.has(block.id)) effective = effectiveDisabledById.get(block.id);
+    block.effectiveDisabled = block.disabledUncertain ? null : effective;
+    if (!block.disabledUncertain) effectiveDisabledById.set(block.id, effective === true);
+  }
   // 宿主同 ID 后应用者胜出，但**只对实际替换/移除原生压缩的后续操作**遮蔽较早候选：
   //   · 重新插入（insert 子项）、带 config 的覆盖（config 整块替换）、disabled: true 覆盖 => 替换；
   //   · 仅写 disabled:false/name 等未给 config 的部分更新 => DSH 0.3 保留原 config，原生压缩仍在。
   for (let i = 0; i < blocksSeen.length; i += 1) {
     const seen = blocksSeen[i];
+    if (seen.source !== null && seen.effectiveDisabled === true) seen.source.shadowedByLater = true;
     if (!(seen.native && seen.source !== null)) continue;
-    let finalDisabled = seen.disabledValue === true;
+    let finalDisabled = seen.effectiveDisabled === true;
     let finalState = "candidate"; // candidate=尚无后续整块配置；native=后续又定义原生；removed=最终非原生配置
     let configReplaced = false;
     const partialUpdates = [];

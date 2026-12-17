@@ -27,7 +27,7 @@ import { decodeMultiFrameZstd } from "./session-scan.mjs";
 import { loadSessionGraph } from "./graph-audit.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { applyOfflineFoldToGraph, estimateTokens, foldBudgetFor } from "../src/rooms/offline-fold.mjs";
-import { toJSON as graphToJSON } from "../src/rooms/kifu-model.mjs";
+import { toJSON as graphToJSON, normalizeHistoryPending } from "../src/rooms/kifu-model.mjs";
 import { COLD_INPUT_PER_MTOK, OUTPUT_PER_MTOK, PEAK_MULTIPLIER, SUMMARY_OUTPUT_TOKENS } from "./backfill-plan.mjs";
 import { measureFoldQuality } from "../src/rooms/fold-quality.mjs";
 
@@ -214,6 +214,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   for (const dir of targets.slice(0, limit)) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
     const { graph } = loadSessionGraph(graphFile);
+    if (fs.existsSync(`${graphFile}.history-incomplete`) || normalizeHistoryPending(graph?.historyPending) !== null) {
+      console.log(`  ! ${dir.slice(0, 16)} 仍有不完整/待补历史保护，跳过离线补折`);
+      continue;
+    }
     const debt = debtOfGraph(graph);
     const logFile = findLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
@@ -258,7 +262,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       return map;
     })();
-    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, idBySeq });
+    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: rangeEnd, idBySeq });
     if (messages.length === 0) {
       // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
       console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);
@@ -281,7 +285,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const end = cov.end;
     const facts = renderFacts(graph, { start, end });
     const prompt = buildOfflinePrompt({ facts, messages, range: { start, end } });
-    const { uncoveredHead, uncoveredTail } = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
+    const { uncoveredHead, uncoveredTail, unverifiedTail, uncoveredTailStart, uncoveredTailEnd } = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
     console.log(
       `  段 ${start}-${end}（欠账区间 ${rangeStart}-${rangeEnd}` +
         `${uncoveredHead > 0 ? `，**前段 ${rangeStart}-${start - 1} 未覆盖（${uncoveredHead} 事件）**` : ""}` +
@@ -375,6 +379,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         coveredEnd: end,
         uncoveredHead,
         uncoveredTail,
+        unverifiedTail,
+        uncoveredTailStart,
+        uncoveredTailEnd,
       },
       { rangeStart, rangeEnd, previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined, provider: "magpie", model: result.model },
     );

@@ -377,16 +377,20 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         try {
           const { frames, badTail, staleBase } = decodeDeltaFrames(dtext, base);
           // 每帧先在独立副本上验证并应用；失败帧回滚，但已成功的更早帧必须保留。
-          let trial = fromJSON(text);
+          const trial = fromJSON(text);
           partialDeltaGraph = null;
-          for (const f of frames) {
-            const backup = fromJSON(toJSON(trial));
-            try {
+          let applied = 0;
+          try {
+            for (const f of frames) {
               applyDelta(trial, f);
-            } catch (frameError) {
-              partialDeltaGraph = backup;
-              throw frameError;
+              applied += 1;
             }
+          } catch (frameError) {
+            // 不在每帧前克隆整图：仅在失败时从基线重放已成功前缀一次，恢复正常路径 O(1) 额外内存。
+            const prefix = fromJSON(text);
+            for (let k = 0; k < applied; k += 1) applyDelta(prefix, frames[k]);
+            partialDeltaGraph = prefix;
+            throw frameError;
           }
           graph = trial;
           let markError = null;
@@ -632,7 +636,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         if (!hasHistoryIncompleteMarker(p)) return false;
         try {
           const parsed = JSON.parse(port.readFileSync(p.historyIncompleteFile, "utf8"));
-          if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "") return false;
+          if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "" && baseText !== undefined && parsed.baseHash === base16(baseText)) return false;
         } catch { /* 非法标记仍视为有效的不完整保护 */ }
         return true;
       };

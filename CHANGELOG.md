@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C741 | CodeRabbit 第二十六轮审查修复：跨来源 disabled/官方身份、哈希回执与恢复性能、UI 权限/只读边… |
 | C740 | CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固 |
 | C739 | CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日… |
 | C738 | CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固 |
@@ -668,6 +669,13 @@
 # 更新记录
 
 ## 未发布
+
+### C741 · CodeRabbit 第二十六轮审查修复：跨来源 disabled/官方身份、哈希回执与恢复性能、UI 权限/只读边界及区间上界
+
+- **foreign-presets / user-patch**：支持独立 `-` 子项的 insert 直接成员扫描；`preset-chat` 仅按官方包身份排除；按 ID 折叠 disabled 继承（普通更新缺省保留，重新插入重新初始化）；跨 profile 检测覆盖 `- name:` 后同映射 id 及 bundle 缩进条目。
+- **离线/补折/归档**：收集消息始终带 `toSeq` 候选上界；旧未核实尾部未被覆盖时保留并维持 partial；欠账显式 `gapPending` 防止零事件被清空；大数组边界改用 reduce 避免 spread 上限；归档跳过 history-pending/不完整历史。
+- **持久化/回放/UI/安装**：delta 恢复仅失败时重放前缀，pendingCleanup 回执须哈希匹配当前基线；锁自有 marker 释放可清理；暂存始终以 0600 发布；状态/保存过滤孤立暂存空文本并支持首行 `- config:`；YAML 支持 `!!str disabled`、多行引号标量拼接、group config 顺序无关与标量续行锚点；安装改名保留短横间距并在重链后重新发现目标；apply-pending 严格校验 profile 与 `--home` 值。
+- **验证**：全量 **2782 passed / 25 skipped / 6 failed**（6 条 Linux 平台性既有失败）。
 
 ### C740 · CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固
 

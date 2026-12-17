@@ -317,10 +317,8 @@ for (const [name, fn] of Object.entries(tests)) {
 // 运行时不具备任一能力时按用例显式跳过（而不是在注册后运行到 TypeError）。
 const HAS_ZSTD = typeof nodeZlib.zstdCompressSync === "function" && typeof nodeZlib.zstdDecompressSync === "function";
 if (!HAS_ZSTD) {
-  // 只跳过真正需要压缩/解压的用例；目录发现、前缀误匹配、标准名优先级、扫描失败等仍用普通占位文件运行。
-  const needsZstd = /^S(?:2|5|5b|5c|8) /;
+  // 这些用例都用 writeFrameLog 生成夹具（即使只测目录发现/优先级也需要编码），无 zstd 时跳过编解码断言。
   for (const name of Object.keys(tests)) {
-    if (!needsZstd.test(name)) continue;
     tests[name] = (t) => t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过 zstd 日志布局用例");
   }
 }

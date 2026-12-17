@@ -2773,7 +2773,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         return null;
       }
     })();
-    const stillGap = Number(debtAfter?.gapEvents ?? 0) > 0;
+    const stillGap = Number(debtAfter?.gapEvents ?? 0) > 0 || debtAfter?.gapPending === true;
     const carried = { ...(g.closeout ?? {}) };
     if (!stillGap) {
       delete carried.partial;

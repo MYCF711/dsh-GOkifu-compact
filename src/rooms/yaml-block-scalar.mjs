@@ -340,18 +340,21 @@ export function findCompactionPluginMembers(inputLines) {
       let nameIndex = null;
       let isGroup = false;
       let configLineIndex = -1;
+      let configField = null;
       for (const field of fields) {
         if (field.key === "id" && idField === null) idField = field;
         if (field.key === "name" && nameIndex === null) nameIndex = field.index;
         if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
         if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
         if (field.key === "config") {
+          configField = field;
           if (/^\s*(?:[!&]\S+(?:\s+|$))*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
-          else if (isGroup && /^\s*[\[{]/.test(field.rest)) {
-            const trimmedFlow = field.rest.trim().replace(/\s+#.*$/, "").trim();
-            if (trimmedFlow !== "[]" && trimmedFlow !== "{}") keyUncertain = true;
-          }
         }
+      }
+      // group 可能写在 config 之后：识别出组后再统一检查非空内联 flow config。
+      if (isGroup && configField !== null && /^\s*[\[{]/.test(configField.rest)) {
+        const trimmedFlow = configField.rest.trim().replace(/\s+#.*$/, "").trim();
+        if (trimmedFlow !== "[]" && trimmedFlow !== "{}") keyUncertain = true;
       }
       if (idField !== null) {
         members.push({ startIndex: i, idIndex: idField.index, nameIndex, fieldIndent: memberFieldIndent, id: scalarValue(idField.rest) });
@@ -553,12 +556,29 @@ export function hasExternalAnchorReference(blockText) {
     }
     return false;
   };
+  let prevIndent = 0;
+  let prevPlainScalar = false;
   for (const line of lines) {
     const kind = tracker.skipLineKind(line);
     if (kind.skip) {
       // 块标量正文（propertyLine=false）整行不扫；只扫 `suffix: &prompt |` 这类真实属性/头行。
       if (kind.propertyLine && scanTokens(line, false)) return true;
       continue;
+    }
+    const indent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+    const trimmed = line.trim();
+    if (trimmed !== "" && !trimmed.startsWith("#")) {
+      // 普通标量的缩进续行整体仍是文本，其中的 & 不是锚点定义、* 也不是别名。
+      if (prevPlainScalar && indent > prevIndent && !/^[^#\s][^:]*:\s/.test(trimmed)) {
+        prevPlainScalar = false;
+        continue;
+      }
+      let after = line.slice(indent);
+      after = after.replace(/^(?:-[ \t]+)?/, "");
+      const colon = after.search(/:\s/);
+      const val = colon >= 0 ? after.slice(colon + 2).trim() : "";
+      prevPlainScalar = colon >= 0 && val !== "" && !/^[&*!|>[{"'%@`]/.test(val) && !/^-(?:\s|$)/.test(after) ? true : false;
+      prevIndent = indent;
     }
     if (scanTokens(line, true)) return true;
   }

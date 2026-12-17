@@ -80,7 +80,6 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
     if (rawFlag.includes("=")) rawValue = rawFlag.slice("--home=".length);
     else {
       rawValue = rawArgs[homeFlagIndex + 1];
-      if (rawValue === undefined || rawValue.startsWith("-")) rawValue = undefined;
     }
     if (typeof rawValue !== "string" || rawValue.trim() === "") {
       console.error("apply-pending-preset · --home 需要一个非空的目录路径；未处理任何 .pending");
@@ -114,6 +113,10 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
   if (!isSafeProfileName(profile)) {
     console.error(`apply-pending-preset · profile 名不合法：${JSON.stringify(profile)}；未处理任何 .pending`);
     process.exit(2);
+  }
+  if (!nodeFs.existsSync(nodePath.join(home, "profiles", profile))) {
+    console.error(`apply-pending-preset · profile ${profile} 在 ${home} 下不存在；不能回退旧布局目录，未处理任何 .pending`);
+    process.exit(1);
   }
   console.log(`apply-pending-preset · home=${home} · profile=${profile} · ${WRITE ? "**真做**" : "预演（加 --write 才动手）"}`);
   // C726：live bundle 应用与退出钩子写机器级 patch 共用同一把 home 级锁，

@@ -300,7 +300,9 @@ function renameLegacyId(text) {
       if (nameInfo === null) continue;
       migrateConfirmedMemberName(nameInfo);
       const comment = /\s+(#.*)$/.exec(raw)?.[1];
-      lines[i] = `${dashField[1]}- id: ${ENTRY_ID}${comment ? " " + comment : ""}${cr}`;
+      const prefix = /^(\s*-[ \t]+id[ \t]*:[ \t]*)/.exec(raw)?.[1] ?? `${dashField[1]}- id: `;
+      const trailingSpace = (!comment && /[ \t]+$/.test(raw)) ? raw.match(/[ \t]+$/)[0] : "";
+      lines[i] = `${prefix}${ENTRY_ID}${trailingSpace}${comment ? " " + comment : ""}${cr}`;
       continue;
     }
     const standalone = /^(\s*)-[ \t]*(?:#.*)?$/.exec(raw);
@@ -554,6 +556,19 @@ export function run(argv = process.argv.slice(2)) {
       removeDirLink(dest);
       createDirLink(PROJECT_DIR, dest);
       log(`  ✓ junction 已重建（原来 → ${now}）：${dest} → ${PROJECT_DIR}`);
+    }
+  }
+
+  // 链接重建后必须按新 profile 链接重新发现真实补丁路径；否则会继续备份/写入旧 checkout 的目标。
+  if (!copiedInstall) {
+    targets.length = 0;
+    seenTargetReal.clear();
+    for (const candidate of presetsWithCompaction(dshHome, profile).filter((p) => (opts.preset ? p.name === opts.preset : true))) {
+      let real = candidate.file;
+      try { real = nodeFs.realpathSync(candidate.file); } catch { /* 保留原路径 */ }
+      if (seenTargetReal.has(real)) continue;
+      seenTargetReal.add(real);
+      targets.push(candidate);
     }
   }
 

@@ -53,6 +53,8 @@ function memberFieldIndentOf(lines, start, end, foundIndent, inBlockScalar) {
 function directDisabledState(lines, start, end, fieldIndent, inBlockScalar) {
   let state = null;
   const readKey = (content) => {
+    // 键节点可带 YAML tag/属性（如 `!!str disabled`）：剥离前置节点属性后再解码键。
+    content = content.replace(/^(?:![^\s]+[ \t]+)+/, "");
     // 完整解码 YAML 键（单引号/双引号转义/裸键）后再判断 disabled；
     // 例如 "disa\u0062led" 必须与裸键 disabled 同义，不能只识别少数预置转义。
     if (content.startsWith('"')) {
@@ -865,14 +867,21 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
         if (scanLine >= blockEnd) break;
         const next = lines[scanLine];
         if (next.trim() !== "" && (/^\s*/.exec(next) ?? [""])[0].length <= idIndent) break;
-        text = next;
-        k = 0;
+        const nextTrimmed = next.replace(/^\s+/, "").replace(/\r$/, "");
+        const oldLen = text.length;
+        if (/\\$/.test(text) && !/\\\\$/.test(text)) {
+          text = text.slice(0, -1) + nextTrimmed;
+          k = oldLen - 1;
+        } else {
+          text = text.replace(/[ \t]+$/, "") + " " + nextTrimmed;
+          k = oldLen;
+        }
       }
       if (!closed) return { status: "error" };
       const tail = text.slice(k + 1);
       if (!/^[ \t]*(?:#.*)?$/.test(tail)) return { status: "error" };
       const comment = /^[ \t]*#/.test(tail) ? ` ${tail.trim()}` : "";
-      const scalarText = scanLine === i ? quoted.slice(0, k + 1) : text.slice(0, k + 1);
+      const scalarText = text.slice(0, k + 1);
       const decoded = decodeYamlQuotedValue(quote, scalarText);
       // 只迁移值严格等于旧入口 dsh-gokifu-compact 的 name；其它模块名与已迁移项原样保留。
       if (decoded !== PKG_NAME) return { status: "none" };

@@ -124,8 +124,20 @@ function extractPatchEntrySets(text) {
       const m = /^(?:disabled|'disabled'|"disabled")[ \t]*:(.*)$/.exec(line.slice(lead));
       if (m === null) continue;
       let rawValue = m[1].trim();
-      const hash = rawValue.search(/[ \t]#/);
-      if (hash >= 0) rawValue = rawValue.slice(0, hash).trim();
+      if (rawValue === "" || rawValue.startsWith("#")) {
+        for (let k = j + 1; k < upperEnd; k += 1) {
+          if (!isSignificant(k)) continue;
+          const nextLead = lines[k].match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent) break;
+          let nextValue = lines[k].trim();
+          const nextHash = nextValue.search(/[ \t]#/);
+          if (nextHash >= 0) nextValue = nextValue.slice(0, nextHash).trim();
+          if (nextValue !== "") { rawValue = nextValue; break; }
+        }
+      } else {
+        const hash = rawValue.search(/[ \t]#/);
+        if (hash >= 0) rawValue = rawValue.slice(0, hash).trim();
+      }
       if ((rawValue.startsWith("'") && rawValue.endsWith("'")) || (rawValue.startsWith('"') && rawValue.endsWith('"'))) {
         rawValue = rawValue.slice(1, -1);
       }

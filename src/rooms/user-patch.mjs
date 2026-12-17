@@ -484,6 +484,58 @@ function extractSelfRows(homeText) {
  * 安全核对 `<home>/profiles/<name>` 是否存在：用于发现已移除/改名的归属 profile 留下的孤儿覆盖。
  * 名字含路径穿越时按不存在处理；读到异常时保守认为存在（宁可不删）。
  */
+/** 扫描 patch 中任意缩进的条目（含 `- name:` 后同映射 id / 独立 `-`），返回顶层直接 id=preset-*。 */
+function presetIdsInMappingEntries(text) {
+  const found = new Set();
+  const lines = String(text ?? "").split(/\r?\n/);
+  const tracker = createBlockScalarTracker();
+  const skipped = lines.map((line) => tracker.skipLine(line));
+  for (let i = 0; i < lines.length; i += 1) {
+    if (skipped[i]) continue;
+    const line = lines[i];
+    const m = /^([ \t]*)-([ \t]+|$)(.*)$/.exec(line);
+    if (m === null) continue;
+    const itemIndent = m[1].length;
+    const rest = m[3];
+    const keyIndent = rest.trim() === "" ? null : itemIndent + 1 + m[2].length;
+    let mapIndent = keyIndent;
+    if (mapIndent === null) {
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (skipped[j] || lines[j].trim() === "" || lines[j].trim().startsWith("#")) continue;
+        const lead = lines[j].match(/^[ \t]*/)[0].length;
+        if (lead <= itemIndent) break;
+        mapIndent = lead;
+        break;
+      }
+    }
+    if (mapIndent === null) continue;
+    for (let j = i; j < lines.length; j += 1) {
+      if (skipped[j]) continue;
+      const raw = lines[j];
+      if (j > i && (raw.trim() === "" || raw.trim().startsWith("#"))) continue;
+      if (j > i) {
+        const lead = raw.match(/^[ \t]*/)[0].length;
+        if (lead <= itemIndent) break;
+      }
+      let content = null;
+      if (j === i) {
+        if (rest.trim() === "") continue;
+        content = rest;
+      } else {
+        const lead = raw.match(/^[ \t]*/)[0].length;
+        if (lead !== mapIndent) continue;
+        content = raw.slice(lead);
+      }
+      const field = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(content);
+      if (field === null) continue;
+      const value = parseRowIdScalar(`- id:${field[1]}`);
+      if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) found.add(value);
+      break;
+    }
+  }
+  return found;
+}
+
 /** 共享 DSH_HOME 下哪些其它 profile 的用户层 patch 定义了该 preset ID（阻止机器级覆盖顶掉对方自定义预设）。 */
 export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
   const profilesDir = nodePath.join(home, "profiles");
@@ -496,17 +548,7 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
   }
   const out = [];
   const entryIdsInPatch = (text) => {
-    const found = new Set();
-    const lines = String(text ?? "").split(/\r?\n/);
-    const tracker = createBlockScalarTracker();
-    for (const line of lines) {
-      if (tracker.skipLine(line)) continue;
-      if (!/^\s+/.test(line)) continue;
-      const m = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(line);
-      if (m === null) continue;
-      const value = parseRowIdScalar(`- id:${m[1]}`);
-      if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) found.add(value);
-    }
+    const found = presetIdsInMappingEntries(text);
     for (const block of splitTopLevelBlocks(text).blocks) {
       const parsed = inspectPresetEntryFields(block.lines);
       if (parsed.id !== null && /^preset-[A-Za-z0-9._-]+$/.test(parsed.id)) found.add(parsed.id);
@@ -574,18 +616,8 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
       return files;
     };
     const presetIdsInBundlePatch = (text) => {
-      const found = new Set();
-      const lines = String(text ?? "").split(/\r?\n/);
-      const tracker = createBlockScalarTracker();
-      for (const line of lines) {
-        if (tracker.skipLine(line)) continue;
-        if (!/^\s+/.test(line)) continue; // 只扫缩进的 insert 子项；顶层 preset 由 splitTopLevelBlocks 读取
-        const m = /^\s*-\s+(?:id|'id'|"id")\s*:\s*(.*)$/.exec(line);
-        if (m === null) continue;
-        const value = parseRowIdScalar(`- id:${m[1]}`);
-        if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) found.add(value);
-      }
-      return found;
+      // 顶层 preset 另由 splitTopLevelBlocks 读取；这里补齐 insert 子项（含 `- name:` 后映射 id）。
+      return new Set([...presetIdsInMappingEntries(text)].filter((value) => /^preset-[A-Za-z0-9._-]+$/.test(value)));
     };
     for (const bundle of manifest.bundles) {
       const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
@@ -1053,7 +1085,8 @@ export function acquireHomePatchLock(homePatch) {
           }
           const existing = readLock(verifiedPath);
           if (existing === claimToken) {
-            // 同一 holder 已写完整 marker：只读核验，不宣称自己拥有它。
+            // 同一 holder 的 marker 已存在：后续失败/释放必须能清理它，因此标记为自己拥有。
+            ownVerified = true;
             return { ok: true };
           }
           // 空/损坏标记表示旧持有者可能刚创建尚未写完：绝不回收，避免两个 verify 同时通过。

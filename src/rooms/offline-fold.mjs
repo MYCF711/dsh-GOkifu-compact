@@ -1801,8 +1801,8 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
-  const headTo = headSeqs.length > 0 ? Math.max(...headSeqs) : undefined;
-  const headFrom = headSeqs.length > 0 ? Math.min(...headSeqs) : undefined;
+  const headTo = headSeqs.length > 0 ? headSeqs.reduce((a, b) => (b > a ? b : a)) : undefined;
+  const headFrom = headSeqs.length > 0 ? headSeqs.reduce((a, b) => (b < a ? b : a)) : undefined;
   // `coveredEvents` = 这次**真折到的可折条数**（在 `[coveredStart, coveredEnd]` 里，不是欠账区间里）。
   //   ★ 修正（Lead 实测）：先前写成 `foldableSeqs.length - head - tail`，
   //   而 `foldableSeqs` 已被 `[rangeStart, rangeEnd]` 过滤。T37 的欠账区间是 [1,8]（**0 条可折**），
@@ -1814,7 +1814,7 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   });
   const coveredEvents = coveredSeqs.length;
   const uncoveredTailStart = tailSeqs.length > 0
-    ? Math.min(...tailSeqs)
+    ? tailSeqs.reduce((a, b) => (b < a ? b : a))
     : logEndedBeforeRangeEnd ? Math.max(rangeStart, coveredEnd + 1) : undefined;
   const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
   return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd, unverifiedTail: logEndedBeforeRangeEnd };
@@ -2182,6 +2182,19 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   delete base.partial;
   delete base.offlineUncoveredHead;
   delete base.offlineUncoveredTail;
+  // 旧未核实尾部若不在本次实际覆盖区间内且本轮没有生成替代记录，必须继续保留并维持 partial。
+  const oldTailInfo = graphRef.closeout?.offlineUncoveredTail;
+  const oldTailFrom = Number(oldTailInfo?.from ?? oldTailInfo?.start);
+  const oldTailEnd = Number(oldTailInfo?.end ?? oldTailInfo?.to);
+  const oldTailValid = Number.isFinite(oldTailFrom) && Number.isFinite(oldTailEnd) && oldTailEnd >= oldTailFrom && oldTailFrom > 0;
+  const covStartN = Number(result?.coveredStart);
+  const covEndN = Number(result?.coveredEnd);
+  const oldTailCovered = oldTailValid && Number.isFinite(covStartN) && Number.isFinite(covEndN) && covStartN <= oldTailFrom && covEndN >= oldTailEnd;
+  const willWriteNewTail = uncoveredTail > 0 || unverifiedTail;
+  const retainedOldTail = oldTailValid && !oldTailCovered && !willWriteNewTail
+    ? { ...oldTailInfo, partial: true }
+    : null;
+  const effectivePartial = partial || retainedOldTail !== null;
   graphRef.closeout = {
     ...base,
     at: now,
@@ -2190,7 +2203,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     folded: chunks.length,
     foldOffline: true,
     offlineCovered: { start: result.coveredStart ?? last.start, end: result.coveredEnd ?? last.end },
-    ...(partial ? { partial: true } : {}),
+    ...(effectivePartial ? { partial: true } : {}),
     // ★ C522：**缺口要带游标，而且要往前走**。只记 events 的话，下次还是从同一个起点开始，
     //   每次都在补同一段（真机 8cc34e32 就这样原地打转）。
     ...(() => {
@@ -2219,7 +2232,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ...(unverifiedTail ? { unverified: true } : {}),
           },
         }
-      : {}),
+      : retainedOldTail !== null
+        ? { offlineUncoveredTail: retainedOldTail }
+        : {}),
   };
-  return { marksAdded: chunks.length, partial };
+  return { marksAdded: chunks.length, partial: effectivePartial };
 }

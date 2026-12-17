@@ -770,7 +770,7 @@ function health(home = resolveHome(), presets = findPresetFiles(home), profile =
   //   ⇒ 两个通道任一成立即算挂载：本包进了 profile 的 `dsh.profile.bundles`（UI 行会启动、patch 会合并），
   //     或仍存在挂了本引擎的 preset 声明（兼容 1.15.x 的 home）。
   // singleInstance：**在这份声明里**没有 compaction-basic（作用域是 preset 内部，不是全局）。
-  const withOurs = presets.filter((p) => p.text.includes(ENTRY_ID));
+  const withOurs = presets.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
   const withNative = withOurs.filter((p) => /^\s*- id: compaction-basic\s*$/m.test(p.text));
   let profileOk = false;
   let inBundles = false;
@@ -1754,7 +1754,7 @@ function saveConfigUnlocked(patch, options = {}) {
   if (!detail.complete || detail.errors.length > 0) {
     throw new Error(`无法完整发现当前 profile (${profile}) 的 preset 目标：${detail.errors[0] ?? "扫描不完整"}；拒绝暂存整次保存`);
   }
-  const presets = detail.files.filter((p) => p.text.includes(ENTRY_ID));
+  const presets = detail.files.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
   const changed = [];
   const staged = [];
@@ -1911,9 +1911,8 @@ function saveConfigUnlocked(patch, options = {}) {
   const published = [];
   const publishMove = (tmp, finalPath) => {
     const snapshot = readSnapshot(finalPath);
-    if (snapshot.exists && snapshot.mode !== null && snapshot.mode !== undefined) {
-      try { nodeFs.chmodSync(tmp, snapshot.mode); } catch { /* 尽力沿用被替换文件权限 */ }
-    }
+    // 暂存可能从实时文件重载未编辑内容：始终以 0600 私有权限发布，绝不因旧暂存是 0644 而放宽。
+    try { nodeFs.chmodSync(tmp, 0o600); } catch { /* 临时文件已按 0600 创建 */ }
     nodeFs.renameSync(tmp, finalPath);
     published.push({ path: finalPath, snapshot });
   };
@@ -2465,12 +2464,23 @@ function matchForeignPresetsSpecDetailed(text, options = {}) {
     let directIndent = entry.fieldIndent ?? null;
     let configIndex = -1;
     let configInlineRest = null;
-    for (let j = entry.startIndex + 1; j < entry.endIndex; j += 1) {
+    for (let j = entry.startIndex; j < entry.endIndex; j += 1) {
       // 块标量正文不是成员字段；头/属性行保留，`config: |` 要进入既不支持的错误路径。
       const kind = scalarKinds[j];
       if (kind?.blockScalar && kind.propertyLine !== true) continue;
       const inner = lines[j];
       if (inner.trim() === "") continue;
+      if (j === entry.startIndex) {
+        const first = /^[ \t]*-[ \t]*(.*)$/.exec(inner);
+        if (first === null) continue;
+        const direct = splitDirectMappingEntry(first[1]);
+        if (direct !== null && direct.key === "config") {
+          configIndex = j;
+          configInlineRest = direct.rest.trim();
+          break;
+        }
+        continue;
+      }
       const innerLead = inner.match(/^[ \t]*/)[0].length;
       const innerContent = inner.slice(innerLead);
       if (innerContent.startsWith("#")) continue;
@@ -3109,11 +3119,11 @@ function applyInner(ctx) {
           for (let attempt = 0; attempt < 4; attempt += 1) {
             const scanned = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
             const scannedFiles = scanned.files;
-            const scannedPresets = scannedFiles.filter((p) => p.text.includes(ENTRY_ID));
+            const scannedPresets = scannedFiles.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
             const scanVersion = pendingRecoveryVersionForFiles(scannedPresets.map((preset) => preset.file));
             const confirmed = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
             const confirmedFiles = confirmed.files;
-            const confirmedPresets = confirmedFiles.filter((p) => p.text.includes(ENTRY_ID));
+            const confirmedPresets = confirmedFiles.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
             const confirmedVersion = pendingRecoveryVersionForFiles(confirmedPresets.map((preset) => preset.file));
             if (confirmedVersion === scanVersion) {
               presetScan = confirmed;
