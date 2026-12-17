@@ -27,7 +27,7 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDirLink, inspectSpec, realPathOrNull, removeDirLink, samePath, statLink, toLinkSpec } from "./link-path.mjs";
-import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, rewriteEngineName, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
+import { PKG_NAME, ENTRY_ID, replaceCompactionBlock, replaceAllCompactionBlocks, replaceEngineBlockRaw, engineBlock, parseEngineBlock, renderEngineBlock, rewriteEngineName, rewriteEngineNamesDetailed, KEY_COMMENTS } from "../src/rooms/preset-format.mjs";
 
 // ★ A2-1（2026-10-30）：preset 块格式的唯一事实已搬到 src/rooms/preset-format.mjs（R13 子房间）。
 //   这里保留**同名兼容再导** —— test/ui.test.mjs、test/ui-config.test.mjs、test/install-link.test.mjs
@@ -503,61 +503,40 @@ export function run(argv = process.argv.slice(2)) {
     }
   }
 
-  /* ② 换 preset 里的压缩后端 */
+  /* ② 换 preset 里的压缩后端（按文件内声明成员逐个处理；物理文件已去重） */
   for (const t of targets) {
-    const hasOurs = t.text.includes(PKG_NAME);
-    const hasOurId = /^\s*- id: gokifu-compact\s*$/m.test(t.text);
-    const hasEngineName = t.text.includes(`${PKG_NAME}/engine`);
-    if (hasOurs && hasOurId && hasEngineName) {
+    let current = t.text;
+    const actions = [];
+    // 旧 name 迁移必须处理文件里的每个引擎成员，而不是只看第一个块。
+    const migrated = rewriteEngineNamesDetailed(current);
+    if (!migrated.ok) {
+      log(`  ! ${t.file}: 无法确认部分引擎 name 行边界，保留该成员原样（其余成员继续处理）`);
+    } else if (migrated.changed) {
+      current = migrated.text;
+      actions.push(`引擎名迁移为 ${PKG_NAME}/engine`);
+    }
+    // 旧 id 也逐个成员处理（不限文件里是否已有其它已转换成员）。
+    const renamed = renameLegacyId(current);
+    if (renamed !== null) {
+      current = renamed;
+      actions.push(`旧 id 改名为 ${ENTRY_ID}`);
+    }
+    const converted = replaceAllCompactionBlocks(current, engineBlock());
+    if (converted.count > 0) {
+      current = converted.text;
+      actions.push(`compaction-basic → ${ENTRY_ID}（${converted.count} 处）`);
+    }
+    if (actions.length === 0) {
       log(`  · ${nodePath.basename(nodePath.dirname(t.file))}: 已是 ${ENTRY_ID}，跳过`);
       continue;
     }
-    if (hasOurs && hasOurId && !hasEngineName) {
-      // 迁移：v1.8 之前 preset 里写的是包根名（那时根就是引擎）；现在根是 UI，引擎在 /engine。
-      // 只改 name 行，完整保留用户现有 config（不拿解析到一半的配置重写实时文件）。
-      const parsed = parseEngineBlock(t.text);
-      const renamedRaw = parsed === null ? null : rewriteEngineName(parsed.raw);
-      const next = renamedRaw === null ? null : replaceEngineBlockRaw(t.text, parsed, renamedRaw);
-      if (next === null || !next.includes(`${PKG_NAME}/engine`)) {
-        log(`  ! ${t.file}: 无法确认引擎 name 行位置，跳过迁移（保留原配置，请手工检查）`);
-        continue;
-      }
-      if (dryRun) {
-        log(`  [dry] ${t.file}: 引擎名迁移为 ${PKG_NAME}/engine`);
-        continue;
-      }
-      const backup = backupFile(t.file);
-      nodeFs.writeFileSync(t.file, next, "utf8");
-      log(`  ✓ ${t.file} 引擎名迁移为 ${PKG_NAME}/engine（备份 ${nodePath.basename(backup)}）`);
-      continue;
-    }
-    if (hasOurs && !hasOurId) {
-      const renamed = renameLegacyId(t.text);
-      if (renamed === null) {
-        log(`  ! ${t.file}: 有 ${PKG_NAME} 但找不到可改的旧 id 行，跳过（请手工检查）`);
-        continue;
-      }
-      if (dryRun) {
-        log(`  [dry] ${t.file}: 旧 id 改名为 ${ENTRY_ID}`);
-        continue;
-      }
-      const backup = backupFile(t.file);
-      nodeFs.writeFileSync(t.file, renamed, "utf8");
-      log(`  ✓ ${t.file} 已把旧 id 改名为 ${ENTRY_ID}（备份 ${nodePath.basename(backup)}）`);
-      continue;
-    }
-    const next = replaceCompactionBlock(t.text, engineBlock());
-    if (next === null) {
-      log(`  ! ${t.file}: 找不到 compaction-basic 块，跳过`);
-      continue;
-    }
     if (dryRun) {
-      log(`  [dry] ${t.file}: compaction-basic → ${ENTRY_ID}`);
+      log(`  [dry] ${t.file}: ${actions.join("；")}`);
       continue;
     }
     const backup = backupFile(t.file);
-    nodeFs.writeFileSync(t.file, next, "utf8");
-    log(`  ✓ ${t.file} 已换后端（备份 ${nodePath.basename(backup)}）`);
+    nodeFs.writeFileSync(t.file, current, "utf8");
+    log(`  ✓ ${t.file}：${actions.join("；")}（备份 ${nodePath.basename(backup)}）`);
   }
 
   /* ③ 挂 UI 的 host 半：**bundle 通道优先**（本包自带 cordis.patch.yml，声明在 dsh.bundle.patch）。

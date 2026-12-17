@@ -546,6 +546,10 @@ export function extractConstraints(text) {
 /* ─────────────────────── 序列化 / 落盘视图 ─────────────────────── */
 
 export function toJSON(g) {
+  if (Array.isArray(g?.historyHandoffs) && g.historyHandoffs.length === 0) {
+    const { historyHandoffs: _ignored, ...rest } = g;
+    return JSON.stringify(rest, null, 1);
+  }
   return JSON.stringify(g, null, 1);
 }
 
@@ -576,6 +580,39 @@ export function normalizeHistoryBoundary(raw) {
   const rawTurn = raw.turn !== undefined ? raw.turn : raw.data?.turn;
   const out = { type: "step/end", seq };
   if (typeof rawTurn === "number" && Number.isFinite(rawTurn)) out.turn = rawTurn;
+  return out;
+}
+
+/** 清洗交接给实时 keeper 的历史未结算调用/待收口边（只留恢复所需最小信息）。 */
+export function normalizeHistoryHandoffs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.edgeId !== "string" || entry.edgeId.trim() === "") continue;
+    const edgeId = entry.edgeId.trim().slice(0, 120);
+    let callId = null;
+    if (typeof entry.callId === "string" && entry.callId.trim() !== "") callId = entry.callId.trim().slice(0, 240);
+    const key = `${edgeId}\u0000${callId ?? ""}`;
+    if (seen.has(key)) continue;
+    const item = { edgeId };
+    if (callId !== null) {
+      item.callId = callId;
+      if (typeof entry.name === "string" && entry.name.trim() !== "") item.name = entry.name.trim().slice(0, 120);
+      if (entry.args !== undefined) {
+        try {
+          const argsText = JSON.stringify(entry.args);
+          if (typeof argsText === "string" && argsText.length <= 4000) item.args = JSON.parse(argsText);
+        } catch {
+          /* 丢弃不可序列化参数，保留调用名回退 */
+        }
+      }
+    }
+    out.push(item);
+    seen.add(key);
+    if (out.length >= 100) break;
+  }
   return out;
 }
 
@@ -646,6 +683,11 @@ export function fromJSON(text, { heal = false } = {}) {
     const clean = normalizeHistoryBoundary(obj.historyBoundary);
     if (clean !== null) obj.historyBoundary = clean;
     else delete obj.historyBoundary;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "historyHandoffs")) {
+    const clean = normalizeHistoryHandoffs(obj.historyHandoffs);
+    if (clean.length > 0) obj.historyHandoffs = clean;
+    else delete obj.historyHandoffs;
   }
   // ★ P0 历史数据修复：v1.3.4 及以前，keeper 把 worldstate.hash() 返回的
   //   { hash, mode, files } 对象直接写进了节点字段。这里在加载边界统一收敛成字符串，
@@ -1546,6 +1588,9 @@ export function deltaFromDirty(g, dirty = peekDirty(g)) {
       ...(normalizeHistoryBoundary(g.historyBoundary) !== null
         ? { historyBoundary: normalizeHistoryBoundary(g.historyBoundary) }
         : {}),
+      ...(Object.prototype.hasOwnProperty.call(g, "historyHandoffs")
+        ? { historyHandoffs: normalizeHistoryHandoffs(g.historyHandoffs) }
+        : {}),
     },
   };
 }
@@ -1580,6 +1625,11 @@ export function applyDelta(g, delta, { heal = false } = {}) {
       const boundary = normalizeHistoryBoundary(s.historyBoundary);
       if (boundary !== null) g.historyBoundary = boundary;
     }
+  }
+  if (Object.prototype.hasOwnProperty.call(s, "historyHandoffs")) {
+    const handoffs = normalizeHistoryHandoffs(s.historyHandoffs);
+    if (handoffs.length > 0) g.historyHandoffs = handoffs;
+    else delete g.historyHandoffs;
   }
   for (const id of delta.orderDrop ?? []) {
     const at = g.order.indexOf(id);

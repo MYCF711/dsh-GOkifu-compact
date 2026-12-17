@@ -396,11 +396,13 @@ export function settleToolResultFromEvidence(g, state, evidence) {
   const verdicts = evidence?.verdicts && typeof evidence.verdicts === "object" ? evidence.verdicts : null;
   if (verdicts === null || g.edges?.[edgeId] === undefined) return { changed: false };
   const call = state.callInfo?.get(callId);
-  const toolName = state.toolNameByCall?.get(callId) ?? call?.name ?? guessToolFromEdge(g, edgeId) ?? "";
+  const toolName = resolvePendingToolName(g, state, callId, edgeId);
   const verdict = verdicts[evidenceBucket(toolName)] ?? verdicts.other;
   if (!verdict || typeof verdict !== "object" || typeof verdict.result !== "string") return { changed: false };
   state.pendingEdges.delete(callId);
   state.callInfo?.delete(callId);
+  state.toolNameByCall?.delete(callId);
+  markHistoryHandoffSettled(g, edgeId);
   const edge = settleEdge(g, edgeId, {
     result: verdict.result,
     verify: verdict.verify && typeof verdict.verify === "object" ? verdict.verify : { kind: "none", summary: "" },
@@ -499,6 +501,7 @@ export function observeEvent(g, event, state) {
         //   `actionSummary` 只留 2 个关键参数，`method` 不在其中，从边上的 action 反推不出来。
         //   只活在内存里：与 pendingEdges 同生命周期，不进 graph.json / delta（不改磁盘形状）。
         (state.callInfo ??= new Map()).set(callKey, { name: block.name, args });
+        (state.toolNameByCall ??= new Map()).set(callKey, block.name);
         (state.stepEdges ??= []).push(edgeId);
         for (const p of touchedPaths(block.name, args)) {
           state.touched.push(p);
@@ -520,12 +523,14 @@ export function observeEvent(g, event, state) {
       const callId = message.source?.callId ?? message.toolCallId;
       const edgeId = state.pendingEdges.get(callId);
       if (edgeId === undefined) return { changed: false };
+      const toolName = resolvePendingToolName(g, state, callId, edgeId);
+      const call = state.callInfo?.get(callId);
       state.pendingEdges.delete(callId);
       // 这条 tool-call 的实参只在这条边结算时用一次；结算后立刻丢（不常驻内存）
-      const call = state.callInfo?.get(callId);
       state.callInfo?.delete(callId);
+      state.toolNameByCall?.delete(callId);
+      markHistoryHandoffSettled(g, edgeId);
       const text = messageText(message);
-      const toolName = state.toolNameByCall?.get(callId) ?? guessToolFromEdge(g, edgeId);
       const verdict = classify({ tool: toolName, text, isError: message.isError === true });
       for (const p of writtenPathsFromResult(text)) {
         state.touched.push(p);
@@ -609,6 +614,7 @@ export function observeEvent(g, event, state) {
         state.pendingEdges.delete(callId);
         // AX-04：没有结果的调用不会产事实，但实参缓存必须一起清（否则跨 step 常驻）
         state.callInfo?.delete(callId);
+        state.toolNameByCall?.delete(callId);
         changed = true;
       }
       // 一个 step 结束 = 一个状态节点（本步所有边指向它；下一步从这里出发）
@@ -627,6 +633,7 @@ export function observeEvent(g, event, state) {
           via: last ? last.id : null,
         });
         for (const edge of edges) edge.to = node.id;
+        clearHistoryHandoffsForEdges(g, edges.map((edge) => edge.id));
         state.lastNodeId = node.id;
         state.lastNodeFromGraph = false; // 游标由实时 step/end 推进，delta 恢复时不得用图推导值盖掉
         state.stepEdges = [];
@@ -650,10 +657,38 @@ export function parseArgs(raw) {
   }
 }
 
+/** 历史交接调用结算后去掉调用信息；边仍未绑定 step/end 时保留 {edgeId} 让重启后还能收口。 */
+function markHistoryHandoffSettled(g, edgeId) {
+  if (!Array.isArray(g.historyHandoffs) || g.historyHandoffs.length === 0) return;
+  const next = [];
+  for (const entry of g.historyHandoffs) {
+    if (!entry || entry.edgeId !== edgeId) { next.push(entry); continue; }
+    const edge = g.edges?.[edgeId];
+    if (!edge) continue;
+    if (edge.to === null || edge.to === undefined) next.push({ edgeId });
+  }
+  if (next.length > 0) g.historyHandoffs = next;
+  else if (Object.prototype.hasOwnProperty.call(g, "historyHandoffs")) g.historyHandoffs = [];
+}
+
+/** step/end 绑定步骤边后移除已收口的历史交接项。 */
+function clearHistoryHandoffsForEdges(g, edgeIds) {
+  if (!Array.isArray(g.historyHandoffs) || g.historyHandoffs.length === 0) return;
+  const done = new Set(edgeIds);
+  const next = g.historyHandoffs.filter((entry) => entry && !done.has(entry.edgeId));
+  g.historyHandoffs = next.length > 0 ? next : [];
+}
+
 function guessToolFromEdge(g, edgeId) {
   const edge = g.edges[edgeId];
   const m = /^([A-Za-z0-9_-]+)\(/.exec(edge?.action ?? "");
   return m ? m[1] : "unknown";
+}
+function resolvePendingToolName(g, state, callId, edgeId) {
+  const call = state?.callInfo?.get?.(callId);
+  const recorded = state?.toolNameByCall?.get?.(callId);
+  const name = recorded ?? call?.name ?? guessToolFromEdge(g, edgeId);
+  return typeof name === "string" && name !== "" ? name : "unknown";
 }
 
 /* ─────────────── AX-04：成功工具结果的短值落边（K-2 退化修复） ───────────────

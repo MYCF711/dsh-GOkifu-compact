@@ -416,7 +416,7 @@ export function toolDigestLine(data, maxArgChars = 80) {
   return `→ ${name}(${body})`;
 }
 
-export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
+export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
   // ★ C538：**把棋谱里的节点 id 一起喂进去**。以前消息不带 id，模型只能写 `n?`，
   //   而"引用要能回溯"正是这本棋谱的意义（真机 3a3fb03c：11 条状态节点全是 `n?`）。
   // ★ C538：**最近的节点**也算（消息大多落在两个节点之间）。只给"精确匹配"的加前缀时，
@@ -449,6 +449,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, too
     if (e.type !== "user/message" && e.type !== "assistant/message") continue;
     // ★ C493：分段离线时**从头往后**取（`fromSeq` 之后），与"尾巴优先"是两种取法
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     // ★ C639：**摘要输入只取「发生了什么」** —— reasoning 块（模型自己的草稿纸）占折叠区间字符的 63.8%，
     //   剔掉后同样预算能多装 45.9% 的真实事件（覆盖率 55.2% → 75.2%）。
     //   但**不整块丢**：只留结论句（`REASONING_CONCLUSION_RE`），因为"这条死路别再试"这类话常常只在思考里说。
@@ -466,6 +467,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, too
   for (const e of Array.isArray(events) ? events : []) {
     if (e === null || typeof e !== "object" || e.type !== "tool/call") continue;
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     const line = toolDigestLine(e.data);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
@@ -1460,12 +1462,28 @@ export async function runOfflineFold({
       }
       return map;
     })();
-    const { messages, chars, dropped, inputCutMessages, inputTruncated } = collectMessages(events, {
+    let { messages, chars, dropped, inputCutMessages, inputTruncated } = collectMessages(events, {
       maxChars,
       fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+      toSeq: rangeEnd,
       idBySeq,
     });
-    if (messages.length === 0) break;
+    if (messages.length === 0) {
+      // 旧账本的退化前缀缺口（欠账区间里一条可折消息都没有，例如 [1,8] 全是非消息事件）：
+      // 区间内无输入时保留旧的向前读取能力，让离线补折能记下真实跨度并清掉虚构缺口；
+      // 只要区间内有消息，就严格只用区间内消息，避免区间外消息挤占字符预算。
+      const fallback = collectMessages(events, {
+        maxChars,
+        fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+        idBySeq,
+      });
+      if (fallback.messages.length === 0) break;
+      messages = fallback.messages;
+      chars = fallback.chars;
+      dropped = fallback.dropped;
+      inputCutMessages = fallback.inputCutMessages;
+      inputTruncated = fallback.inputTruncated;
+    }
     const seqs = messages.map((m) => m.seq);
     const cov = coverageOf({ rangeStart: chunkStart, rangeEnd, seqs });
     const start = limit > 1 ? chunkStart : cov.start;

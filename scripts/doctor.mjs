@@ -49,7 +49,7 @@ import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
 import { extractForeignRows, planHomePatch, profileExistsUnderHome } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { buildOverrideRow, createBlockScalarTracker, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
+import { buildOverrideRow, createBlockScalarTracker, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -102,7 +102,7 @@ export function extractPatchEntryIds(text) {
     if (!isSignificant(i)) continue;
     const raw = lines[i];
     const lead = raw.match(/^[ \t]*/)[0].length;
-    if (lead !== 0 || !/^-[ \t]/.test(raw)) continue;
+    if (lead !== 0 || !/^-(?:[ \t]|$)/.test(raw)) continue;
     const content = raw.replace(/^-[ \t]*/, "");
     const id = parseEntryId(content);
     if (id !== null) ids.push(id);
@@ -187,6 +187,24 @@ function cachedPatchText(file) {
     patchTextCache.set(key, text);
   }
   return patchTextCache.get(key);
+}
+const bundlePatchReadCache = new Map();
+function bundlePatchTextsFor(profileDir, name) {
+  const pkgDir = nodePath.join(profileDir, "node_modules", name);
+  if (bundlePatchReadCache.has(pkgDir)) return bundlePatchReadCache.get(pkgDir);
+  const errors = [];
+  const texts = [];
+  const files = listBundlePatchFiles(pkgDir, (message) => errors.push(`${name}: ${message}`));
+  for (const file of files) {
+    try {
+      texts.push({ file, text: nodeFs.readFileSync(file, "utf8") });
+    } catch (error) {
+      errors.push(`${name}: 无法读取声明补丁 ${nodePath.basename(file)}：${String(error?.message ?? error)}`);
+    }
+  }
+  const result = { texts, errors };
+  bundlePatchReadCache.set(pkgDir, result);
+  return result;
 }
 
 /**
@@ -304,18 +322,31 @@ add(
 {
   let shadowed = [];
   let homeHasEngine = false;
+  let probeError = null;
   try {
-    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
+    const profileText = nodeFs.readFileSync(profilePatch, "utf8");
     shadowed = findShadowedUserPresets(profileText);
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    homeHasEngine = nodeFs.existsSync(homePatch) && nodeFs.readFileSync(homePatch, "utf8").includes("dsh-gokifu-compact/engine");
-  } catch {
-    /* 读不出按未采集处理 */
+    try {
+      homeHasEngine = nodeFs.readFileSync(homePatch, "utf8").includes("dsh-gokifu-compact/engine");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+      homeHasEngine = false;
+    }
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+      shadowed = [];
+      homeHasEngine = false;
+    } else {
+      probeError = `检查未完成：无法读取用户层/机器级 patch：${String(error?.message ?? error)}`;
+    }
   }
   add(
     "用户层 patch 不遮蔽压缩引擎",
-    shadowed.length === 0 || homeHasEngine ? "ok" : "warn",
-    shadowed.length === 0
+    probeError !== null ? "warn" : shadowed.length === 0 || homeHasEngine ? "ok" : "warn",
+    probeError !== null
+      ? probeError
+      : shadowed.length === 0
       ? "用户层 patch 没有把 preset 写回 compaction-basic"
       : homeHasEngine
         ? `${shadowed.join(", ")} 已被机器级层接管（home/cordis.patch.yml 有 engine 覆盖）—— 重启后生效`
@@ -331,13 +362,28 @@ add(
   let drift = false;
   let checked = false;
   let layoutError = null;
+  let driftProbeError = null;
   let rejectedSelfIds = [];
+  let profileText = "";
+  let homeText = null;
   try {
-    const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
+    try {
+      profileText = nodeFs.readFileSync(profilePatch, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    }
     const homePatch = nodePath.join(home, "cordis.patch.yml");
-    if (nodeFs.existsSync(homePatch) && findShadowedUserPresets(profileText).length > 0) {
-      checked = true;
-      const homeText = nodeFs.readFileSync(homePatch, "utf8");
+    try {
+      homeText = nodeFs.readFileSync(homePatch, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    }
+  } catch (error) {
+    driftProbeError = `检查未完成：无法读取用户层/机器级 patch：${String(error?.message ?? error)}`;
+  }
+  if (driftProbeError === null && homeText !== null && findShadowedUserPresets(profileText).length > 0) {
+    checked = true;
+    try {
       // 与退出钩子使用相同的归属/存在性夹具：自愈行归属其它 profile 时请求会被拒绝，
       // 此时即使 plan.needed=false 也不能误报“一致”。
       const plan = planHomePatch(profileText, homeText, {
@@ -348,14 +394,16 @@ add(
       layoutError = typeof plan?.layoutError === "string" && plan.layoutError !== "" ? plan.layoutError : null;
       drift = plan.needed === true;
       rejectedSelfIds = plan.selfRequestConflict ? [...(plan.selfRequestRejectedIds ?? [])] : [];
+    } catch (error) {
+      layoutError = `规划机器级 patch 失败：${String(error?.message ?? error)}`;
     }
-  } catch (error) {
-    layoutError = `规划机器级 patch 失败：${String(error?.message ?? error)}`;
   }
   add(
     "机器级层与用户层一致（未漂移）",
-    layoutError !== null || rejectedSelfIds.length > 0 ? "warn" : !drift ? "ok" : "warn",
-    layoutError !== null
+    driftProbeError !== null || layoutError !== null || rejectedSelfIds.length > 0 ? "warn" : !drift ? "ok" : "warn",
+    driftProbeError !== null
+      ? driftProbeError
+      : layoutError !== null
       ? `机器级 patch 根布局无法安全合并：${layoutError}（未写盘，需人工修复）`
       : rejectedSelfIds.length > 0
         ? `自愈请求被拒绝：机器级托管段归属其它 profile，当前 profile=desktop 请求登记的行未写入：${rejectedSelfIds.join(", ")}`
@@ -1070,7 +1118,7 @@ mark('节点文档一致');
   // disabled:true 抑制接管；后续 disabled:false（未替换引擎）恢复接管；原生块覆盖则清空引擎归属。
   const effectiveEngineBlocks = new Map();
   const homePatchFile = nodePath.join(home, "cordis.patch.yml");
-  if (nodeFs.existsSync(homePatchFile)) {
+  {
     try {
       const states = new Map();
       for (const block of extractPresetBlocks(nodeFs.readFileSync(homePatchFile, "utf8"))) {
@@ -1096,7 +1144,7 @@ mark('节点文档一致');
         if (state.engine && !state.disabled && !state.uncertain) effectiveEngineBlocks.set(id, [state.engineText]);
       }
     } catch (error) {
-      c94Errors.push(`无法读取机器级 patch：${String(error?.message ?? error)}`);
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") c94Errors.push(`无法读取机器级 patch：${String(error?.message ?? error)}`);
     }
   }
   // 与 foreignPresets 接管共用同一份扫描：listBundlePatchFiles/清单读取失败都进 errors（如实报检查未完成），
@@ -1199,9 +1247,9 @@ mark('节点文档一致');
       let manualPatch = "";
       try {
         const patchFile = nodePath.join(profileDir, "cordis.patch.yml");
-        if (nodeFs.existsSync(patchFile)) manualPatch = nodeFs.readFileSync(patchFile, "utf8");
+        manualPatch = nodeFs.readFileSync(patchFile, "utf8");
       } catch (error) {
-        readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") readErrors.push(`${entry.name}: 无法读取 cordis.patch.yml：${String(error?.message ?? error)}`);
       }
       const hasManualUiRow = extractPatchEntryIds(manualPatch).includes("gokifu-ui");
       const hasGokifu = inBundle || hasManualUiRow;
@@ -1243,21 +1291,26 @@ mark('第三方 preset');
   const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
+  const patchReadErrors = [];
   for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
-    const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
-    if (text === null) continue;
-    scanned += 1;
-    // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
-    for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
-      const id = m[1];
-      if (!owners.has(id)) owners.set(id, []);
-      if (!owners.get(id).includes(name)) owners.get(id).push(name);
+    const bundlePatches = bundlePatchTextsFor(profileDir, name);
+    for (const message of bundlePatches.errors) patchReadErrors.push(message);
+    for (const { text } of bundlePatches.texts) {
+      scanned += 1;
+      // insert 块的子行固定 4 空格缩进（宿主 patch 语法），这里只认这一层
+      for (const m of text.matchAll(/^    - id:\s*([a-z0-9-]+)\s*$/gm)) {
+        const id = m[1];
+        if (!owners.has(id)) owners.set(id, []);
+        if (!owners.get(id).includes(name)) owners.get(id).push(name);
+      }
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
   const ours = conflicts.filter(([id]) => id === "gokifu-ui");
   if (manifestFailed) {
     add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
+  } else if (patchReadErrors.length > 0) {
+    add("insert id 唯一性（C96）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
   } else if (scanned === 0) {
     add("insert id 唯一性（C96）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (ours.length > 0) {
@@ -1288,19 +1341,24 @@ mark('insert id');
   const manifestFailed = !profileManifest.ok && profileManifest.missing !== true;
   const owners = new Map();
   let scanned = 0;
+  const patchReadErrors = [];
   for (const name of manifestFailed ? [] : bundlesOfProfile(profileDir)) {
-    const text = cachedPatchText(nodePath.join(profileDir, "node_modules", name, "cordis.patch.yml"));
-    if (text === null) continue;
-    scanned += 1;
-    for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
-      const id = m[1];
-      if (!owners.has(id)) owners.set(id, []);
-      if (!owners.get(id).includes(name)) owners.get(id).push(name);
+    const bundlePatches = bundlePatchTextsFor(profileDir, name);
+    for (const message of bundlePatches.errors) patchReadErrors.push(message);
+    for (const { text } of bundlePatches.texts) {
+      scanned += 1;
+      for (const m of text.matchAll(/^\s*- id:\s*(preset-[a-z0-9-]+)\s*$/gm)) {
+        const id = m[1];
+        if (!owners.has(id)) owners.set(id, []);
+        if (!owners.get(id).includes(name)) owners.get(id).push(name);
+      }
     }
   }
   const conflicts = [...owners.entries()].filter(([, list]) => list.length > 1);
   if (manifestFailed) {
     add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取/校验 profile 清单（${profileManifest.reason ?? "未知错误"}），不能当作合法的空清单`);
+  } else if (patchReadErrors.length > 0) {
+    add("preset 覆盖唯一性（C95）", "warn", `检查未完成：无法读取声明的 bundle patch 文件（${patchReadErrors.slice(0, 3).join(" / ")}）`);
   } else if (scanned === 0) {
     add("preset 覆盖唯一性（C95）", "ok", "未采集（profile 里没有 bundle patch）");
   } else if (conflicts.length > 0) {

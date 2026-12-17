@@ -188,7 +188,15 @@ async function makeRig(kind) {
     delays.push(ms);
     now += ms;
   };
-  const ran = await engine.runAutoBackfillOnce();
+  const previousProfile = process.env.DSH_PROFILE;
+  process.env.DSH_PROFILE = "desktop";
+  let ran;
+  try {
+    ran = await engine.runAutoBackfillOnce();
+  } finally {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
+  }
   if (ran.ok !== true) throw new Error(`自动补账夹具未跑通：${ran.error ?? "unknown"}`);
   const graph = await harness.readGraphReplayed(graphDir, id);
   const report = JSON.parse(nodeFs.readFileSync(nodePath.join(graphDir, "auto-backfill-state.json"), "utf8"));
@@ -286,6 +294,8 @@ tests["② deadline 返回必须已通过 AbortSignal 真中断原流"] = async 
   engine.chess.offlineMaxTokens = 1024;
   engine.chess.offlineFoldTimeoutMs = 0;
   const keepAlive = setInterval(() => {}, 1000);
+  const previousProfile = process.env.DSH_PROFILE;
+  process.env.DSH_PROFILE = "desktop";
   let ran;
   try {
     const running = engine.runAutoBackfillOnce();
@@ -306,6 +316,8 @@ tests["② deadline 返回必须已通过 AbortSignal 真中断原流"] = async 
     t.eq(actual.abortEvents, 1, "原流必须收到一次 abort 事件");
     t.eq(actual.streamFinished, true, "原 async generator 必须已进入 finally，不能在锁释放后继续跑");
   } finally {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
     clearInterval(keepAlive);
     if (!streamFinished) rejectStream?.(new Error("fixture cleanup: stop non-aborted legacy stream"));
     await Promise.race([finished, new Promise((resolve) => setTimeout(resolve, 100))]);

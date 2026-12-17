@@ -214,18 +214,24 @@ export function isBlockScalarPropertyLine(line) {
 export function findCompactionPluginMembers(inputLines) {
   const lines = Array.isArray(inputLines) ? inputLines.map((l) => String(l ?? "").replace(/\r$/, "")) : [];
   const tracker = createBlockScalarTracker();
-  const skip = lines.map((line) => tracker.skipLineKind(line).blockScalar === true);
+  const kinds = lines.map((line) => tracker.skipLineKind(line));
+  const skip = kinds.map((kind) => kind.blockScalar === true);
+  // `config: &a` / `plugins: !!seq` 这类带节点属性的结构行仍是映射键，不能当块标量头部跳过；正文才跳过。
+  const isBlockedLine = (index) => skip[index] === true && kinds[index]?.propertyLine !== true;
   const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
   const contentOf = (line) => line.replace(/^\s+/, "");
   const parseKey = (content) => {
-    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(content);
+    const source = String(content ?? "");
+    const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(source);
+    const body = source.slice(propMatch === null ? 0 : propMatch[0].length);
+    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(body);
     if (m === null) return null;
     const key = m[1] ?? (m[2] !== undefined ? m[2].replace(/''/g, "'") : m[3].replace(/\\(["\\])/g, "$1"));
-    return { key, rest: content.slice(m[0].length) };
+    return { key, rest: body.slice(m[0].length) };
   };
   const nextVisible = (from) => {
     for (let i = from; i < lines.length; i += 1) {
-      if (skip[i]) continue;
+      if (isBlockedLine(i)) continue;
       const t = lines[i].trim();
       if (t === "" || t.startsWith("#")) continue;
       return i;
@@ -271,10 +277,11 @@ export function findCompactionPluginMembers(inputLines) {
   for (let i = nextVisible(configIndex + 1); i >= 0; i = nextVisible(i + 1)) {
     const lead = leadOf(lines[i]);
     if (lead <= configIndent) break;
+    const entry = parseKey(contentOf(lines[i]));
+    if (entry === null) continue;
     if (configChildIndent === null) configChildIndent = lead;
     if (lead !== configChildIndent) continue;
-    const entry = parseKey(contentOf(lines[i]));
-    if (entry?.key === "plugins") {
+    if (entry.key === "plugins") {
       if (/^\s*[\[{]/.test(entry.rest)) return { structured: true, members: [] };
       pluginsIndex = i;
       break;
@@ -313,7 +320,7 @@ export function findCompactionPluginMembers(inputLines) {
       for (; itemEnd < lines.length; itemEnd += 1) {
         const line = lines[itemEnd];
         if (line.trim() === "" || line.trim().startsWith("#")) continue;
-        if (skip[itemEnd] && !isBlockScalarHeader(contentOf(line))) continue;
+        if (isBlockedLine(itemEnd)) continue;
         const lineLead = leadOf(line);
         if (lineLead <= seqIndent) break;
         if (lineLead === memberFieldIndent) {
@@ -330,7 +337,7 @@ export function findCompactionPluginMembers(inputLines) {
         if (field.key === "name" && nameIndex === null) nameIndex = field.index;
         if (field.key === "group" && /^true(?:\s+#.*)?$/i.test(field.rest.trim())) isGroup = true;
         if (field.key === "name" && scalarValue(field.rest) === "cordis:group") isGroup = true;
-        if (field.key === "config" && /^\s*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
+        if (field.key === "config" && /^\s*(?:[!&]\S+\s+)*(?:#.*)?$/.test(field.rest)) configLineIndex = field.index;
       }
       if (idField !== null) {
         const idIndex = idField.index;
@@ -394,21 +401,23 @@ export function hasExternalAnchorReference(blockText) {
     let quote = null;
     let nodeStart = true;
     let atLineStart = true;
+    let justClosedQuote = false;
     for (let i = 0; i < clean.length; i += 1) {
       const ch = clean[i];
       if (quote === '"') {
         if (ch === "\\") i += 1;
-        else if (ch === '"') { quote = null; nodeStart = false; }
+        else if (ch === '"') { quote = null; nodeStart = false; justClosedQuote = true; }
         continue;
       }
       if (quote === "'") {
         if (ch === "'" && clean[i + 1] === "'") i += 1;
-        else if (ch === "'") { quote = null; nodeStart = false; }
+        else if (ch === "'") { quote = null; nodeStart = false; justClosedQuote = true; }
         continue;
       }
       if (ch === '"' || ch === "'") {
         quote = ch;
         atLineStart = false;
+        justClosedQuote = false;
         continue;
       }
       if (ch === "#" && (i === 0 || /\s/.test(clean[i - 1]))) break;
@@ -417,24 +426,29 @@ export function hasExternalAnchorReference(blockText) {
         flowDepth += 1;
         nodeStart = true;
         atLineStart = false;
+        justClosedQuote = false;
         continue;
       }
       if (ch === "]" || ch === "}") {
         flowDepth = Math.max(0, flowDepth - 1);
         nodeStart = false;
         atLineStart = false;
+        justClosedQuote = false;
         continue;
       }
       if (ch === ",") {
         nodeStart = flowDepth > 0;
         atLineStart = false;
+        justClosedQuote = false;
         continue;
       }
-      if (ch === ":" && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
+      if (ch === ":" && (i + 1 >= clean.length || /\s/.test(clean[i + 1]) || (flowDepth > 0 && justClosedQuote))) {
         nodeStart = true;
         atLineStart = false;
+        justClosedQuote = false;
         continue;
       }
+      justClosedQuote = false;
       if (ch === "-" && nodeStart && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
         // 序列项指示符：后面的节点仍处于节点起始位置。
         nodeStart = true;

@@ -94,6 +94,7 @@ export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
 import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome } from "./rooms/user-patch.mjs";
+import { findCompactionPluginMembers } from "./rooms/yaml-block-scalar.mjs";
 import {
   scanForeignPresetSourcesDetailed,
   selectForeignPresets,
@@ -192,6 +193,13 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
   /* ── ① 新一代：profile 的 dsh.profile.bundles → 包的 cordis.patch.yml ── */
   const profileDir = nodePath.join(dshHome, "profiles", profileName);
   const out = [];
+  const orderedFiles = [];
+  const orderedSeen = new Set();
+  const pushOrdered = (item) => {
+    if (!item || orderedSeen.has(item.file)) return;
+    orderedSeen.add(item.file);
+    orderedFiles.push(item);
+  };
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
   const ownPresets = [];
   /**
@@ -217,6 +225,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       else errors.push(`无法读取当前 profile 的活动 bundle 清单：${manifestState.reason}`);
     } else bundles = manifestState.bundles;
   }
+  const includeAllActivePatches = options?.allActivePatches === true;
   for (const bundle of bundles) {
     const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
     const patchState = resolveBundlePatchFiles(pkgDir);
@@ -232,17 +241,27 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       }
       const text = state.text;
       if (text === null) continue;
+      const item = { name: bundle, file, text, pendingState: state.pendingState };
       const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
       if (bundle === PKG_NAME) {
         // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-        if (declaresPreset && text.includes(ENTRY_ID)) ownPresets.push({ name: bundle, file, text, pendingState: state.pendingState });
+        if (declaresPreset && text.includes(ENTRY_ID)) {
+          ownPresets.push(item);
+          pushOrdered(item);
+        } else if (includeAllActivePatches) {
+          out.push(item);
+          pushOrdered(item);
+        }
         continue;
-      } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-      out.push({ name: bundle, file, text, pendingState: state.pendingState });
+      }
+      if (!includeAllActivePatches && !declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
+      out.push(item);
+      pushOrdered(item);
     }
   }
   const finish = () => {
-    const files = out.length === 0 ? (ownPresets.length === 0 ? [] : ownPresets) : (ownPresets.length === 0 ? out : [...out, ...ownPresets]);
+    // 保持活动 bundle 清单中的声明顺序（配置来源解析依赖后置覆盖规则）；面板若需第三方优先，另行排序展示。
+    const files = orderedFiles.length > 0 ? orderedFiles.slice() : [];
     return { files, errors, complete: errors.length === 0 };
   };
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
@@ -262,7 +281,7 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
       }
       const text = state.text;
       if (text === null) continue;
-      if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text, pendingState: state.pendingState });
+      if (includeAllActivePatches || text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) { const item = { name: entry.name, file, text, pendingState: state.pendingState }; out.push(item); pushOrdered(item); }
     }
   } catch (error) {
     if (error?.code !== "ENOENT") errors.push(`无法读取 ${root}：${String(error?.message ?? error)}`);
@@ -1176,6 +1195,33 @@ export const PENDING_META_SUFFIX = ".meta.json";
 export function pendingTextSha256(text) {
   return nodeCrypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
 }
+/** 暂存恢复确认所绑定的版本标识：覆盖所有目标 preset 的实时/暂存/元数据原始内容。 */
+function pendingRecoveryVersionForFiles(files) {
+  const hash = nodeCrypto.createHash("sha256");
+  const unique = [...new Set((Array.isArray(files) ? files : []).map((file) => String(file)))].sort();
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  for (const file of unique) {
+    for (const target of [file, `${file}${PENDING_SUFFIX}`, `${file}${PENDING_SUFFIX}${PENDING_META_SUFFIX}`]) {
+      hash.update(target, "utf8");
+      hash.update("\u0000");
+      let data = null;
+      try {
+        data = nodeFs.readFileSync(target);
+      } catch (error) {
+        if (!missing(error)) data = Buffer.from(`!ERR:${String(error?.code ?? error?.message ?? "ERR")}`, "utf8");
+      }
+      if (data === null) {
+        hash.update("missing\u0000");
+      } else {
+        hash.update(String(data.length));
+        hash.update("\u0000");
+        hash.update(data);
+        hash.update("\u0000");
+      }
+    }
+  }
+  return hash.digest("hex");
+}
 
 /**
  * 统一判断某个 preset 的实时正文与 `.pending` 是否可继续作为编辑基线。
@@ -1680,6 +1726,22 @@ export function saveConfig(patch, options = {}) {
   let backupSkipped = null;
   let lastConfig = null;
   const allowReloadLive = options.pendingRecovery === "reload-live";
+  const recoveryVersion = () => pendingRecoveryVersionForFiles(presets.map((preset) => preset.file));
+  const currentRecoveryVersion = recoveryVersion();
+  if (allowReloadLive) {
+    const suppliedVersion = typeof options.pendingRecoveryVersion === "string" ? options.pendingRecoveryVersion : "";
+    if (suppliedVersion === "" || suppliedVersion !== currentRecoveryVersion) {
+      const error = new Error(
+        suppliedVersion === ""
+          ? "缺少暂存版本确认：请刷新表单后重新确认是否丢弃旧暂存"
+          : "暂存内容在确认后已发生变化：请刷新表单并重新确认后再保存",
+      );
+      error.code = suppliedVersion === "" ? "pending-recovery-version-required" : "pending-recovery-changed";
+      error.canReloadLive = true;
+      error.pendingRecoveryVersion = currentRecoveryVersion;
+      throw error;
+    }
+  }
   // 先解析并校验**全部**目标（语法、密钥、同值跳过），任何一项失败都在写任何备份/暂存前抛错，
   // 避免被拒绝的保存留下前几个 preset 的 .pending 被之后的 apply 命令应用。
   const plans = [];
@@ -1707,6 +1769,7 @@ export function saveConfig(patch, options = {}) {
           const error = new Error(`已有暂存无法继续应用（${label}）：请确认丢弃旧暂存并从最新实时配置重新加载后再保存；实时 preset 本身不会被覆盖`);
           error.code = `pending-${pstate}`;
           error.canReloadLive = true;
+          error.pendingRecoveryVersion = recoveryVersion();
           throw error;
         }
         discardedPending.push(pendingPath);
@@ -1742,9 +1805,12 @@ export function saveConfig(patch, options = {}) {
 
   const readSnapshot = (filePath) => {
     try {
-      return { exists: true, data: nodeFs.readFileSync(filePath) };
+      const data = nodeFs.readFileSync(filePath);
+      let mode = null;
+      try { mode = nodeFs.statSync(filePath).mode & 0o777; } catch { /* 权限读取失败交给默认 */ }
+      return { exists: true, data, mode };
     } catch (error) {
-      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return { exists: false, data: null };
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return { exists: false, data: null, mode: null };
       throw error;
     }
   };
@@ -1755,6 +1821,9 @@ export function saveConfig(patch, options = {}) {
     }
     const restoreTmp = `${filePath}.restore-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
     nodeFs.writeFileSync(restoreTmp, snapshot.data);
+    if (snapshot.mode !== null && snapshot.mode !== undefined) {
+      try { nodeFs.chmodSync(restoreTmp, snapshot.mode); } catch { /* 尽力保留权限 */ }
+    }
     nodeFs.renameSync(restoreTmp, filePath);
   };
   const cleanupTemp = (tmp) => { try { nodeFs.rmSync(tmp, { force: true }); } catch { /* 保留原错误 */ } };
@@ -1780,6 +1849,9 @@ export function saveConfig(patch, options = {}) {
   const published = [];
   const publishMove = (tmp, finalPath) => {
     const snapshot = readSnapshot(finalPath);
+    if (snapshot.exists && snapshot.mode !== null && snapshot.mode !== undefined) {
+      try { nodeFs.chmodSync(tmp, snapshot.mode); } catch { /* 尽力沿用被替换文件权限 */ }
+    }
     nodeFs.renameSync(tmp, finalPath);
     published.push({ path: finalPath, snapshot });
   };
@@ -1982,7 +2054,10 @@ function parseForeignPresetValue(rawRest) {
     if (!flowRaw.endsWith("]")) return null;
     const inner = flowRaw.slice(1, -1).trim();
     if (inner === "") return "";
-    const parsedParts = splitFlowTopLevel(inner, ",").map((part) => parseForeignPresetScalar(part));
+    const parts = splitFlowTopLevel(inner, ",");
+    // 嵌套集合（如 [[all]] / [{all: true}]）不是合法 ID 列表；报配置错误，绝不当成标量清掉旧覆盖。
+    if (parts.some((part) => /^[ 	]*[\[{]/.test(part))) return null;
+    const parsedParts = parts.map((part) => parseForeignPresetScalar(part));
     if (parsedParts.some((part) => part === null)) return null; // 任一元素解析失败都报配置错误，绝不退化成空列表
     return parsedParts.filter((part) => part !== "").join(",");
   }
@@ -2157,13 +2232,59 @@ function doubleQuotedClosed(text) {
   return false;
 }
 
+function sequenceIdValueAtLine(line) {
+  const seq = /^[ \t]*-[ \t]+(.*)$/.exec(String(line ?? ""));
+  const body = seq === null ? String(line ?? "").replace(/^[ \t]+/, "") : seq[1];
+  const entry = splitDirectMappingEntry(body);
+  if (entry === null || entry.key !== "id") return null;
+  return parseForeignPresetScalar(entry.rest);
+}
+
+/** 返回 preset 文本中真实直接插件成员（含 group 递归）里引擎 ID 的行号集合。 */
+function presetEngineMemberStarts(presetLines) {
+  const starts = new Set();
+  const found = findCompactionPluginMembers(presetLines);
+  if (!found.structured) return starts;
+  for (const member of found.members) {
+    if (sequenceIdValueAtLine(presetLines[member.idIndex] ?? "") !== "gokifu-compact") continue;
+    starts.add(member.idIndex);
+    starts.add(member.startIndex);
+  }
+  return starts;
+}
+
+/** 仅按结构位置找出真实顶层引擎条目或 preset 直接引擎成员的起始行，示例对象不算。 */
+function structuralForeignPresetStarts(text, lines, skip) {
+  const starts = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (skip[i]) continue;
+    const line = lines[i];
+    if (line.trim() === "" || line.trim().startsWith("#")) continue;
+    if ((/^[ \t]*/.exec(line)?.[0] ?? "").length !== 0) continue;
+    if (!/^-[ \t]+/.test(line)) continue;
+    if (sequenceIdValueAtLine(line) === "gokifu-compact") starts.add(i);
+  }
+  const source = String(text ?? "").replace(/\r\n/g, "\n");
+  let searchFrom = 0;
+  for (const block of extractPresetBlocks(source)) {
+    let start = searchFrom;
+    while (start < lines.length && lines[start] !== (block.lines[0] ?? "")) start += 1;
+    if (start >= lines.length) continue;
+    searchFrom = Math.min(lines.length, start + Math.max(1, block.lines.length));
+    for (const rel of presetEngineMemberStarts(block.lines)) starts.add(start + rel);
+  }
+  return starts;
+}
+
 /** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets`（含引号 ID / 内联 config / 显式关闭）。 */
-function matchForeignPresetsSpecDetailed(text) {
+function matchForeignPresetsSpecDetailed(text, options = {}) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   const scalars = createBlockScalarTracker();
   const skip = lines.map((line) => scalars.skipLine(line));
+  const allowedStarts = options.allowedIdStarts instanceof Set ? options.allowedIdStarts : structuralForeignPresetStarts(text, lines, skip);
   for (let i = 0; i < lines.length; i += 1) {
     if (skip[i]) continue;
+    if (!allowedStarts.has(i)) continue;
     const line = lines[i];
     const seqMatch = /^([ \t]*)-[ \t]+(.*)$/.exec(line);
     if (seqMatch === null) continue;
@@ -2365,7 +2486,7 @@ function collectForeignPresetDeclarations(text) {
       if (/^-[ \t]/.test(lines[j]) || lines[j] === "-") { end = j; break; }
     }
     const blockText = lines.slice(i, end).join("\n");
-    const hit = matchForeignPresetsSpecDetailed(blockText);
+    const hit = matchForeignPresetsSpecDetailed(blockText, { allowedIdStarts: new Set([0]) });
     if (hit.found) declarations.push({ index: i, key: "gokifu-compact", hit });
     else if (hasDirectConfigField(blockText, 0, m[1].length + m[2].length)) declarations.push({ index: i, key: "gokifu-compact", reset: true });
   }
@@ -2376,7 +2497,8 @@ function collectForeignPresetDeclarations(text) {
     while (start < lines.length && lines[start] !== (block.lines[0] ?? "")) start += 1;
     const index = start < lines.length ? start : lines.length;
     searchFrom = Math.min(lines.length, index + Math.max(1, block.lines.length));
-    const hit = matchForeignPresetsSpecDetailed(block.text);
+    const allowedStarts = presetEngineMemberStarts(block.lines);
+    const hit = matchForeignPresetsSpecDetailed(block.text, { allowedIdStarts: allowedStarts });
     if (hit.found) {
       declarations.push({ index, key: block.id, hit });
     } else if (block.inserted === true || hasDirectConfigField(block.text, block.indent, block.keyIndent)) {
@@ -2454,6 +2576,7 @@ function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
       }
       const detailed = findPresetFilesDetailed(home, profile, {
         includePending,
+        allActivePatches: true,
         manifestChecked: true,
         bundles: manifest.ok ? manifest.bundles : [],
       });
@@ -2756,7 +2879,7 @@ function applyInner(ctx) {
         }
         if (action === "state") {
           const home = resolveHome();
-          const presetScan = findPresetFilesDetailed(home, profileName);
+          const presetScan = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
           const allPresets = presetScan.files;
           const presets = allPresets.filter((p) => p.text.includes(ENTRY_ID));
           const parsed = presets.length > 0 ? parseEngineBlock(presets[0].text) : null;
@@ -3079,6 +3202,7 @@ function applyInner(ctx) {
             home,
             profile: profileName,
             pendingRecovery: typeof body.pendingRecovery === "string" ? body.pendingRecovery : undefined,
+            pendingRecoveryVersion: typeof body.pendingRecoveryVersion === "string" ? body.pendingRecoveryVersion : undefined,
           });
           return sendJson(res, 200, { ok: true, home, ...result });
         }
@@ -3101,6 +3225,7 @@ function applyInner(ctx) {
         const payload = { error: String(error?.message ?? error) };
         if (typeof error?.code === "string" && error.code !== "") payload.code = error.code;
         if (error?.canReloadLive === true) payload.canReloadLive = true;
+        if (typeof error?.pendingRecoveryVersion === "string" && error.pendingRecoveryVersion !== "") payload.pendingRecoveryVersion = error.pendingRecoveryVersion;
         // B6：白名单外的键必须可见 —— 键名跟着 400 回给页面。
         if (Array.isArray(error?.skipped) && error.skipped.length > 0) payload.skipped = error.skipped;
         return sendJson(res, 400, payload);

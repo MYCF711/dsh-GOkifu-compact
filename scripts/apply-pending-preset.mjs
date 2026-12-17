@@ -86,7 +86,7 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
       console.error("apply-pending-preset · --home 需要一个非空的目录路径；未处理任何 .pending");
       process.exit(2);
     }
-    home = rawValue.trim();
+    home = rawValue;
   } else {
     home = resolveHome();
   }
@@ -167,11 +167,24 @@ if (process.argv[1] && nodePath.resolve(process.argv[1]) === nodePath.resolve(fi
           if (check.alreadyApplied) {
             // 实时文件已与暂存逐字相同（例如上次替换后、清理暂存前中断）：无需重试或报失败。
             if (WRITE) {
+              // 清理暂存前先确认物理目标不与其他 profile 共享；共享目标必须保留暂存/元数据并报告冲突。
+              let sharedError = null;
               try {
-                nodeFs.rmSync(pendingPath, { force: true });
-                nodeFs.rmSync(`${pendingPath}${PENDING_META_SUFFIX}`, { force: true });
-              } catch {
-                /* 清理失败不改变“已应用”的结论，下次仍会识别为无需应用 */
+                assertProfilePresetTargetsIndependent(home, profile, [preset]);
+              } catch (error) {
+                sharedError = String(error?.message ?? error);
+              }
+              if (sharedError !== null) {
+                console.error(`  ⊘ 共享物理目标，保留待清理暂存及元数据 ${nodePath.basename(pendingPath)}：${sharedError}`);
+                conflicts += 1;
+                process.exitCode = 1;
+              } else {
+                try {
+                  nodeFs.rmSync(pendingPath, { force: true });
+                  nodeFs.rmSync(`${pendingPath}${PENDING_META_SUFFIX}`, { force: true });
+                } catch {
+                  /* 清理失败不改变“已应用”的结论，下次仍会识别为无需应用 */
+                }
               }
             }
           } else if (WRITE) {

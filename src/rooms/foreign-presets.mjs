@@ -366,20 +366,23 @@ function stripYamlComment(line) {
 
 /** 解析映射行开头的直接键（支持裸键、单引号成对转义、双引号转义）。 */
 function directMappingEntry(content) {
-  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(content);
+  const source = String(content ?? "");
+  const propMatch = /^(?:(?:[!&]\S+)\s+)*/.exec(source);
+  const body = source.slice(propMatch === null ? 0 : propMatch[0].length);
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(body);
   if (m === null) return null;
   let key;
   if (m[1] !== undefined) key = m[1];
   else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
   else key = m[3].replace(/\\(["\\])/g, "$1");
-  return { key, rest: content.slice(m[0].length) };
+  return { key, rest: body.slice(m[0].length) };
 }
 
 /** 块内直接字段（相对 id 行的映射缩进）是否存在 config:；嵌套内容与块标量正文不算。 */
 export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idIndent + 2) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
-  const skip = lines.map((line) => scalars.skipLine(line));
+  const kinds = lines.map((line) => scalars.skipLineKind(line));
   const contentLines = lines.slice(1);
   const fieldIndent = keyIndent;
   for (let i = 0; i < contentLines.length; i += 1) {
@@ -387,7 +390,8 @@ export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idInde
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
     const lead = trimStartLength(raw);
     const content = raw.slice(lead);
-    if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
+    const kind = kinds[i + 1];
+    if (kind.blockScalar && !kind.propertyLine && !isBlockScalarHeader(content)) continue;
     if (lead === fieldIndent && directMappingEntry(content)?.key === "config") return true;
   }
   return false;
@@ -397,7 +401,7 @@ export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idInde
 export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent + 2) {
   const lines = splitLines(blockText);
   const scalars = createBlockScalarTracker();
-  const skip = lines.map((line) => scalars.skipLine(line));
+  const kinds = lines.map((line) => scalars.skipLineKind(line));
   const contentLines = lines.slice(1);
   const fieldIndent = keyIndent;
   let disabled = null;
@@ -407,7 +411,8 @@ export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
     const lead = trimStartLength(raw);
     const content = raw.slice(lead);
-    if (skip[i + 1] && !isBlockScalarHeader(content)) continue;
+    const kind = kinds[i + 1];
+    if (kind.blockScalar && !kind.propertyLine && !isBlockScalarHeader(content)) continue;
     if (lead !== fieldIndent) continue;
     const entry = directMappingEntry(content);
     if (entry === null || entry.key !== "disabled") continue;
@@ -458,8 +463,8 @@ function directFieldNodes(lines, fieldIndent) {
     const lead = trimStartLength(raw);
     if (lead !== fieldIndent) continue;
     const content = raw.slice(lead);
-    const skipped = scalars.skipLine(raw);
-    if (skipped && !isBlockScalarHeader(content)) continue;
+    const kind = scalars.skipLineKind(raw);
+    if (kind.blockScalar && !kind.propertyLine && !isBlockScalarHeader(content)) continue;
     const entry = directMappingEntry(content);
     if (entry === null || entry.key === "id") continue;
     let end = i + 1;

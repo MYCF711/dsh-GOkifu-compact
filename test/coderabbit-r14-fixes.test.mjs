@@ -314,7 +314,7 @@ tests["R14-08 engine：历史 delta 暂不可读时不启动快照回放、保�
     nodeFs.mkdirSync(nodePath.dirname(logFile), { recursive: true });
     const oldLine = (seq, text) => JSON.stringify({ type: "user/message", seq, data: { id: `u${seq}`, role: "user", content: [{ type: "text", text }], source: { kind: "prompt", rpcId: `r${seq}` } } });
     const header = JSON.stringify({ type: "session", version: 4, id: `session-${sid}`, cwd: "/tmp" });
-    nodeFs.writeFileSync(logFile, Buffer.concat([header, oldLine(2, "日志旧历史"), oldLine(6, "第二条旧历史"), JSON.stringify({ type: "assistant/message", seq: 7, data: { message: { id: "a1", role: "assistant", content: [{ type: "text", text: "答" }], source: { kind: "model", provider: "p", model: "m" } } } })].map((line) => nodeZlib.zstdCompressSync(Buffer.from(`${line}\n`)))));
+    nodeFs.writeFileSync(logFile, Buffer.concat([header, oldLine(2, "日志旧历史"), oldLine(6, "第二条旧历史"), JSON.stringify({ type: "assistant/message", seq: 7, data: { message: { id: "a1", role: "assistant", content: [{ type: "text", text: "答" }], source: { kind: "model", provider: "p", model: "m" } } } }), JSON.stringify({ type: "system/message", seq: 8, data: {} }), JSON.stringify({ type: "turn/end", seq: 9, data: {} })].map((line) => nodeZlib.zstdCompressSync(Buffer.from(`${line}\n`)))));
 
     const originalRead = nodeFs.readFileSync;
     let failDelta = true;

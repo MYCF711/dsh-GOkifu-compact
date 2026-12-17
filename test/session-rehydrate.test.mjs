@@ -16,11 +16,28 @@ import zlib from "node:zlib";
 
 import { createGraph, addUserNode } from "../src/rooms/kifu-model.mjs";
 import { createPersistStore, sessionPaths } from "../src/rooms/kifu-persist.mjs";
-import { load as loadEngine, makeCtx } from "./engine-harness.test.mjs";
+import { load as loadEngineRaw, makeCtx } from "./engine-harness.test.mjs";
 
 export const tests = {};
 
 /* ───────────────────────── 夹具 ───────────────────────── */
+
+const activeEngineTrackers = [];
+async function loadEngine() {
+  const loaded = await loadEngineRaw();
+  const Base = loaded.Engine;
+  if (!Base.__gokifuTrackedEngine) {
+    class TrackedEngine extends Base {
+      constructor(...args) {
+        super(...args);
+        for (const tracker of activeEngineTrackers) tracker.add(this);
+      }
+    }
+    TrackedEngine.__gokifuTrackedEngine = true;
+    loaded.Engine = TrackedEngine;
+  }
+  return loaded;
+}
 
 function mkHome(label) {
   return nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), `gokifu-rehydrate-${label}-`));
@@ -29,10 +46,14 @@ function mkHome(label) {
 async function withHome(label, fn) {
   const home = mkHome(label);
   const saved = process.env.DSH_HOME;
+  const engines = new Set();
+  activeEngineTrackers.push(engines);
   process.env.DSH_HOME = home;
   try {
     return await fn(home);
   } finally {
+    activeEngineTrackers.pop();
+    for (const engine of engines) clearFlushTimers(engine);
     if (saved === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = saved;
     nodeFs.rmSync(home, { recursive: true, force: true });
@@ -611,6 +632,42 @@ tests["R16 historyPending 随增量 delta 落盘并在进程重载后继续指�
     t.eq(disk.historyPending, undefined, "full baseline 落地后磁盘也不再带待补标记");
     clearFlushTimers(engine2);
   });
+  // 历史待补时写入首个 live step/end：边界随图持久化，重启并修复日志后补回的未结束工具边
+  // 必须挂到这个首个 live 边界节点，而不是重启后新建的节点。
+  await withHome("r16-first-live-boundary", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "first-live-boundary";
+    const root = nodePath.join(home, "chess-context");
+    const logFile = writeLog(home, sid, oldEvents().slice(0, 8), { dirName: sid });
+    nodeFs.writeFileSync(logFile, Buffer.from("not-zstd-at-all", "utf8"));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    const session = sessionStub(sid, 8);
+    // seq8 是首个 live step/end：历史缺失时没有实时工具边，但边界必须被记录。
+    await ctx.emitRaw("session/event", session, { type: "step/end", seq: 8, data: { turn: 1, step: 2 } });
+    let g = engine.graphs.get(sid);
+    t.eq(g.historyPending, 8, "待补 cutoff 固定为首个 live 事件");
+    t.eq(g.historyBoundary?.seq, 8, "首个 live step/end 边界写入图基线");
+    const flushed = engine.persist.flush({ id: sid, cwd: home }, g, {});
+    t.eq(flushed.ok, true, `边界基线落盘应成功：${JSON.stringify(flushed)}`);
+    clearFlushTimers(engine);
+
+    const ctx2 = makeCtx();
+    const engine2 = new Engine(ctx2, { graphDir: root, auto: false });
+    writeLog(home, sid, oldEvents().slice(0, 8), { dirName: sid });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 9), userMessageEvent(9, "修复后继续"));
+    g = engine2.graphs.get(sid);
+    const liveBoundaryNode = nodeList(g).find((n) => n.kind === "agent" && Number(n.seq) === 8);
+    t.ok(liveBoundaryNode?.id !== undefined, "重启后修复日志应建出首个 live 边界节点 seq8");
+    const historicalCallEdges = Object.values(g.edges ?? {}).filter((edge) => edge?.evidence?.start === 7);
+    t.eq(historicalCallEdges.length, 1, "补回的未结束历史工具边只应有一条");
+    t.eq(historicalCallEdges[0].to, liveBoundaryNode?.id, "补回的未结束工具边必须指回首个 live 边界节点");
+    const laterAgentNodes = nodeList(g).filter((n) => n.kind === "agent" && Number(n.seq) > 8);
+    t.eq(laterAgentNodes.length, 0, "不得另建重启后的新节点来接管历史未结束工具边");
+    t.eq(g.historyPending, undefined, "日志补全后关闭待补闸门");
+    t.eq(g.historyBoundary, undefined, "完整恢复后清除边界记录");
+    clearFlushTimers(engine2);
+  });
 };
 
 tests["R17 重试补入更早历史后根用户引用按历史顺序重建，与首次按序回放一致"] = async (t) => {
@@ -699,7 +756,18 @@ tests["R18 部分损坏日志保留待补标记、不重复回放，修复后补
     await ctx.emitRaw("session/event", sessionStub(sid, 12), userMessageEvent(12, "当前问题三"));
     const usersAfterThird = nodeList(engine.graphs.get(sid)).filter((n) => n.kind === "user").map((n) => n.seq).join(",");
     t.eq(st.rehydrateRetryCount, 3, "第三次损坏扫描计数到上限");
-    await ctx.emitRaw("session/event", sessionStub(sid, 13), userMessageEvent(13, "当前问题四"));
+    const originalReadFileSync = nodeFs.readFileSync;
+    let logReadsDuringFourth = 0;
+    nodeFs.readFileSync = function countedReadFileSync(file, ...args) {
+      if (String(file) === logFile) logReadsDuringFourth += 1;
+      return originalReadFileSync.call(this, file, ...args);
+    };
+    try {
+      await ctx.emitRaw("session/event", sessionStub(sid, 13), userMessageEvent(13, "当前问题四"));
+    } finally {
+      nodeFs.readFileSync = originalReadFileSync;
+    }
+    t.eq(logReadsDuringFourth, 0, "第四次事件不得再读取损坏日志");
     t.eq(st.rehydrateRetryCount, 3, "窗口内达到上限后不再重复整扫");
     t.eq(engine.graphs.get(sid).historyPending, 10, "限流期间仍保留待补标记");
     t.eq(
@@ -721,8 +789,10 @@ tests["R18 部分损坏日志保留待补标记、不重复回放，修复后补
     t.eq(g.historyPending, undefined, "完整解码后才清除待补标记");
     t.eq(st.rehydratePending, false, "运行时闸门关闭");
     t.eq(st.rehydrateRetryCount, undefined, "成功后清空重试预算");
-    const seq7EdgeAfter = Object.entries(g.edges ?? {}).find(([, edge]) => edge?.evidence?.start === 7);
-    t.eq(seq7EdgeAfter?.[0], seq7EdgeIdBefore, "补回 seq6 后 seq7 工具边仍复用原边 ID（不得重复建边或换 ID）");
+    const seq7EdgeIdsAfter = Object.entries(g.edges ?? {})
+      .filter(([, edge]) => edge?.evidence?.start === 7)
+      .map(([edgeId]) => edgeId);
+    t.eq(seq7EdgeIdsAfter, [seq7EdgeIdBefore], "补回 seq6 后 seq7 工具边 ID 列表只能包含原边 ID（不得重复建边或换 ID）");
     const seq6User = nodeList(g).find((n) => n.kind === "user" && n.seq === 6);
     t.ok(seq6User?.id !== undefined, "补回的 seq6 用户节点存在");
     t.eq(g.edges[seq7EdgeIdBefore]?.from, seq6User?.id, "补回 seq6 后 seq7 工具边 from 指向 seq6 用户节点");
@@ -892,7 +962,12 @@ tests["R22 日志索引缓存未命中时强制重扫：缓存建立后新落盘
     await ctx.emitRaw("session/event", a, userMessageEvent(2, "A 当前"));
     t.eq(nodeList(engine.graphs.get("cache-a")).filter((n) => n.kind === "user").map((n) => n.seq).join(","), "1,2", "A 建立索引缓存");
     // 索引缓存建立后才写 B 的日志（旧宿主没有 snapshotEvents）。
-    writeLog(home, "cache-b", [userMessageEvent(1, "B 历史")], { dirName: "session-cache-b" });
+    writeLog(home, "cache-b", [
+      userMessageEvent(1, "B 历史"),
+      { seq: 2, type: "system/message", data: {} },
+      { seq: 3, type: "system/message", data: {} },
+      { seq: 4, type: "system/message", data: {} },
+    ], { dirName: "session-cache-b" });
     const b = sessionStub("cache-b", 5);
     await ctx.emitRaw("session/event", b, userMessageEvent(5, "B 当前"));
     const gb = engine.graphs.get("cache-b");
@@ -1074,6 +1149,7 @@ tests["R24 部分回放重试的状态哈希绑定事件 seq：缺 seq3 修复�
       noopToolCall(5, "c2"),
       noopToolResult(6, "c2"),
       { seq: 7, type: "step/end", data: { turn: 2, step: 1 } },
+      { seq: 8, type: "turn/end", data: {} },
     ];
     const partial = full.filter((e) => e.seq !== 3);
     writePartialLogWithCorruptTail(home, sid, header, partial);
@@ -1113,6 +1189,9 @@ tests["R25 重试补回更早用户消息：复用已有工具边但更新 from�
       noopToolCall(3, "c1"),
       noopToolResult(4, "c1"),
       { seq: 5, type: "step/end", data: { turn: 1, step: 1 } },
+      { seq: 6, type: "system/message", data: {} },
+      { seq: 7, type: "system/message", data: {} },
+      { seq: 8, type: "turn/end", data: {} },
     ];
     const partial = full.filter((e) => e.seq !== 2);
     writePartialLogWithCorruptTail(home, sid, header, partial);
@@ -1304,6 +1383,66 @@ tests["R29 首个新事件是工具调用且历史缺失：重试补回历史后
     t.eq(st.lastNodeId, agent9.id, "当前游标从空推进到最新历史节点，后续同步骤调用不再丢失前驱");
     t.eq(g.historyPending, undefined, "补历史完成后清待补标记");
     clearFlushTimers(engine);
+  });
+};
+
+tests["R30 日志只覆盖前缀时保留待补；日志补齐后重试关闭待补"] = async (t) => {
+  await withHome("r30-prefix-log", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "prefix-log-boundary";
+    const root = nodePath.join(home, "chess-context");
+    writeLog(home, sid, oldEvents().slice(0, 8), { dirName: sid });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    await ctx.emitRaw("session/event", sessionStub(sid, 10), userMessageEvent(10, "当前问题"));
+    let g = engine.graphs.get(sid);
+    let st = engine.runtime.get(sid);
+    t.eq(g.historyPending, 10, "日志只到 seq7、无法证明覆盖 cutoff10 时必须保留待补");
+    t.eq(st.rehydratePending, true, "运行态保持待补");
+    t.eq(nodeList(g).filter((n) => n.kind === "user").map((n) => n.seq).includes(2), true, "前缀候选仍可先编入已有历史");
+    writeLog(home, sid, oldEvents(), { dirName: sid });
+    await ctx.emitRaw("session/event", sessionStub(sid, 11), userMessageEvent(11, "日志补齐后"));
+    g = engine.graphs.get(sid);
+    st = engine.runtime.get(sid);
+    t.eq(g.historyPending, undefined, "日志覆盖边界后重试成功关闭待补");
+    t.eq(st.rehydratePending, false, "运行态不再待补");
+    t.eq(nodeList(g).filter((n) => n.kind === "agent").some((n) => n.seq === 9), true, "完整日志补回末尾 step/end 节点");
+    clearFlushTimers(engine);
+  });
+};
+
+tests["R30 历史交接跨重启持久化：未结算历史调用与待收口边由新 Engine 继续结算"] = async (t) => {
+  await withHome("r30-handoff-restart", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "handoff-restart";
+    const root = nodePath.join(home, "chess-context");
+    writeLog(home, sid, oldEvents().slice(0, 8), { dirName: sid });
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    const session = sessionStub(sid, 9);
+    await ctx.emitRaw("session/event", session, userMessageEvent(8, "接管后新事件"));
+    const g1 = engine.graphs.get(sid);
+    const pendingEdgeId = engine.runtime.get(sid).pendingEdges.get("c2");
+    t.ok(pendingEdgeId !== undefined, "历史未结束调用 c2 已交给实时 keeper");
+    t.ok(Array.isArray(g1.historyHandoffs) && g1.historyHandoffs.some((h) => h.callId === "c2"), "未结算历史调用写入图交接并随全量基线持久化");
+    const flushed = engine.persist.flush({ id: sid, cwd: home }, g1, { full: true });
+    t.eq(flushed.ok, true, `交接基线落盘应成功：${JSON.stringify(flushed)}`);
+    clearFlushTimers(engine);
+
+    const ctx2 = makeCtx();
+    const engine2 = new Engine(ctx2, { graphDir: root, auto: false });
+    await ctx2.emitRaw("session/event", sessionStub(sid, 10), noopToolResult(9, "c2"));
+    let g2 = engine2.graphs.get(sid);
+    t.eq(g2.edges[pendingEdgeId]?.result, "success", "重启后仍能把结果结算到已保存的历史交接边");
+    t.eq(g2.edges[pendingEdgeId]?.evidence?.end, 9, "结果结束 seq 记录正确");
+    await ctx2.emitRaw("session/event", sessionStub(sid, 11), { type: "step/end", seq: 10, data: { turn: 1, step: 2 } });
+    g2 = engine2.graphs.get(sid);
+    const agent10 = nodeList(g2).find((n) => n.kind === "agent" && n.seq === 10);
+    t.ok(agent10 !== undefined, "重启后的 step/end 正常创建新状态节点");
+    t.eq(g2.edges[pendingEdgeId]?.result, "success", "后续实时 step/end 不得覆盖已成功结算的结果");
+    t.eq(g2.edges[pendingEdgeId]?.to, agent10?.id, "结果已结算的交接边由后续 step/end 正常绑定终点");
+    t.eq(Array.isArray(g2.historyHandoffs) ? g2.historyHandoffs.length : 0, 0, "step/end 收口后清理历史交接记录");
+    clearFlushTimers(engine2);
   });
 };
 

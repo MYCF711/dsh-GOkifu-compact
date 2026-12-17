@@ -945,6 +945,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const tmp = `${p.graphFile}.tmp`;
       port.writeFileSync(tmp, text, "utf8");
       step("graphTmp");
+      // 先写“基线已修复待清理”标记再 rename：若在 rename 后、写标记前崩溃，盘上会是
+      // 新基线 + 旧版 {version:1} 标记，加载无法证明新基线完整而永久停在隔离态。
+      // 预写带新基线哈希的标记后：rename 前崩溃 -> 哈希不匹配仍保持保护；rename 后崩溃 -> 哈希匹配即可恢复清理。
+      if (pendingHistoryMarkerClear.has(graph)) {
+        const pendingMarker = JSON.stringify({ version: 1, pendingCleanup: true, baseHash: base16(text) });
+        try {
+          port.writeFileSync(p.historyIncompleteFile, pendingMarker, "utf8");
+        } catch (error) {
+          throw new Error(`历史不完整清理待办写入失败（未替换基线）：${String(error?.message ?? error)}`);
+        }
+      }
       port.renameSync(tmp, p.graphFile); // 提交点
       baselineReplaced = true;
       baseHash.set(key, base16(text));
@@ -955,15 +966,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // 历史不完整标记只能在包含完整历史的修复基线已经替换成功后才删除并解除清理保护；
       // 删除失败时保留标记/保护，下一次 flush 继续全量重写后重试。
       if (pendingHistoryMarkerClear.has(graph)) {
-        // 基线已提交：先把标记改写成带当前基线哈希的清理待办，再尝试删除。删除失败时即使
-        // 进程立即退出/冷回收，下一次 load 也能确认基线完整并持久重试清理，而不是永久卡在保护态。
-        const pendingMarker = JSON.stringify({ version: 1, pendingCleanup: true, baseHash: base16(text) });
-        let markerPersistError = null;
-        try {
-          port.writeFileSync(p.historyIncompleteFile, pendingMarker, "utf8");
-        } catch (error) {
-          markerPersistError = String(error?.message ?? error);
-        }
+        // 基线已提交且清理待办标记已在 rename 前写入当前基线哈希；这里只尝试删除。
+        // 删除失败时保留 pendingCleanup 标记/保护，下一次 flush/load 继续确认基线并重试清理。
         try {
           port.rmSync(p.historyIncompleteFile, { force: true });
           pendingHistoryMarkerClear.delete(graph);
@@ -972,9 +976,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         } catch (error) {
           needsFullRewrite.add(graph);
           keepFullRewrite = true;
-          markerClearError = markerPersistError === null
-            ? String(error?.message ?? error)
-            : `${String(error?.message ?? error)}；清理待办写入失败：${markerPersistError}`;
+          markerClearError = String(error?.message ?? error);
           warn(`chess-context: 历史不完整标记删除失败，继续保留清理待办并稍后重试：${markerClearError}`);
         }
       }

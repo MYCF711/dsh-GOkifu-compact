@@ -22,7 +22,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryBoundary } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryPending, normalizeHistoryBoundary, normalizeHistoryHandoffs } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
@@ -778,6 +778,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   #graphPath(session) {
     return sessionPaths(this.persist.root, session.id).graphFile;
   }
+  /** 图是否真的完整可信（delta 可读、无截断/待补历史、运行态无待补），不只看会话级标记。 */
+  #isGraphComplete(id, graph) {
+    if (!graph || typeof graph !== "object") return false;
+    try {
+      if (this.persist?.isDeltaUnreadable?.(id, graph) === true) return false;
+      if (this.persist?.isIncompleteGraph?.(graph) === true) return false;
+    } catch {
+      return false;
+    }
+    if (normalizeHistoryPending(graph.historyPending) !== null) return false;
+    if (normalizeHistoryBoundary(graph.historyBoundary) !== null) return false;
+    if (Array.isArray(graph.historyOrphans) && graph.historyOrphans.length > 0) return false;
+    const st = this.runtime?.get?.(id);
+    if (st && (st.rehydratePending === true || st.rehydrated === false)) return false;
+    return true;
+  }
+
   #graph(session) {
     const key = session.id;
     let g = this.graphs.get(key);
@@ -787,7 +804,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const retried = this.persist.retryDeltaRecovery?.({ id: key }, g);
         if (retried?.ok === true) {
           this.#applyIdRemap(key, retried.idRemap);
-          this.brokenDeltas.delete(key);
+          if (this.#isGraphComplete(key, g)) this.brokenDeltas.delete(key);
           // Round19：记录本图刚从不可读 delta 恢复，紧随其后的补历史优先使用本地日志而非宿主快照。
           if (!(this._deltaRecoveredGraphs instanceof WeakSet)) this._deltaRecoveredGraphs = new WeakSet();
           this._deltaRecoveredGraphs.add(g);
@@ -1211,6 +1228,45 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         // 否则下一事件是 tool/result 时实时 pendingEdges 不认识它，只会在已清待补后静默漏结算。
         if (!(st.pendingEdges instanceof Map)) st.pendingEdges = new Map();
         if (!(st.callInfo instanceof Map)) st.callInfo = new Map();
+        const replayPendingCallIds = new Set();
+        const replayPendingEdgeIds = new Set();
+        for (const [callId, edgeId] of replayState.pendingEdges ?? []) {
+          replayPendingCallIds.add(callId);
+          replayPendingEdgeIds.add(edgeId);
+        }
+        // 截止点前已经结束的历史调用只存在于回放态；实时态若在历史缺失期间记过旧引用，必须清掉，
+        // 否则实时 pending/stepEdges 会把后续结果错结算到已结束边或把已收口边带进下一步。
+        // 截止点之后的实时调用（边的 evidence.start >= cutoff）必须保留，不能当成历史旧引用删除。
+        const isLiveCall = (callId) => {
+          const edgeId = st.pendingEdges.get(callId);
+          const start = Number(g.edges?.[edgeId]?.evidence?.start);
+          return Number.isFinite(start) && start >= cutoff;
+        };
+        for (const callId of [...st.pendingEdges.keys()]) {
+          if (!replayPendingCallIds.has(callId) && !isLiveCall(callId)) st.pendingEdges.delete(callId);
+        }
+        if (st.callInfo instanceof Map) {
+          for (const callId of [...st.callInfo.keys()]) {
+            if (!st.pendingEdges.has(callId)) st.callInfo.delete(callId);
+          }
+        }
+        if (st.toolNameByCall instanceof Map) {
+          for (const callId of [...st.toolNameByCall.keys()]) {
+            if (!st.pendingEdges.has(callId)) st.toolNameByCall.delete(callId);
+          }
+        }
+        if (Array.isArray(st.stepEdges)) {
+          const liveStepEdgesKept = [];
+          for (const edgeId of st.stepEdges) {
+            if (replayPendingEdgeIds.has(edgeId)) { liveStepEdgesKept.push(edgeId); continue; }
+            const edge = g.edges?.[edgeId];
+            if (!edge) continue;
+            const startSeq = Number(edge.evidence?.start);
+            if (Number.isFinite(startSeq) && startSeq >= cutoff) liveStepEdgesKept.push(edgeId);
+            else if (edge.to === null || edge.to === undefined) liveStepEdgesKept.push(edgeId);
+          }
+          st.stepEdges = liveStepEdgesKept;
+        }
         const handoffEdges = [];
         for (const [callId, edgeId] of replayState.pendingEdges ?? []) {
           if (g.edges?.[edgeId] === undefined) continue;
@@ -1289,6 +1345,40 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           }
           if (latestUser) st.lastUserNodeId = latestUser.id;
         }
+      }
+      // 持久化交接给实时 keeper 的未结算历史调用/待收口边（跨重启恢复）：只留最小字段，
+      // 结果结算/step 绑定后由 keeper 逐步清掉，图里为空时不落盘。
+      const handoffEntries = [];
+      const handoffSeenEdges = new Set();
+      const stPending = st.pendingEdges instanceof Map ? st.pendingEdges : new Map();
+      for (const [callId, edgeId] of stPending) {
+        const edge = g.edges?.[edgeId];
+        if (!edge) continue;
+        const item = { edgeId, callId };
+        const callInfo = st.callInfo instanceof Map ? st.callInfo.get(callId) : undefined;
+        const toolName = (st.toolNameByCall instanceof Map ? st.toolNameByCall.get(callId) : undefined) ?? callInfo?.name;
+        if (typeof toolName === "string" && toolName !== "") item.name = toolName;
+        if (callInfo && callInfo.args !== undefined) item.args = callInfo.args;
+        handoffEntries.push(item);
+        handoffSeenEdges.add(edgeId);
+      }
+      for (const edgeId of Array.isArray(st.stepEdges) ? st.stepEdges : []) {
+        if (handoffSeenEdges.has(edgeId)) continue;
+        const edge = g.edges?.[edgeId];
+        if (!edge) continue;
+        if (edge.to === null || edge.to === undefined) {
+          handoffEntries.push({ edgeId });
+          handoffSeenEdges.add(edgeId);
+        }
+      }
+      const previousHandoffs = Array.isArray(g.historyHandoffs) ? g.historyHandoffs : [];
+      const nextHandoffs = normalizeHistoryHandoffs(handoffEntries);
+      if (nextHandoffs.length > 0) {
+        if (JSON.stringify(previousHandoffs) !== JSON.stringify(nextHandoffs)) changed += 1;
+        g.historyHandoffs = nextHandoffs;
+      } else if (Object.prototype.hasOwnProperty.call(g, "historyHandoffs") && previousHandoffs.length > 0) {
+        g.historyHandoffs = [];
+        changed += 1;
       }
     } finally {
       if (preserveCursor) {
@@ -1402,8 +1492,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const retried = this.persist.retryDeltaRecovery?.({ id: session.id }, g);
         if (retried?.ok === true) {
           this.#applyIdRemap(session.id, retried.idRemap);
-          this.brokenDeltas.delete(session.id);
-          deltaRecovered = true;
+          if (this.#isGraphComplete(session.id, g)) {
+            this.brokenDeltas.delete(session.id);
+            deltaRecovered = true;
+          }
         } else {
           st.rehydrated = false;
           st.rehydratePending = true;
@@ -1521,6 +1613,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       let snapshotApiFailed = false;
       let logHeaderState = "none";
       let logWrongIdentity = false;
+      let chosenCoversBoundary = true;
       const hasSnapshotApi = typeof session?.snapshotEvents === "function";
       // Round19：delta 恢复成功后的补历史优先用本地日志（恢复后的图已来自本地持久化），
       // 本地日志不可用时再退回宿主快照；正常接管仍保持“宿主快照优先于本地日志”。
@@ -1555,6 +1648,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         let allWrongIdentity = false;
         let headerOnlyFallback = null;
         let partialCorrupt = null;
+        let prefixFallback = null;
         let hadUnusableCandidate = false;
         for (const candidate of candidates) {
           let buffer = null;
@@ -1566,6 +1660,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           }
           let headerState = "none";
           let eventCount = 0;
+          let maxSeqSeen = Number.NEGATIVE_INFINITY;
+          let reachedCutoff = false;
           if (buffer !== null) {
             // 第一遍只验证候选并计数，不保留任何已解析事件对象（大日志不会在内存里堆整份事件）。
             stats = streamSessionEventsFromBuffer(buffer, (event) => {
@@ -1584,8 +1680,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
                 return false;
               }
               // O3：到达 cutoff 即停止解析/解压后续帧，避免截止点之后的坏行把 historyPending 永久卡住。
-              if (seqValue >= cutoff) return false;
+              if (seqValue >= cutoff) {
+                reachedCutoff = true;
+                return false;
+              }
               eventCount += 1;
+              if (seqValue > maxSeqSeen) maxSeqSeen = seqValue;
             });
           }
           if (stats.unsupported === true) {
@@ -1618,12 +1718,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
               continue;
             }
             if (eventCount > 0) {
-              chosenLog = candidate;
-              chosenBuffer = buffer;
-              expectedEventCount = eventCount;
-              logStream = stats;
+              // 选定非空日志前先确认覆盖回放边界：到达 cutoff，或已出现 cutoff-1（历史事件序号连续）。
+              // 无法证明时继续找后续候选；只有全部候选都只是前缀才选首个前缀并保留待补状态。
+              const coversBoundary = reachedCutoff || (Number.isFinite(maxSeqSeen) && Number.isFinite(cutoff) && maxSeqSeen >= cutoff - 1);
+              if (coversBoundary) {
+                chosenLog = candidate;
+                chosenBuffer = buffer;
+                expectedEventCount = eventCount;
+                logStream = stats;
+                lastHeaderState = headerState;
+                break;
+              }
+              if (prefixFallback === null) {
+                prefixFallback = { candidate, buffer, eventCount, stats, headerState };
+              }
               lastHeaderState = headerState;
-              break;
+              logStream = stats;
+              continue;
             }
             // 只有匹配文件头、没有截止点前可折事件的干净日志：先记录为兜底，继续尝试其它候选；
             // 只有确认不存在其它不可用候选时，才用它确认“截止点前历史为空”。
@@ -1641,7 +1752,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           allWrongIdentity = allWrongIdentity || headerState === "mismatch" || headerState === "missing" ||
             (headerState === "none" && (Number(stats.bytes) || 0) > 0) || stats.foreignSessionHeader === true;
         }
-        if (chosenLog === null && partialCorrupt !== null) {
+        if (chosenLog === null && prefixFallback !== null) {
+          chosenLog = prefixFallback.candidate;
+          chosenBuffer = prefixFallback.buffer;
+          expectedEventCount = prefixFallback.eventCount;
+          logStream = prefixFallback.stats;
+          lastHeaderState = prefixFallback.headerState;
+          chosenCoversBoundary = false;
+        } else if (chosenLog === null && partialCorrupt !== null) {
           chosenLog = partialCorrupt.candidate;
           chosenBuffer = partialCorrupt.buffer;
           expectedEventCount = partialCorrupt.eventCount;
@@ -1779,8 +1897,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         }
         return empty;
       }
-      if (logCorrupt) {
-        // 有损坏帧/坏行被跳过：已解出的事件先编入棋谱，但历史并不完整，不能关闭补历史闸门。
+      if (logCorrupt || !chosenCoversBoundary) {
+        // 有损坏帧/坏行被跳过，或日志只能证明是前缀：已解出的事件先编入棋谱，但历史并不完整，不能关闭补历史闸门。
         noteLogRetry();
         st.rehydrated = false;
         st.rehydratePending = true;
@@ -1820,6 +1938,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (logCorrupt) {
           this.ctx.logger?.info?.(
             `chess-context: 接管旧会话的历史日志部分损坏（跳过 ${Number(logStream?.badFrames) || 0} 帧 / ${Number(logStream?.badLines) || 0} 行），已回放 ${replayed} 条事件（seq < ${cutoff}）并保留待补标记，日志修复后会重试`,
+          );
+        } else if (!chosenCoversBoundary) {
+          this.ctx.logger?.warn?.(
+            `chess-context: 本地会话日志仅覆盖历史前缀，已回放 ${replayed} 条事件（seq < ${cutoff}）但继续保留待补标记，等待完整日志`,
           );
         } else {
           const sourceLabel = source === "session.snapshotEvents" ? "宿主 session.snapshotEvents" : "本地会话日志";
@@ -1870,6 +1992,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       for (const p of edgeTouchedPaths(edge)) st.touched.push(p);
     }
     st.world.restore(st.touched);
+    // 重启后恢复上次回放交接的未结算调用 / 待 step/end 收口边。
+    if (Array.isArray(g.historyHandoffs) && g.historyHandoffs.length > 0) {
+      const stepEdges = [];
+      for (const entry of g.historyHandoffs) {
+        if (!entry || typeof entry.edgeId !== "string") continue;
+        const edge = g.edges?.[entry.edgeId];
+        if (!edge) continue;
+        const settled = edge.result === "success" || edge.result === "failure" ||
+          (edge.result === "unverified" && edge.verify?.kind !== undefined && edge.verify.kind !== "no-result");
+        if (typeof entry.callId === "string" && entry.callId !== "" && !settled) {
+          st.pendingEdges.set(entry.callId, entry.edgeId);
+          if (!(st.callInfo instanceof Map)) st.callInfo = new Map();
+          st.callInfo.set(entry.callId, { name: entry.name, args: entry.args });
+          if (typeof entry.name === "string" && entry.name !== "") {
+            if (!(st.toolNameByCall instanceof Map)) st.toolNameByCall = new Map();
+            st.toolNameByCall.set(entry.callId, entry.name);
+          }
+        }
+        if ((edge.to === null || edge.to === undefined) && !stepEdges.includes(entry.edgeId)) stepEdges.push(entry.edgeId);
+      }
+      if (stepEdges.length > 0) st.stepEdges = stepEdges;
+    }
     // 把世界状态的读写能力注入 state（防御式：世界状态可能尚未构造）
     // ★ P0 修复（2026-10-28，实机 187 次 compression 失败）：world.hash() 返回
     //   { hash, mode, files } 对象，节点字段只允许字符串。旧版直接返回对象 ⇒
@@ -1950,7 +2094,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       else this.fullFlushPending.add(id);
     }
     if (result?.idRemap) this.#applyIdRemap(id, result.idRemap);
-    if (result?.ok === true && result?.wroteBaseline === true) this.brokenDeltas.delete(id);
+    if (result?.ok === true && result?.wroteBaseline === true && this.#isGraphComplete(id, g)) this.brokenDeltas.delete(id);
     // ★ C656：回收闸门要判「这张图到底落稳了没有」—— 只信 persist 的返回值，不信"我调过 flush"。
     this.#noteFlush(id, result, { full: mustFull });
     if (!result.ok) {
@@ -2605,7 +2749,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     try {
       if (!session || typeof session.id !== "string") return;
       const dir = sessionPaths(this.persist.root, session.id).dir;
-      const write = writeUserRoute(dir, this.#graph(session), {
+      const graph = this.#graph(session);
+      // 实际图对象不完整（delta 残缺 / 历史待补 / 截断）时不写归档棋路，只有完整恢复后才允许。
+      if (!this.#isGraphComplete(session.id, graph)) return;
+      const write = writeUserRoute(dir, graph, {
         sessionId: session.id,
         // ★ C670/D-1：图是**重建**出来的（读不出/版本不符）时，只要已有容器就不许覆盖 ——
         //   否则新图攒到相同条数就会把整段真棋路盖掉。新会话（无容器）不受影响。
@@ -4006,7 +4153,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             const retried = this.persist.retryDeltaRecovery?.({ id }, graph);
             if (retried?.ok !== true) continue;
             this.#applyIdRemap(id, retried.idRemap);
-            this.brokenDeltas.delete(id);
+            if (this.#isGraphComplete(id, graph)) this.brokenDeltas.delete(id);
           }
           if (this.persist.isIncompleteGraph?.(graph) === true) continue;
         } else {
@@ -4375,14 +4522,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         }
         // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
         // 直接收工，错过另一个真正含该区间消息的候选。
-        const candidateFromSeq = (debt.gap !== undefined && debt.gap !== null) || (Array.isArray(graph.foldMarks) ? graph.foldMarks.length : 0) === 0
-          ? rangeStart
-          : null;
         const provisional = collectMessages(attemptEvents, {
           maxChars: Number(this.chess.offlineMaxChars) || 60_000,
-          fromSeq: candidateFromSeq,
+          fromSeq: rangeStart,
+          toSeq: rangeEnd,
         }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
-        // 必须真的有至少一条可折消息落在本次欠账区间内；只用 min/max 包络会被区间外两条消息误判为有输入。
+        // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
         const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
         if (!providesInput) {
           sawHeaderOnly = true;
@@ -4392,9 +4537,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
         // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
         // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
-        const candidateSeqs = foldableEvents.map((event) => Number(event.seq)).filter((seq) => Number.isFinite(seq));
-        const candidateMinSeq = candidateSeqs.length > 0 ? Math.min(...candidateSeqs) : Number.POSITIVE_INFINITY;
-        const candidateMaxSeq = candidateSeqs.length > 0 ? Math.max(...candidateSeqs) : Number.NEGATIVE_INFINITY;
+        let candidateMinSeq = Number.POSITIVE_INFINITY;
+        let candidateMaxSeq = Number.NEGATIVE_INFINITY;
+        for (const event of foldableEvents) {
+          const seq = Number(event?.seq);
+          if (!Number.isFinite(seq)) continue;
+          if (seq < candidateMinSeq) candidateMinSeq = seq;
+          if (seq > candidateMaxSeq) candidateMaxSeq = seq;
+        }
         const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
         if (coversRange) {
           // 找到完整且含可折事件的候选：绑定并停止搜索。

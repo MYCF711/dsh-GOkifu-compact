@@ -429,11 +429,17 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
   t.includes(clientSrc, "applyPendingCommands(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\", saved.home)", "提示命令必须带本次保存的 profile/home 并分 shell 生成");
   const sep = String.fromCharCode(92); // 源码不写反斜杠路径字面量，避免隐私路径扫描误报
   const winHome = `C:${sep}Users${sep}A B${sep}.dsh`;
-  const cmds = T.applyPendingCommands("desktop", winHome);
-  t.includes(cmds.posix, "--profile desktop", "合法 profile 名不加引号");
+  const cmds = T.applyPendingCommands("web", winHome);
+  t.includes(cmds.posix, "--profile web", "POSIX 使用非默认 profile web");
+  t.includes(cmds.posix, "profiles", "POSIX 命令直接执行已安装 CLI");
   t.includes(cmds.posix, `--home '${winHome}'`, "POSIX 下带空格 home 作为单个参数");
-  t.includes(cmds.windows, "--profile desktop", "Windows 下合法 profile 名不加单引号");
+  t.includes(cmds.windows, "--profile web", "Windows CMD 也指向非默认 profile web");
   t.includes(cmds.windows, `--home "${winHome}"`, "CMD 双引号保持带空格 home 为单个参数");
+  t.includes(cmds.powershell, "--profile web", "Windows PowerShell 也指向非默认 profile web");
+  t.includes(cmds.powershell, `--home '${winHome}'`, "PowerShell 带空格 home 作为单个参数");
+  t.eq(cmds.posix.includes("--profile desktop"), false, "非默认 profile 不得误用 desktop");
+  t.eq(cmds.windows.includes("--profile desktop"), false, "CMD 不得误用 desktop");
+  t.eq(cmds.powershell.includes("--profile desktop"), false, "PowerShell 不得误用 desktop");
   const dollarHome = `C:${sep}Users${sep}$work${sep}.dsh`;
   const dollarCmds = T.applyPendingCommands("desktop", dollarHome);
   t.includes(dollarCmds.powershell, `--home '${dollarHome}'`, "PowerShell 使用单引号字面量，避免 $work 被展开");
@@ -447,8 +453,9 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
 
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-apply-profile-"));
   try {
-    const pendingText = "- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n";
-    const seedProfile = (profile) => {
+    const webPendingText = "# web pending 逐字保留\n- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n    profileMarker: web\n";
+    const desktopPendingText = "- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n    profileMarker: desktop\n";
+    const seedProfile = (profile, pendingText) => {
       const profileDir = nodePath.join(root, "profiles", profile);
       const bundleDir = nodePath.join(profileDir, "node_modules", "dsh-fixture-bundle");
       nodeFs.mkdirSync(bundleDir, { recursive: true });
@@ -462,20 +469,21 @@ tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset
       nodeFs.writeFileSync(`${live}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: sha(liveText), pendingSha256: sha(pendingText) }), "utf8");
       return live;
     };
-    const webLive = seedProfile("web");
-    const desktopLive = seedProfile("desktop");
+    const webLive = seedProfile("web", webPendingText);
+    const desktopLive = seedProfile("desktop", desktopPendingText);
 
     const webRun = spawnSync(process.execPath, [script, "--write", "--home", root, "--profile", "web"], { encoding: "utf8" });
     t.eq(webRun.status, 0, webRun.stderr || webRun.stdout);
-    t.includes(nodeFs.readFileSync(webLive, "utf8"), "gokifu-compact", "web 的 pending 已应用到 web 实时文件");
+    t.eq(nodeFs.readFileSync(webLive, "utf8"), webPendingText, "web 实时文件必须与对应 pendingText 逐字一致");
     t.eq(nodeFs.existsSync(`${webLive}.pending`), false, "web pending 已清理");
     t.eq(nodeFs.readFileSync(desktopLive, "utf8"), "- id: live-placeholder\n", "未指定 profile 时不得动 desktop");
     t.eq(nodeFs.existsSync(`${desktopLive}.pending`), true, "desktop pending 保持待应用");
 
     const defaultRun = spawnSync(process.execPath, [script, "--write", "--home", root], { encoding: "utf8" });
     t.eq(defaultRun.status, 0, defaultRun.stderr || defaultRun.stdout);
-    t.includes(nodeFs.readFileSync(desktopLive, "utf8"), "gokifu-compact", "缺省 profile 仍为 desktop");
+    t.eq(nodeFs.readFileSync(desktopLive, "utf8"), desktopPendingText, "desktop 实时文件必须与对应 pendingText 逐字一致");
     t.eq(nodeFs.existsSync(`${desktopLive}.pending`), false, "desktop pending 已清理");
+    t.eq(nodeFs.readFileSync(webLive, "utf8"), webPendingText, "第二次应用不得改动 web 已应用的实时文件");
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

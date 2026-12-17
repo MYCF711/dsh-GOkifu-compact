@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C735 | CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固 |
 | C734 | CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验 |
 | C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
 | C732 | CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布 |
@@ -663,6 +664,16 @@
 
 ## 未发布
 
+### C735 · CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固
+
+逐项处理 fork PR #2 第二十轮全量审查（review `6382875970`，commit `1164388`；2 Architecture minor + 多组行内 findings），并新增 `test/coderabbit-r20-fixes.test.mjs` 6 条与 `session-rehydrate` 2 条回归：
+
+- **引擎/恢复**：清 `brokenDeltas` 与归档棋路写入统一检查实际图对象是否完整（delta 不可读/图不完整/历史待补/边界/孤儿/运行态待补），历史不完整时跳过写入；历史回放交接后清理截止点前已结束历史调用在实时 pending/callInfo/toolNameByCall/stepEdges 中的旧引用，同时保留 cutoff 后实时调用与未结束历史调用；未结束历史调用/待收口边持久化为图字段 `historyHandoffs`，重启 #runtimeFor 恢复并由 keeper 结算/step 绑定逐步清理（delta 空数组可清除）；日志候选先验证覆盖回放边界（到达 cutoff 或含 cutoff-1），仅前缀候选保留待补；候选检查与离线摘要输入共用 `collectMessages` 的 `fromSeq/toSeq` 区间限定（区间内无消息的退化旧账缺口保留向前补折并如实记账），候选序号边界改为逐项循环。
+- **持久化**：修复基线提交前先写带新基线哈希的 `pendingCleanup` 标记再 rename，标记写失败中止提交，rename 前/后崩溃均可按基线哈希匹配恢复清理。
+- **YAML/preset/脚本/UI**：引擎 name 迁移改为逐成员只替换值本体，保留锚点/tag/注释/引号跨行，无法确认边界返回错误不写实时；全部 compaction-basic 块逐个替换；`formatScalar` 对 C1 控制区（含 U+0080）统一转义；带节点属性的 `config: &a` 识别为直接字段并继续扫描其子级，flow 引号键紧贴冒号的别名可检出；`install` 按文件内所有成员处理迁移/改名/替换且统一备份一次；`apply-pending-preset` 保留 `--home` 原始路径空白并在清理已应用暂存前校验共享目标冲突；`doctor` 读取声明补丁失败归入检查未完成、独占一行 `-` 的 insert 子项可提取；`user-patch` 保留 keep 块标量尾部空白、锁 verified 空/损坏标记不回收且写后复核 token；UI 保持活动 bundle 声明顺序（`allActivePatches` 供配置来源解析）、列表解析拒绝嵌套集合、发布/回滚保留文件权限，暂存恢复确认绑定文件版本令牌。
+- **文档/测试**：同步发布说明/README/配置总表/schema 中的已安装 CLI 用法、历史回放来源表述与 CHANGELOG 0.2.0-rc.2 离线补折 fail-closed 政策；更新稀疏日志夹具尾部、small-window 窗口内消息计数、R18 暂存版本令牌、transport 夹具 `DSH_PROFILE=desktop` 固化与 user-patch 碰撞写入夹具。
+- **测试**：全量 **2771 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）；九门禁复查。
+
 ### C734 · CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验
 
 逐项处理 fork PR #2 第十九轮全量审查（review `6382187735`，commit `d8b49c1`；1 Architecture context + 多组 Major/Minor/Nitpick），并新增 `test/coderabbit-r19-fixes.test.mjs` 回归：
@@ -708,7 +719,7 @@
 逐项闭环 fork PR #2 第十五轮审查（review `6377588502`，commit `87f37ab`；23 Major / 16 Minor / 3 Nitpick + Security 附加意见），并补强测试与文档：
 
 - **引擎/证据**：`#maybeRehydrateHistory` 交接 `stepEdges` 且已结算边不回 `pendingEdges`；离线提交后各拒绝分支清 `coveredStart/coveredEnd` 防失败推进覆盖区间；候选日志先按欠账区间与起点输入验证；新折痕改按 JSON 键多重集差检测并查重叠；扫描不完整时不把空日志确认成空历史；`ensureOfflineSummaryPreset` 隔离 `agentPresets` getter 异常；孤儿证据保留并恢复合法 `valueFacts`（keeper 输出/恢复脱敏摘要与六字段值事实）；`offline-fold` 读取默认模型跳过块标量正文。
-- **安全 fail-closed**：离线补折 preset 注册后**必须**通过 `inspectCompositions()` 确认仅挂载 `offline-guard`（无接口/校验失败/重复注册不可证均拒绝派发），宿主 0.2/0.3 契约均提供该接口，测试夹具同步实现。
+- **安全 fail-closed**：离线补折 preset 注册后**必须**通过 `inspectCompositions()` 确认仅挂载 `offline-guard`（无接口/校验失败/重复注册不可证均拒绝派发），宿主 0.2.2-rc.2/0.3 契约提供该接口；0.2.0-rc.2 缺少 `inspectCompositions()` 时离线补折 fail-closed 拒绝派发（核心压缩不受影响，不绕过工具校验回退），测试夹具同步实现。
 - **preset/YAML/UI/CLI**：`foreign-presets` 保留带点号 YAML anchor 名、按每个原生块后续同 ID 部分更新计算最终 disabled/config 并合并直写字段；`parseEngineBlock` 只认直接 `config:` 层并把未加引号 flow 列表归一为逗号字符串（引号字面量保留）；`user-patch` 先算保留自愈行再过滤外来请求冲突 ID 并报告拒绝；`yaml-block-scalar` 支持同列序列与属性行父键边界；UI 用 `statSync dev:ino` 检测硬链接/目录别名物理目标、支持跨行 flow `config` 并校验闭合、空字符串显式配置；`apply-pending-preset` 校验 profile 名、扫描不完整非零退出、两阶段批内目标独立性检查与冲突计数非零退出；client 暂存命令对 profile/home 做 shell 引用；`session-scan` 输出 unsupported/complete/error 并失败退出；`sync-doc-numbers` 接受「未记录」锚点。
 - **持久化/日志**：`zstd-log` 仅接受首条匹配 session 头并拒绝额外 session 头，校验 zstd Block_Size/RLE 防坏块吞帧；`kifu-model` 严格校验 `historyOrphans.seq/verify/kind/summary` 并清洗 `valueFacts`；`kifu-persist` 以 WeakSet 区分需全量重写与历史截断图、隔离重放/解码坏 delta、恢复合并收集 retired/retargeted ID 参与碰撞重映射并校验边端点、`foldCount` 按首次加载快照增量合并。
 - **文档与测试**：README 卸载/回滚补共享 `DSH_HOME` 前置条件与清理后空 patch 写 `[]` 或删文件；发布说明修正快照优先顺序与第三方插件停机升级需两次启动；`test/verify-install.mjs` 的 `clauseIsEmpty` 检验区间实际最小可行版本；收紧 backfill-idle/e2e/button、engine-harness（无头参数与落盘、缺日志不占名额）、session-log-layout、foreign-presets、r14/r3、ws-install 与 UI 断言并全部回收临时目录。

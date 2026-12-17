@@ -439,7 +439,15 @@ tests["H-19 claim 初始化写失败清理自身且不删已有 claim；open EEX
           collisionOpenArgs = args;
           try {
             // 模拟恰好同时落盘的另一个创建者：在本次独占打开前让目标文件出现，真实触发 EEXIST。
-            if (!nodeFs.existsSync(file)) originalWrite.call(nodeFs, file, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
+            // 通过保存的 originalOpen 拿到文件描述符并用 originalWrite 写入，最后在 finally 关闭。
+            if (!nodeFs.existsSync(file)) {
+              const seedFd = originalOpen.call(nodeFs, file, "wx", 0o600);
+              try {
+                originalWrite.call(nodeFs, seedFd, `${process.pid}:${fixedTs}:${nonce}`, "utf8");
+              } finally {
+                try { nodeFs.closeSync(seedFd); } catch {}
+              }
+            }
             collisionRealOpen = originalOpen.call(this, file, ...args);
             return collisionRealOpen;
           } catch (error) {

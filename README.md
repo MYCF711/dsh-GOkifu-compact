@@ -228,7 +228,7 @@ dsh plugin --profile <profile> add <本仓库路径>
   `compaction-basic` 的第三方 preset；或写 id 列表（`preset-ops-ptc,preset-hub`，可省略 `preset-` 前缀）。
   覆盖会写进 `$DSH_HOME/cordis.patch.yml`（宿主最后应用的一层，写本包内会被后应用的 `dsh-ops` 盖掉）。**生效方式**：
   面板保存**只写 `.pending`**（不直接改实时 preset，引擎也不会读取未应用的 `.pending`）；需停机后运行
-  `npx dsh-gokifu-compact apply-pending-preset --write --profile <profile> --home <面板使用的 home>` 应用，再启动并正常退出一次，让退出钩子按实时 preset
+  `node <DSH_HOME>/profiles/<profile>/node_modules/dsh-gokifu-compact/scripts/cli.mjs apply-pending-preset --write --profile <profile> --home <面板使用的 home>` 应用，再启动并正常退出一次，让退出钩子按实时 preset
   写入/重算机器级覆盖，随后再次启动验证。关闭 `foreignPresets` 时，这次启动并正常退出用于撤销旧机器级覆盖；停机时直接改
   实时 preset 文件无需 apply-pending，但同样要启动并正常退出一次重算覆盖后再启动验证。关掉（改回空串）会把写下的行清干净。
   改写是文本级的：只换 `compaction` 的 `id` 与紧邻的 `name` 两行，`!!js` 表达式与其余字节一律原样。
@@ -253,7 +253,7 @@ npm run gate                             # 9 判分门 + 5 条参考门（发版
 
 | 质量基线 | 值 |
 |---|---|
-| 全量测试 | `node test/run.mjs` → **2763 passed / 25 skipped / 6 failed（2026-12-16 UTC 实测；以当次输出为准）**（时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
+| 全量测试 | `node test/run.mjs` → **2771 passed / 25 skipped / 6 failed（2026-12-17 UTC 实测；以当次输出为准）**（时刻见 `test/counts-baseline.json` 的 `passedAt`；**必须串行**，否则会出现四种不同的计数） |
 | 越界审计 | **0 条**（扫 26 个 `src/**/*.mjs` · **6 条规则** · 豁免 1 条） |
 | 文档索引 | **148 个文件 · 未索引 0** |
 | 文档数字同步 | **9 份文档 / 20 处锚点**全一致 |
@@ -314,7 +314,7 @@ node scripts/pack-check.mjs              # 打包内容可从任意 commit 复�
 | 归档了会话，但 `foldMarks` 是 0、日志里只有 `compaction/start` 没有 `end` | GUI 归档**根本不发** `session/disposed` —— 收尾折叠原来挂在这个信号上，等于从来没被触发 | 已修（C216）：改挂 workspace 域的 durable 写入 `domain/changed`，并给 `doctor` 补上观测 |
 | 手动 `/compact` 抛 `Receiver must be an instance of class ChessCompactionEngine` | 插件装在**两份**（profile 里新旧各一），`this` 拿到的是另一份的类实例 | 卸掉重复的那份重装一次（幂等，会补全所有文件），然后重载 |
 | 装完别的插件后**设置页 / 「上下文压缩」页面不见了** | bundle patch 的 `insert` **id 撞车**：宿主按 id 建索引，后写的替换先写的 | `doctor` 的「insert id 唯一性」在撞到本插件 `gokifu-ui` 时直接报 **error**；两个插件抢同一个 preset 则由「preset 覆盖唯一性」报 warn |
-| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**默认只登记不覆盖**，要接管就配 `foreignPresets`（`all` 或 id 列表）。面板保存只写 `.pending`：停机后运行 `npx dsh-gokifu-compact apply-pending-preset --write --profile <profile> --home <面板使用的 home>`，再启动并正常退出一次重算机器级覆盖，之后再次启动验证（关闭该项时该次退出会撤销旧覆盖） |
+| 某个模式好像没走棋谱压缩 | 第三方插件自带的 preset 在自己的 bundle patch 里重新声明了 `compaction-basic` | `doctor` 的「第三方 preset 的压缩后端」会点名是哪个 preset；本插件**默认只登记不覆盖**，要接管就配 `foreignPresets`（`all` 或 id 列表）。面板保存只写 `.pending`：停机后运行 `node <DSH_HOME>/profiles/<profile>/node_modules/dsh-gokifu-compact/scripts/cli.mjs apply-pending-preset --write --profile <profile> --home <面板使用的 home>`，再启动并正常退出一次重算机器级覆盖，之后再次启动验证（关闭该项时该次退出会撤销旧覆盖） |
 | `doctor` 报「运行实例版本」不一致（buildId 不同） | 磁盘代码已更新、进程还是旧的（本插件以 `link:` 安装） | 重启 DSH，然后 `node scripts/post-restart-check.mjs` 一次核对（buildId + 归因字段 + doctor 0 错 + boundary 0 条） |
 | 两次并发跑 `node test/run.mjs`，通过数出现**四种不同的值** | 两个 `run.mjs` 共用 `test/.harness/graphs`，互相删夹具 ⇒ **假红** | **必须串行**。运行器有锁（`test/.harness.lock`），但别靠它 |
 | fold 一直不触发 | 三个原因，按顺序查：① 上下文没到 `thresholdRatio`（默认 45%）；② `growthFloorTokens` 拦住了（距上次 fold 增长 < 40K）；③ `resolveModelInfo` 拿不到 contextWindow（看日志有没有 `no context capacity`） | 先跑 `npx dsh-gokifu-compact doctor` |

@@ -134,9 +134,14 @@ tests["R18-04 ui：legacy/live-changed 暂存不作为编辑基线，显式确�
     try { saveConfig({ maxTokens: 4096 }, { home }); } catch (error) { err = error; }
     t.eq(err?.code, "pending-legacy", "默认保存明确阻止并要求确认");
     t.eq(err?.canReloadLive, true, "错误携带可重载标志");
+    t.ok(typeof err?.pendingRecoveryVersion === "string" && err.pendingRecoveryVersion.length > 0, "错误携带暂存恢复版本令牌");
     t.eq(nodeFs.readFileSync(`${live}.pending`, "utf8"), LIVE_ENGINE(1111), "未确认时旧暂存保持原样");
+    let missingErr = null;
+    try { saveConfig({ maxTokens: 4096 }, { home, pendingRecovery: "reload-live" }); } catch (error) { missingErr = error; }
+    t.eq(missingErr?.code, "pending-recovery-version-required", "缺少版本令牌的确认必须拒绝");
+    t.eq(missingErr?.pendingRecoveryVersion, err.pendingRecoveryVersion, "拒绝时返回当前暂存版本令牌");
 
-    const saved = saveConfig({ maxTokens: 4096 }, { home, pendingRecovery: "reload-live" });
+    const saved = saveConfig({ maxTokens: 4096 }, { home, pendingRecovery: "reload-live", pendingRecoveryVersion: err.pendingRecoveryVersion });
     t.eq(JSON.stringify(saved.discardedPending), JSON.stringify([`${live}.pending`]), "报告弃用的旧暂存");
     const pendingAfter = nodeFs.readFileSync(`${live}.pending`, "utf8");
     t.includes(pendingAfter, "maxTokens: 4096", "基于实时内容重新暂存本次修改");
@@ -147,7 +152,8 @@ tests["R18-04 ui：legacy/live-changed 暂存不作为编辑基线，显式确�
     let err2 = null;
     try { saveConfig({ maxTokens: 2048 }, { home }); } catch (error) { err2 = error; }
     t.eq(err2?.code, "pending-live-changed", "实时变化后拒绝继续旧暂存");
-    saveConfig({ maxTokens: 2048 }, { home, pendingRecovery: "reload-live" });
+    t.ok(typeof err2?.pendingRecoveryVersion === "string" && err2.pendingRecoveryVersion.length > 0, "实时变化错误携带新暂存版本令牌");
+    saveConfig({ maxTokens: 2048 }, { home, pendingRecovery: "reload-live", pendingRecoveryVersion: err2.pendingRecoveryVersion });
     const pendingReload = nodeFs.readFileSync(`${live}.pending`, "utf8");
     t.includes(pendingReload, "maxTokens: 2048", "最新修改写入新暂存");
     t.includes(pendingReload, "auto: true", "以最新实时配置为基线");
@@ -314,4 +320,5 @@ tests["R18-09 generateBundlePatch：提供可复用的完整生成入口并做�
   t.includes(generated.patch, "- insert:", "返回完整 patch 文本");
   t.includes(generated.patch, "id: gokifu-compact", "真实转换已执行");
   t.eq(Array.isArray(generated.problems), true, "自检结果随入口返回");
+  t.eq(generated.problems.some((item) => String(item).includes("缺 preset-ptc 覆盖")), true, `入口自检必须点出缺少的官方 preset 覆盖：${JSON.stringify(generated.problems)}`);
 };

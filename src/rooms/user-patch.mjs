@@ -218,7 +218,24 @@ export function stripManagedSection(homeText) {
   const text = String(homeText ?? "");
   const at = findTopLevelMarkerOffset(text, MANAGED_SECTION_MARKERS);
   if (at < 0) return text;
-  return text.slice(0, at).replace(/\s+$/, "");
+  const prefix = text.slice(0, at);
+  // 除标记必然占用的最后一根换行外，保留非托管文本的原始尾部空白（尤其是 |+ 块标量正文后的空行）。
+  let nl = 0;
+  if (prefix.endsWith("\r\n")) nl = 2;
+  else if (prefix.endsWith("\n")) nl = 1;
+  if (nl === 0) return prefix;
+  const body = prefix.slice(0, -nl);
+  const lines = body.split(/\r?\n/);
+  const protectedLines = protectedKeepScalarLines(lines);
+  if (protectedLines.length > 0 && protectedLines[protectedLines.length - 1]) return prefix;
+  return body;
+}
+
+/** 仅在必要时补分隔换行；已有换行结尾时保留原始尾部空白，不额外堆空行。 */
+function appendManagedBody(base, body, LF) {
+  if (base === "") return `${body}${LF}`;
+  if (base.endsWith("\n")) return `${base}${body}${LF}`;
+  return `${base}${LF}${body}${LF}`;
 }
 
 /** 识别行尾 keep-chomp 块标量（`|+` / `>+` 等）覆盖的尾部行；这些行属于标量正文，不能当分隔符裁掉。 */
@@ -412,7 +429,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     const rootSig = hasDocMarker ? significant.slice(1) : significant;
     let cleaned = base;
     if (rootSig.length === 0) {
-      cleaned = base.trim() === "" ? `[]${LF0}` : `${base.replace(/\s+$/, "")}${LF0}${LF0}[]${LF0}`;
+      cleaned = base.trim() === "" ? `[]${LF0}` : appendManagedBody(base, "[]", LF0);
     }
     return { needed: cleaned !== (homePatchText ?? ""), next: cleaned, ids: [], foreignConflict };
   }
@@ -437,7 +454,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const hasDocMarker = significant[0]?.trim() === "---";
   const rootSig = hasDocMarker ? significant.slice(1) : significant;
   if (significant.length === 0) {
-    next = base.trim() === "" ? section + LF : `${base.replace(/\s+$/, "")}${LF}${LF}${section}${LF}`;
+    next = base.trim() === "" ? appendManagedBody(base, section, LF) : appendManagedBody(base, section, LF);
   } else if (rootSig.length === 1 && /^\[\]\s*(?:#.*)?$/.test(rootSig[0].trim())) {
     // 文档头之后的空列表（`---\n  []`）就是实际根节点：替换为空列表再追加托管列表。
     const kept = [];
@@ -472,8 +489,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
         layoutError: `无法安全合并机器级 patch：根布局含非序列顶层行（${invalidRoot.trim().slice(0, 40)}）`,
       };
     }
-    const prefix = base.replace(/\s+$/, "");
-    next = `${prefix === "" ? "" : `${prefix}${LF}${LF}`}${section}${LF}`;
+    next = appendManagedBody(base, section, LF);
   } else {
     return {
       needed: false,
@@ -708,6 +724,11 @@ export function acquireHomePatchLock(homePatch) {
           ownVerified = false;
           return { ok: false, reason: "lock-init-failed", detail: String(error?.message ?? error) };
         }
+        // 写入后再核对一次：若窗口期内被他人回收/覆盖，自己并未真正通过验证。
+        if (readLock(verifiedPath) !== claimToken) {
+          ownVerified = false;
+          return { ok: false, reason: "lock-lost", detail: "verified 标记在写入后已被其它持有者替换" };
+        }
         return { ok: true };
       } catch (error) {
         if (error?.code !== "EEXIST") return { ok: false, reason: "lock-read-error", detail: String(error?.message ?? error) };
@@ -716,11 +737,16 @@ export function acquireHomePatchLock(homePatch) {
           ownVerified = true;
           return { ok: true };
         }
-        const ownerPid = Number(String(existing ?? "").split(":")[0]);
-        if (existing !== null && Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) {
+        // 空/损坏标记表示旧持有者可能刚创建尚未写完：绝不回收，避免两个 verify 同时通过。
+        const parsed = /^(\d+):(\d+):[A-Za-z0-9-]+$/.exec(String(existing ?? ""));
+        if (parsed === null) {
+          return { ok: false, reason: "lock-lost", detail: "verified 标记指向未知/未完成持有者，禁止回收" };
+        }
+        const ownerPid = Number(parsed[1]);
+        if (Number.isFinite(ownerPid) && ownerPid > 0 && pidAlive(ownerPid)) {
           return { ok: false, reason: "lock-lost", detail: "另一持有者已通过 verify，等待其提交并释放锁" };
         }
-        // 先前持有者已死或标记损坏：回收后重试一次独占创建。
+        // 仅当旧持有者进程确认已死：回收后重试一次独占创建。
         try { nodeFs.unlinkSync(verifiedPath); } catch { /* 另一位回收者已清理 */ }
       }
     }

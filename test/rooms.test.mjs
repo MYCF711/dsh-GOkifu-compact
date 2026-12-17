@@ -310,7 +310,7 @@ export function specifiersOf(text) {
   // 静态 import/export 可跨行（命名列表换行），但只匹配真实的声明形态：
   // 默认/命名/命名空间子句都限制在标识符、逗号、花括号与 `as` 之中，
   // 不再用 `[^;]*?` 横跨引号/字符串，避免把 `" from '../scripts/x'"` 这种字符串例句当依赖。
-  const ident = String.raw`[A-Za-z_$][\w$]*`;
+  const ident = String.raw`[\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*`;
   // token 级空白/注释：单个外层量词覆盖三类片段，避免相邻 ws 量词在长行上回溯 O(n²)。
   const ws = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
   const named = String.raw`\{[^};]*\}`;
@@ -318,7 +318,7 @@ export function specifiersOf(text) {
   const clause = String.raw`(?:${ident}${ws},${ws}${named}|${named}|${ident}${ws},${ws}${namespace}|${namespace}|${ident})`;
   const fromRe = new RegExp(
     String.raw`(?:^|\n)[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
-    "g",
+    "gu",
   );
   // import "spec"
   const bareRe = /(?:^|\n)\s*import\s*["']([^"']+)["']/g;
@@ -521,10 +521,23 @@ export const tests = {
       ['import a, * as ns from "../scripts/x.mjs";', true],
       ['import /* 注释 */ { x } /* 注释 */ from "../lib/y.mjs";', true],
       ['export a, * as ns from "../scripts/z.mjs";', true],
+      ['import { 数量 } from "../scripts/install.mjs";', true],
+      ['import 数据 from "../lib/client.js";', true],
+      ['export { 结果 as 输出 } from "../scripts/helper.mjs";', true],
+      ['import { x } from "../src/数量.mjs";', false],
     ];
     for (const [text, expect] of cases) {
       const found = specifiersOf(text).some(isReverseDependency);
       t.eq(found, expect, `判据对 ${JSON.stringify(text)} 应返回 ${expect}`);
+    }
+    const tmpDir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "gokifu-rooms-unicode-"));
+    try {
+      nodeFs.writeFileSync(nodePath.join(tmpDir, "unicode-import.mjs"), 'import { 数量 } from "../scripts/install.mjs";\n', "utf8");
+      const bad = findReverseDependencies(tmpDir);
+      t.eq(bad.length, 1, "非 ASCII 导入绑定名也必须被 findReverseDependencies 检出");
+      t.eq(bad[0]?.spec, "../scripts/install.mjs", "检出的说明符应保持不变");
+    } finally {
+      nodeFs.rmSync(tmpDir, { recursive: true, force: true });
     }
   },
 
