@@ -668,7 +668,13 @@
 
 # 更新记录
 
-## 未发布
+## 1.21.0（2026-12-23，稳定版）
+
+> 一份包同时装 0.2 与 0.3（engines 并集 + 注入清单照抄父类）、适配 DSH 0.3.0-rc.1/rc.3、补折按钮真机修复、第三方 preset 可选接管（默认关）、doctor 与旧会话回放改进，以及 C714–C741 共 26 轮独立审查修复。
+
+> 兼容代价与未验证项见 PR #74 与 `docs/发布说明-1.21.0.md`。
+>
+> 另：`scripts/make-presets-override.mjs` 补齐「跨版本兼容工具行（tool-office / tool-executor-ptc）」与「PTC 插件管理无条件禁用」，使 `cordis.patch.yml` 可由生成器逐字复现（C84-6）；此前这三行与那处 disabled 是手写进快照的。
 
 ### C741 · CodeRabbit 第二十六轮审查修复：跨来源 disabled/官方身份、哈希回执与恢复性能、UI 权限/只读边界及区间上界
 

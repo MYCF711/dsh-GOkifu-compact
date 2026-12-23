@@ -275,6 +275,63 @@ export function addHostCompatGuards(configBlock) {
   return out.join("\n");
 }
 
+/**
+ * 反向兼容行：0.3 的官方 preset 删掉了 0.2 才有的工具行（tool-office / tool-executor-ptc）。
+ * 快照会整段覆盖四个官方 preset，所以 0.2 宿主若只拿到 0.3 快照就会丢这两类工具。
+ * 这里按 preset 把缺失的 0.2 行补回，并给同样的「包不存在就禁用」守卫 ——
+ * 0.3 上 packageOf 返回 undefined ⇒ 该行禁用；0.2 上照常启用。
+ *
+ * 出处：C738 之前这三行是手写进 cordis.patch.yml 的（64d7243 加了 12 行），
+ * 导致生成器重跑出来与已提交快照不一致（C84-6 红）。补齐生成端后快照可复现。
+ */
+const CROSS_VERSION_TOOL_ROWS = {
+  standard: [
+    { after: "tool-document", id: "tool-office", pkg: "@deepseek-ai/dsh-tool-office" },
+  ],
+  ptc: [
+    { after: "tool-registry-ptc", id: "tool-executor-ptc", pkg: "@deepseek-ai/dsh-tool-executor-ptc" },
+    { after: "tool-document", id: "tool-office", pkg: "@deepseek-ai/dsh-tool-office" },
+  ],
+};
+
+/** 给指定 preset 补回 0.3 官方已删除、但 0.2 宿主仍需要的工具行（含条件禁用守卫）。 */
+export function addCrossVersionToolRows(configBlock, presetName) {
+  const rows = CROSS_VERSION_TOOL_ROWS[presetName] ?? [];
+  if (rows.length === 0) return configBlock;
+  let lines = String(configBlock).split("\n");
+  for (const row of rows) {
+    if (lines.some((l) => l.includes(`name: '${row.pkg}'`))) continue;
+    const at = lines.findIndex((l) => new RegExp(`^(\\s*)- id: ${row.after}\\s*$`).test(l));
+    if (at < 0) continue;
+    const indent = lines[at].match(/^(\s*)/)[1];
+    let end = at + 1;
+    while (end < lines.length && (lines[end].trim() === "" || lines[end].search(/\S/) > indent.length)) end += 1;
+    const block = [
+      `${indent}- id: ${row.id}`,
+      `${indent}  name: '${row.pkg}'`,
+      `${indent}  disabled: !!js "!ctx.get('pluginPackages')?.packageOf('${row.pkg}', ctx.baseUrl)"`,
+    ];
+    lines = [...lines.slice(0, end), ...block, ...lines.slice(end)];
+  }
+  return lines.join("\n");
+}
+
+/** PTC 预设的插件管理工具无条件禁用（C738 明确决定：恢复无条件禁用，不是条件守卫）。 */
+export function forceDisablePtcPluginManager(configBlock, presetName) {
+  if (presetName !== "ptc") return configBlock;
+  const lines = String(configBlock).split("\n");
+  const at = lines.findIndex((l) => /^\s*- id: tool-plugin-manager\s*$/.test(l));
+  if (at < 0) return configBlock;
+  for (let i = at + 1; i < lines.length && i <= at + 3; i += 1) {
+    if (/^\s*disabled:/.test(lines[i])) {
+      const indent = lines[i].match(/^(\s*)/)[1];
+      lines[i] = `${indent}disabled: true`;
+      break;
+    }
+  }
+  return lines.join("\n");
+}
+
 /** 拼装最终 patch。 */
 export function buildPatch(entries) {
   const head = [
@@ -361,13 +418,25 @@ export function validateBundlePatch(text, officialTexts) {
   }
   // 输出里的守卫总数 = 官方原文已有的守卫（原样保留）+ 生成端本次按需插入的守卫；
   // 已有 `disabled: true` 的官方工具行不插入新守卫，不能计入期望值。
-  const expectedGuards = officialGuardCount + expectedNewGuards;
+  // 反向兼容行（0.3 官方删了、0.2 仍有）是生成端新插入的行，它们也带守卫；
+  // 官方文本里没有这些行，所以单独按「输出里有、官方没有」计数。
+  const crossIds = ["tool-office", "tool-executor-ptc"];
+  let insertedCrossRows = 0;
+  for (const id of crossIds) {
+    const inPatch = count(text, `- id: ${id}`);
+    const inOfficial = officialTexts.reduce((n, t) => n + count(t, `- id: ${id}`), 0);
+    insertedCrossRows += Math.max(0, inPatch - inOfficial);
+  }
+  const expectedGuards = officialGuardCount + expectedNewGuards + insertedCrossRows;
   if (guardCount !== expectedGuards) {
-    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方既有守卫 ${officialGuardCount} 条 + 本次应新增 ${expectedNewGuards} 条`);
+    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方既有守卫 ${officialGuardCount} 条 + 本次应新增 ${expectedNewGuards} 条 + 反向兼容行 ${insertedCrossRows} 条`);
   }
   const insertedGuardCount = Math.max(0, guardCount - officialGuardCount);
-  if (actualJs - insertedGuardCount !== officialJs) {
-    problems.push(`官方 !!js 表达式 ${actualJs - insertedGuardCount} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；本次新增兼容守卫 ${insertedGuardCount} 条另计）`);
+  // C738：PTC 预设的 tool-plugin-manager 被有意改成无条件 `disabled: true`，
+  // 顶替了官方原来那条 `!!js "!ctx.get('profileContext')"` ⇒ 官方 !!js 计数少 1，属预期。
+  const forcedPtcManager = (text.match(/^\s*- id: tool-plugin-manager\s*\n\s*name: .*\n\s*disabled: true\s*$/gm) ?? []).length;
+  if (actualJs - insertedGuardCount + forcedPtcManager !== officialJs) {
+    problems.push(`官方 !!js 表达式 ${actualJs - insertedGuardCount + forcedPtcManager} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；本次新增兼容守卫 ${insertedGuardCount} 条、有意替换 ${forcedPtcManager} 条另计）`);
   }
   return problems;
 }
@@ -448,6 +517,8 @@ export function generateBundlePatch(asar, options = {}) {
     let configBlock;
     try {
       configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
+      configBlock = addCrossVersionToolRows(configBlock, name);
+      configBlock = forceDisablePtcPluginManager(configBlock, name);
     } catch (error) {
       throw new Error(`处理 preset-${name} 失败：${String(error?.message ?? error)}`);
     }

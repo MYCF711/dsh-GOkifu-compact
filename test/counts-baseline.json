@@ -271,8 +271,8 @@
   "worldhash.test.mjs": 0,
   "ws-install.test.mjs": 21
  },
- "passed": 2782,
- "passedAt": "2026-12-17T07:29:50.410Z",
- "skipped": 25,
- "failed": 6
+ "passed": 2806,
+ "passedAt": "2026-12-23T09:41:19.683Z",
+ "skipped": 7,
+ "failed": 0
 }
