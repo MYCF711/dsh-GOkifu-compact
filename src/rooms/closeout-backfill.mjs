@@ -137,11 +137,33 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   //   但前段（head）那段**从来没被压过**，如果不记着它，这个洞就**永久消失**了
   //   （真机 2026-11-04：8cc34e32 前段 8,000+ 事件就是这样被"折过去了"）。
   //   所以把 `closeout.offlineUncoveredHead` 当成**未结清的欠账**带出来。
-  const gapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
+  const headGapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
   // ★ C523：兼容两种历史写法（`from` 是新的，`start` 是脚本早期写的）—— 两种都要认，否则游标永远是 1
   const gapHead = graph?.closeout?.offlineUncoveredHead ?? {};
-  const gapStart = Number(gapHead.from ?? gapHead.start ?? 1) || 1;
-  const hasGap = gapEvents > 0;
+  // 前缀日志折叠留下的未核实尾部带明确区间时必须进入筛选；普通尾巴（无区间）仍走 tail 门槛。
+  const tailInfo = graph?.closeout?.offlineUncoveredTail ?? {};
+  const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
+  const tailStart = Number(tailInfo.from ?? tailInfo.start);
+  const tailEnd = Number(tailInfo.end ?? tailInfo.to);
+  const tailIntervalValid =
+    Number.isFinite(tailStart) &&
+    Number.isFinite(tailEnd) &&
+    tailStart > 0 &&
+    tailEnd >= tailStart;
+  // events 是已核实的可折消息数；unverified 表示区间尚未被日志覆盖，即使已知条数为 0 也仍需核对。
+  const explicitTailGap = tailIntervalValid && (tailGapEvents > 0 || tailInfo.unverified === true);
+  // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
+  // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
+  const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
+  const gapEvents = headGapEvents + tailGapExtra;
+  const gapFoldableEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  const gapStart = headGapEvents > 0
+    ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
+    : explicitTailGap ? tailStart : 1;
+  const gapEnd = headGapEvents > 0
+    ? Number(gapHead.end ?? gapHead.to)
+    : explicitTailGap ? tailEnd : NaN;
+  const hasGap = headGapEvents > 0 || explicitTailGap;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -160,7 +182,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
    *
    *   判据改成**各自独立**：洞够大算欠，尾巴够大也算欠。两个方向都只会让 `due` **变宽**
    *   （严格放宽，不会把任何原本 due 的会话变回不欠），已有用例语义不变。 */
-  const due = (hasGap && gapEvents >= minEvents) || (!closedOut && tail >= minEvents);
+  const due = (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -169,12 +191,13 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     estTokens,
     closedOut,
     folded,
-    // 有洞时**仍然欠着**，哪怕尾巴已经归零
+    // 有洞时**仍然欠着**，哪怕尾巴已经归零；unverified 显式尾部即使条数为 0 也不能视为已清。
     gapEvents: hasGap ? gapEvents : 0,
+    gapPending: headGapEvents > 0 || (explicitTailGap && (tailGapExtra > 0 || tailInfo.unverified === true)),
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(Number(gapHead.end ?? gapHead.to)) ? { end: Number(gapHead.end ?? gapHead.to) } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapFoldableEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
   };
 }
@@ -225,6 +248,7 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
   const list = Array.isArray(items) ? [...items] : [];
   // ★ C520：排序要算上**前段缺口**。C519 之后 `tail` 可能已经是 0，而 `gapEvents` 还有上万 ——
   //   只按 tail 排，这些会话会永远排在最后，永远轮不到（等于没修）。
+  // 与 debtOfGraph 同一去重口径：gapEvents 已是独立于 tail 的额外缺口，不再与 tail 重复计。
   const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0);
   list.sort((a, b) => weight(b) - weight(a));
   const capped = Math.max(0, Number(limit) || 0);

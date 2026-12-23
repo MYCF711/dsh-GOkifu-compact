@@ -227,7 +227,7 @@ tests["T63 ⑦ 端到端：旧窗口折出 7 个事件的折痕，新窗口覆�
   const oldRun = await run(old.rangeStart, old.rangeEnd);
   const oldChunk = oldRun.chunks[oldRun.chunks.length - 1];
   t.eq(oldChunk.end - oldChunk.start + 1, 7, "旧口径：折痕只记 7 个事件（< 20 ⇒ 小窗口）");
-  t.eq(oldChunk.messages, seqs.length, "但模型实际读了**全部**消息 —— 账与实严重不符");
+  t.eq(oldChunk.messages, 7, "旧窗口只读取区间 [9,15] 内的 7 条消息，不再吞区间外消息");
 
   const newRun = await run(neu.rangeStart, neu.rangeEnd);
   const newChunk = newRun.chunks[newRun.chunks.length - 1];
@@ -236,7 +236,7 @@ tests["T63 ⑦ 端到端：旧窗口折出 7 个事件的折痕，新窗口覆�
   // 窗口终点受**字符预算**（60,000 字符）约束，不是 maxSeq —— 这一点与生产一致，不许假装装得下
   t.ok(newChunk.end > newChunk.start + 1000, `新口径覆盖 ${newChunk.end - newChunk.start + 1} 个事件（不是 7 个）`);
   t.ok(newChunk.messages > 1000, `读到的消息 ${newChunk.messages} 条（> 1000）`);
-  t.eq(oldChunk.messages, newChunk.messages, "两种口径读到的消息条数相同（**没有**为了合并多付一次钱）");
+  t.eq(newChunk.messages, seqs.length, "新窗口读到区间内全部消息，区间外不混入");
 };
 
 tests["T63 ⑧ 写回：合并后 closeout 不再留小缺口（否则下一轮还会再折一个 sliver）"] = async (t) => {

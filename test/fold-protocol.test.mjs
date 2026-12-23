@@ -33,6 +33,18 @@ const KNOWN_STOPPED = {
   // ★ C600：后台定时器里宿主服务容器是 inactive 的（真机：cannot get required service "llm"）
   //   ⇒ 这一轮**不折**，等活跃回合拿句柄再折。它不是"失败"，是"时机不对"。
   "inactive-context": "后台定时器拿不到宿主服务 ⇒ 等活跃回合再折",
+  "wrong-log": "精确找到的日志头身份不匹配 ⇒ 拒绝写错图",
+  "incomplete-log": "日志读取失败/坏帧/坏行 ⇒ 完整性无法确认，保留欠账",
+  "session-active": "等待模型期间会话恢复活跃 ⇒ 放弃旧结果，保留欠账",
+  "graph-changed": "等待模型期间常驻图身份替换 ⇒ 放弃旧结果，保留欠账",
+  "persist-error": "补折结果未提交到磁盘 ⇒ 保留欠账",
+  "delta-unreadable": "持久化 delta 暂不可读 ⇒ 先恢复合并，不拿不完整图继续写盘",
+  "incomplete-graph": "图标记历史不完整 ⇒ 等待完整历史补回，禁止用截断图提交折痕",
+  "history-pending": "图仍标记待补历史 ⇒ 等待完整历史补回，禁止用待补图提交折痕",
+  "live-log": "日志刚更新仍在写入 ⇒ 跳过活日志",
+  "unsupported-zstd": "当前 Node 不支持 zstd 解压",
+  "active-generation-changed": "等待模型期间会话活动代次变化 ⇒ 拒绝旧结果",
+  "range-covered": "等待模型期间目标区间已被在线折叠覆盖 ⇒ 拒绝重复折痕",
 };
 
 /** 从源码里抓出所有 `stopped: "xxx"` 字面量。 */

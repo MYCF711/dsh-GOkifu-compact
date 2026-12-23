@@ -106,7 +106,14 @@ export function resolveAsar() {
 
 const ASAR = resolveAsar();
 
-/** 四个内置 preset 的 id（宿主 `@deepseek-ai/dsh-web-app` bundle 层）。 */
+/**
+ * 四个内置 preset 的 id（宿主 `@deepseek-ai/dsh-web-app` bundle 层）。
+ *
+ * ★ 0.3 起宿主多了一个 `chat` preset（order 2，导入的 DeepSeek 对话），**故意不列在这里**：
+ *   接管它 = 改变用户对「对话本身」的压缩预期，属于要单独裁决的产品账，不是适配。
+ *   「不接管」的实现方式就是**不生成 `preset-chat` 覆盖块** —— 宿主自己的 compaction-basic 原样生效。
+ *   谁要加，先看 `test/host-baseline.test.mjs` 的 H5：那条会红，提醒这是有意留白而不是漏了。
+ */
 const PRESET_NAMES = Object.freeze(["standard", "ptc", "minimal", "cordis"]);
 
 /** asar 内官方 preset 文件目录。 */
@@ -235,6 +242,39 @@ export function swapEngineRow(configBlock) {
   return out.join("\n");
 }
 
+/** DSH 0.2 / 0.3 宿主包存在性不同的工具行：用 pluginPackages.packageOf 条件禁用，缺失时跳过该行。 */
+const HOST_COMPAT_GUARD_PACKAGES = new Set([
+  "@deepseek-ai/dsh-tool-document",
+  "@deepseek-ai/dsh-tool-office",
+  "@deepseek-ai/dsh-tool-registry-ptc",
+  "@deepseek-ai/dsh-tool-executor-ptc",
+]);
+
+const HOST_COMPAT_NAME_RE = /^(\s*)name:\s*'([^']+)'\s*(?:#.*)?$/;
+
+/** 生成端与验证端共用：该工具行是否已紧跟一条 disabled 字段（无论 true 还是条件守卫）。 */
+function hasFollowingDisabledField(lines, index) {
+  const m = HOST_COMPAT_NAME_RE.exec(lines[index] ?? "");
+  if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) return false;
+  return /^\s*disabled\s*:/.test(lines[index + 1] ?? "");
+}
+
+/** 给官方 preset 中受版本差异影响的工具行补上条件禁用（保留官方既有行与 !!js 表达式不变）。 */
+export function addHostCompatGuards(configBlock) {
+  const lines = String(configBlock).split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    out.push(line);
+    const m = HOST_COMPAT_NAME_RE.exec(line);
+    if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
+    if (hasFollowingDisabledField(lines, i)) continue;
+    const indent = m[1];
+    out.push(`${indent}disabled: !!js "!ctx.get('pluginPackages')?.packageOf('${m[2]}', ctx.baseUrl)"`);
+  }
+  return out.join("\n");
+}
+
 /** 拼装最终 patch。 */
 export function buildPatch(entries) {
   const head = [
@@ -297,11 +337,37 @@ export function validateBundlePatch(text, officialTexts) {
   if (topInserts !== 1) problems.push(`顶层 \`- insert:\` 应恰好 1 条，实际 ${topInserts}`);
   if (!/compaction:\s*true/.test(text)) problems.push("找不到 `isolate: { compaction: true }`");
 
-  // ★ 这条专门抓「有人偷懒用 yaml.load → yaml.dump」：`!!js` 表达式数量必须与官方完全一致。
+  // ★ 这条专门抓「有人偷懒用 yaml.load → yaml.dump」：官方 `!!js` 数量必须原样保留；
+  // 本插件追加的宿主兼容守卫（disabled: !!js ...）单独计数，不能混入官方基线。
   const officialJs = officialTexts.reduce((n, t) => n + countJs(t), 0);
   const actualJs = countJs(text);
-  if (actualJs !== officialJs) {
-    problems.push(`!!js 表达式 ${actualJs} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了）`);
+  const guardPattern = [...HOST_COMPAT_GUARD_PACKAGES]
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const guardRe = new RegExp(
+    `^\\s*disabled:\\s*!!js\\s+"!ctx[.]get[(]'pluginPackages'[)][?][.]packageOf[(]'(?:${guardPattern})',\\s*ctx[.]baseUrl[)]"\\s*$`,
+    "gm",
+  );
+  const guardCount = (text.match(guardRe) ?? []).length;
+  const officialGuardCount = officialTexts.reduce((n, t) => n + (t.match(guardRe) ?? []).length, 0);
+  let expectedNewGuards = 0;
+  for (const source of officialTexts) {
+    const sourceLines = String(source).split("\n");
+    for (let i = 0; i < sourceLines.length; i += 1) {
+      const m = HOST_COMPAT_NAME_RE.exec(sourceLines[i]);
+      if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
+      if (!hasFollowingDisabledField(sourceLines, i)) expectedNewGuards += 1;
+    }
+  }
+  // 输出里的守卫总数 = 官方原文已有的守卫（原样保留）+ 生成端本次按需插入的守卫；
+  // 已有 `disabled: true` 的官方工具行不插入新守卫，不能计入期望值。
+  const expectedGuards = officialGuardCount + expectedNewGuards;
+  if (guardCount !== expectedGuards) {
+    problems.push(`宿主兼容 disabled 守卫 ${guardCount} 条 ≠ 官方既有守卫 ${officialGuardCount} 条 + 本次应新增 ${expectedNewGuards} 条`);
+  }
+  const insertedGuardCount = Math.max(0, guardCount - officialGuardCount);
+  if (actualJs - insertedGuardCount !== officialJs) {
+    problems.push(`官方 !!js 表达式 ${actualJs - insertedGuardCount} 个 ≠ 官方 ${officialJs} 个（文本被 YAML 往返破坏了；本次新增兼容守卫 ${insertedGuardCount} 条另计）`);
   }
   return problems;
 }
@@ -363,6 +429,36 @@ export function findUnresolvableSpecifiers(asar, text) {
 
 /* ───────────────────────── 主流程 ───────────────────────── */
 
+/**
+ * 从 asar 读取官方 preset 并生成完整 bundle patch（CLI 与测试共用这一条真实生成路径）。
+ * @param {{readFile:(p:string)=>string|null}} asar openAsar 返回值或同形夹具
+ * @param {{presetNames?:string[], presetDir?:string}} [options]
+ * @returns {{patch:string, entries:{id:string,configBlock:string}[], officialTexts:string[], problems:string[], unresolvable:string[]}}
+ */
+export function generateBundlePatch(asar, options = {}) {
+  const presetNames = Array.isArray(options.presetNames) ? options.presetNames : PRESET_NAMES;
+  const presetDir = typeof options.presetDir === "string" ? options.presetDir : ASAR_PRESET_DIR;
+  const officialTexts = [];
+  const entries = [];
+  for (const name of presetNames) {
+    const file = `${presetDir}/${name}.patch.yml`;
+    const text = asar.readFile(file);
+    if (!text) throw new Error(`asar 里读不到 ${file}`);
+    officialTexts.push(text);
+    let configBlock;
+    try {
+      configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
+    } catch (error) {
+      throw new Error(`处理 preset-${name} 失败：${String(error?.message ?? error)}`);
+    }
+    entries.push({ id: `preset-${name}`, configBlock });
+  }
+  const patch = buildPatch(entries);
+  const problems = validateBundlePatch(patch, officialTexts);
+  const unresolvable = findUnresolvableSpecifiers(asar, patch);
+  return { patch, entries, officialTexts, problems, unresolvable };
+}
+
 function main() {
   const args = process.argv.slice(2);
   const write = args.includes("--write");
@@ -383,31 +479,15 @@ function main() {
     return;
   }
 
-  const officialTexts = [];
-  const entries = [];
-  for (const name of PRESET_NAMES) {
-    const file = `${ASAR_PRESET_DIR}/${name}.patch.yml`;
-    const text = asar.readFile(file);
-    if (!text) {
-      console.error(`✗ asar 里读不到 ${file}`);
-      process.exitCode = 2;
-      return;
-    }
-    officialTexts.push(text);
-    let configBlock;
-    try {
-      configBlock = swapEngineRow(liftConfigBlock(text));
-    } catch (error) {
-      console.error(`✗ 处理 preset-${name} 失败：${String(error?.message ?? error)}`);
-      process.exitCode = 1;
-      return;
-    }
-    entries.push({ id: `preset-${name}`, configBlock });
+  let generated;
+  try {
+    generated = generateBundlePatch(asar);
+  } catch (error) {
+    console.error(`✗ ${String(error?.message ?? error)}`);
+    process.exitCode = 1;
+    return;
   }
-
-  const patch = buildPatch(entries);
-  const problems = validateBundlePatch(patch, officialTexts);
-  const unresolvable = findUnresolvableSpecifiers(asar, patch);
+  const { patch, entries, officialTexts, problems, unresolvable } = generated;
 
   console.log(`宿主 asar：${ASAR}`);
   for (let i = 0; i < entries.length; i += 1) {

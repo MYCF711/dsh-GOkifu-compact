@@ -85,11 +85,12 @@ async function makeRig(kind) {
   const id = `session-transport-${kind}`;
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", id);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = Array.from({ length: 80 }, (_, i) => ({
+  const events = [{ type: "session", version: 4, id }];
+  for (let i = 0; i < 80; i += 1) events.push({
     seq: i + 1,
     type: i % 2 === 0 ? "user/message" : "assistant/message",
     data: { message: { content: [{ type: "text", text: `第 ${i + 1} 步：把构建跑通` }] } },
-  }));
+  });
   const logFile = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
   nodeFs.writeFileSync(
     logFile,
@@ -162,7 +163,15 @@ async function makeRig(kind) {
     delays.push(ms);
     now += ms;
   };
-  const ran = await engine.runAutoBackfillOnce();
+  const previousProfile = process.env.DSH_PROFILE;
+  process.env.DSH_PROFILE = "desktop";
+  let ran;
+  try {
+    ran = await engine.runAutoBackfillOnce();
+  } finally {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
+  }
   if (ran.ok !== true) throw new Error(`自动补账夹具未跑通：${ran.error ?? "unknown"}`);
   const graph = await harness.readGraphReplayed(graphDir, id);
   const report = JSON.parse(nodeFs.readFileSync(nodePath.join(graphDir, "auto-backfill-state.json"), "utf8"));

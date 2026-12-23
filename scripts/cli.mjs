@@ -5,6 +5,7 @@
  *   dsh-gokifu-compact install [--profile desktop] [--preset personal-assistant] [--dry-run]
  *   dsh-gokifu-compact revert  [--profile desktop]
  *   dsh-gokifu-compact doctor  [--json]
+ *   dsh-gokifu-compact apply-pending-preset [--write] [--profile desktop]
  *
  * `install` 做的事只有一件是人手做起来最容易错的：把 agent preset 的 compaction group 里
  * `@deepseek-ai/dsh-compaction-basic` 那一行换成 `dsh-gokifu-compact`（带备份、可回滚、幂等）。
@@ -41,6 +42,13 @@ if (command === "install" || command === "revert") {
   } catch (error) {
     process.exitCode = typeof error?.status === "number" ? error.status : 1;
   }
+} else if (command === "apply-pending-preset") {
+  const applyPending = nodePath.join(HERE, "apply-pending-preset.mjs");
+  try {
+    execFileSync(process.execPath, [applyPending, ...argv.slice(1)], { stdio: "inherit" });
+  } catch (error) {
+    process.exitCode = typeof error?.status === "number" ? error.status : 1;
+  }
 } else if (command === "migrate-dangling") {
   const migrate = nodePath.join(HERE, "migrate-dangling.mjs");
   try {
@@ -60,6 +68,8 @@ if (command === "install" || command === "revert") {
       体检：安装 / 摘要模型 / 压缩成败 / 棋谱 / 树新鲜度
   dsh-gokifu-compact config [--write]
       打印「配置总表」（从 schema 生成；--write 写回 docs/配置总表.md）
+  dsh-gokifu-compact apply-pending-preset [--write] [--profile <name>]
+      停机后把面板保存的 .pending 应用到实时 preset（缺省 desktop；可在任意目录执行）
   dsh-gokifu-compact migrate-dangling [--apply] [--verify --backup=<dir>]
       P6-C 悬空边 sidecar 归档（默认 dry-run；apply 需停插件窗口）
 

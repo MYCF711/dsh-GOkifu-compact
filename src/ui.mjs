@@ -52,15 +52,16 @@
  *   · 失效规则：mtime 或 size 任一变化即重读；坏图缓存「坏」；会话目录消失时清对应缓存。
  */
 
+import nodeCrypto from "node:crypto";
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 // ★ A2-1（2026-10-30）：preset 块格式的唯一定义在 R13 的 preset-format 子房间（src/rooms/）。
 //   旧写法 import "../scripts/install.mjs" 是本仓库唯一的反向依赖（R-A 红点）。
 import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
-import { readProfileBundles, readTextOrNull } from "./rooms/profile-io.mjs";
+import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
-import { parseEngineBlock, renderEngineBlock, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
+import { parseEngineBlock, engineBlockPresence, patchEngineBlockConfigRaw, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
 // ★ T62：补 import。`recentFoldP90` / `closeoutTimeoutAdvice` 由 closeout-plan 导出，
 //   `engine.mjs` 一直正确 import，这里漏了 ⇒ dryRun 的 backfill 路径会 ReferenceError。
 //   此前没被测出来，是因为守卫写的是 `t.includes(src, "closeoutTimeoutAdvice(")`（字符串匹配），
@@ -92,9 +93,18 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime } from "./rooms/user-patch.mjs";
+import { acquireHomePatchLock, healHomePatch, planHomePatch, isTestRuntime, otherProfilesDefiningPresetUnderHome, profileExistsUnderHome, splitTopLevelBlocks, inspectPresetEntryFields } from "./rooms/user-patch.mjs";
+import { findCompactionPluginMembers } from "./rooms/yaml-block-scalar.mjs";
+import {
+  scanForeignPresetSourcesDetailed,
+  selectForeignPresets,
+  buildOverrideRows,
+  createBlockScalarTracker,
+  listBundlePatchFiles,
+  extractPresetBlocks,
+  hasDirectConfigField,
+} from "./rooms/foreign-presets.mjs";
 
-/** 与 engine.mjs 的 Config 保持一致的默认值（页面用来显示「默认」）。 */
 /** 与 R15（config-schema）保持一致的默认值（页面用来显示「默认」）。 */
 export const DEFAULTS = Object.freeze(configDefaults());
 
@@ -136,10 +146,6 @@ export function resolveHome() {
   return nodePath.join(nodeOs.homedir(), ".dsh");
 }
 
-/** 读 profile 的 `dsh.profile.bundles[]`；任何异常都当成「没有」（发现函数不许抛）。 */
-
-/** 读文本；不存在 / 不是文件 / 读失败 ⇒ null（发现函数不许抛）。 */
-
 /**
  * 找 preset 文件，**两代兼容**（W4，2026-11-01）。
  *
@@ -173,46 +179,148 @@ export function resolveHome() {
  * @param {string} [profile] profile 名，默认 `desktop`
  * @returns {{name:string,file:string,text:string}[]}
  */
-export function findPresetFiles(home = resolveHome(), profile = "desktop") {
+export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop", options = {}) {
   const dshHome = home ?? resolveHome();
   const profileName = profile || "desktop";
+  const includePending = options?.includePending !== false;
+  const errors = [];
+  const readTextState = (file) => {
+    const state = inspectPendingPreset(file, { includePending });
+    if (!state.ok) return { ok: false, error: state.error };
+    return { ok: true, text: state.text, pendingState: state.pendingState };
+  };
 
   /* ── ① 新一代：profile 的 dsh.profile.bundles → 包的 cordis.patch.yml ── */
   const profileDir = nodePath.join(dshHome, "profiles", profileName);
   const out = [];
+  const orderedFiles = [];
+  const orderedSeen = new Set();
+  const pushOrdered = (item) => {
+    if (!item || orderedSeen.has(item.file)) return;
+    orderedSeen.add(item.file);
+    orderedFiles.push(item);
+  };
   /** 本包自己的 preset 声明（1.15.0+ 才有；单独存着 —— 不许用它遮住旧一代 preset 的发现）。 */
-  let ownPreset = null;
-  for (const bundle of readProfileBundles(profileDir)) {
-    const file = nodePath.join(profileDir, "node_modules", bundle, "cordis.patch.yml");
-    const text = readPresetTextOrNull(file);
-    if (text === null) continue;
-    const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
-    if (bundle === PKG_NAME) {
-      // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
-      if (declaresPreset && text.includes(ENTRY_ID)) ownPreset = { name: bundle, file, text };
-      continue;
-    } else if (!declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
-    out.push({ name: bundle, file, text });
+  const ownPresets = [];
+  /**
+   * 与候选扫描（scanForeignPresetSourcesDetailed）共用同一份 `dsh.bundle.patch` 声明：
+   * 声明了 patch 的包严格按声明顺序读取，不再偷读包根 cordis.patch.yml（残留根文件不能
+   * 覆盖已声明子目录里的配置）；只有清单缺失或没有声明时，才回退到独立旧布局的包根文件。
+   */
+  const resolveBundlePatchFiles = (pkgDir) => {
+    // 活动 bundle 的清单是唯一授权来源：未声明 dsh.bundle.patch（或清单缺失）就是零份补丁，
+    // 绝不能偷读包根 cordis.patch.yml 来接管其它包的 preset。旧一代目录由下方 ② 单独兼容。
+    const patchErrors = [];
+    const files = listBundlePatchFiles(pkgDir, (message) => patchErrors.push(message));
+    if (patchErrors.length > 0) return { files: [], error: patchErrors[0] };
+    return { files };
+  };
+  let bundles = [];
+  if (options?.manifestChecked === true && Array.isArray(options?.bundles)) {
+    bundles = options.bundles;
+  } else {
+    const manifestState = readProfileBundlesState(profileDir);
+    if (!manifestState.ok) {
+      if (manifestState.missing === true) bundles = [];
+      else errors.push(`无法读取当前 profile 的活动 bundle 清单：${manifestState.reason}`);
+    } else bundles = manifestState.bundles;
   }
+  const includeAllActivePatches = options?.allActivePatches === true;
+  let ownPresetHit = false;
+  let foreignPresetHit = false;
+  /** 活动 bundle 的 patch 是否真的声明了 preset（UI-only 的本包清单行不算，普通日志 patch 也不算）。 */
+  const hasActivePresetCriterion = (text, ownBundle) => {
+    if (text.includes("@deepseek-ai/dsh-agent-preset")) return true;
+    if (/^[ \t]*-[ \t]+(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)/m.test(text)) return true;
+    if (!text.includes(PKG_NAME)) return false;
+    if (ownBundle) return text.includes(ENTRY_ID);
+    const uiOnly = /(?:id)[ \t]*:[ \t]*['"]?gokifu-ui/.test(text) && !text.includes(ENTRY_ID) && !text.includes("compaction-basic");
+    return !uiOnly;
+  };
+  for (const bundle of bundles) {
+    const pkgDir = nodePath.join(profileDir, "node_modules", bundle);
+    const patchState = resolveBundlePatchFiles(pkgDir);
+    if (patchState.error !== undefined) {
+      errors.push(patchState.error);
+      continue;
+    }
+    for (const file of patchState.files) {
+      const state = readTextState(file);
+      if (!state.ok) {
+        errors.push(state.error);
+        continue;
+      }
+      const text = state.text;
+      if (text === null) {
+        // 活动 bundle 清单已经声明该补丁文件，却读不到内容：发现结果不完整，不能当成“无补丁”。
+        errors.push(`活动 bundle ${bundle} 声明的补丁文件不存在或无法读取：${file}`);
+        continue;
+      }
+      const item = { name: bundle, file, text, pendingState: state.pendingState };
+      const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
+      if (bundle === PKG_NAME) {
+        // 1.15.0+：本包 patch = UI 行 + preset 行（一个包装上就接管）；UI-only 的旧包继续排除（见上方注释）。
+        if (declaresPreset && text.includes(ENTRY_ID)) {
+          ownPresets.push(item);
+          pushOrdered(item);
+          ownPresetHit = true;
+        } else if (includeAllActivePatches) {
+          out.push(item);
+          pushOrdered(item);
+        }
+        continue;
+      }
+      const realPreset = hasActivePresetCriterion(text, false);
+      if (!includeAllActivePatches && !declaresPreset && !text.includes("- id: compaction-basic") && !text.includes(PKG_NAME)) continue;
+      out.push(item);
+      pushOrdered(item);
+      if (realPreset) foreignPresetHit = true;
+    }
+  }
+  const finish = () => {
+    // 保持活动 bundle 清单中的声明顺序（配置来源解析依赖后置覆盖规则）；面板若需第三方优先，另行排序展示。
+    const files = orderedFiles.length > 0 ? orderedFiles.slice() : [];
+    return { files, errors, complete: errors.length === 0 };
+  };
   // 关键：只有本包自己命中时**不许提前返回** —— 旧 home 的 preset 在 preset-bundles/ 里，
-  // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩这个）。
-  if (out.length > 0) return ownPreset === null ? out : [...out, ownPreset];
+  // 提前返回会让安装器/doctor 找不到真正要改的 preset（C5 幂等用例就是踩的）。
+  // 只有活动清单里存在第三方 preset 命中时才提前结束；本包命中仍继续扫描旧目录保持补丁顺序。
+  if (foreignPresetHit) return finish();
 
   /* ── ② 旧一代：<home>/preset-bundles/<dir>/cordis.patch.yml（原行为） ── */
   const root = nodePath.join(dshHome, "preset-bundles");
-  if (!nodeFs.existsSync(root)) return ownPreset === null ? [] : [ownPreset];
   try {
     for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const file = nodePath.join(root, entry.name, "cordis.patch.yml");
-      const text = readPresetTextOrNull(file);
-      if (text === null) continue;
-      if (text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) out.push({ name: entry.name, file, text });
+      const state = readTextState(file);
+      if (!state.ok) {
+        errors.push(state.error);
+        continue;
+      }
+      const text = state.text;
+      const pendingOnly = text === null && state.pendingState && state.pendingState.state !== "none";
+      if (text === null && !pendingOnly) continue;
+      if (pendingOnly || includeAllActivePatches || text.includes(PKG_NAME) || text.includes("- id: compaction-basic")) {
+        const item = { name: entry.name, file, text, pendingState: state.pendingState };
+        out.push(item);
+        pushOrdered(item);
+      }
     }
-  } catch {
-    return ownPreset === null ? [] : [ownPreset];
+  } catch (error) {
+    if (error?.code !== "ENOENT") errors.push(`无法读取 ${root}：${String(error?.message ?? error)}`);
   }
-  return ownPreset === null ? out : [...out, ownPreset];
+  return finish();
+}
+
+export function findPresetFiles(home = resolveHome(), profile = "desktop", options = {}) {
+  // 兼容旧 API 形状：调用方（install/doctor 的两处一致性测试）只期望 {name,file,text}，
+  // pendingState 诊断属于 findPresetFilesDetailed 的新增字段，不泄漏到基础结果里。
+  return findPresetFilesDetailed(home, profile, options).files.map((item) => (
+    item && Object.prototype.hasOwnProperty.call(item, "pendingState")
+      ? { name: item.name, file: item.file, text: item.text }
+      : item
+  ));
 }
 
 /* ─────────────────── 棋谱扫描/解析缓存（P4：首屏 state 性能） ───────────────────
@@ -625,9 +733,17 @@ function todayAggregate(home = resolveHome()) {
  * 从请求体里取 profile 名（W-D）。只允许安全字符（挡住 `../` 之类的路径穿越）；
  * 缺省 / 非法一律回落 `desktop` —— **保持向后兼容**（老的调用方根本不带这个字段）。
  */
-function profileFromRequest(body) {
-  const raw = typeof body?.profile === "string" ? body.profile.trim() : "";
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw) ? raw : "desktop";
+function profileFromRequest(body, fallback = "desktop") {
+  return resolveProfileName(body?.profile, fallback);
+}
+
+/** 取根 realm 里由引擎挂出的桥（`backfill-subagent` / `backfill` 两处共用；异常按缺失处理）。 */
+function engineBridge() {
+  try {
+    return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -654,19 +770,16 @@ function health(home = resolveHome(), presets = findPresetFiles(home), profile =
   //   ⇒ 两个通道任一成立即算挂载：本包进了 profile 的 `dsh.profile.bundles`（UI 行会启动、patch 会合并），
   //     或仍存在挂了本引擎的 preset 声明（兼容 1.15.x 的 home）。
   // singleInstance：**在这份声明里**没有 compaction-basic（作用域是 preset 内部，不是全局）。
-  const withOurs = presets.filter((p) => p.text.includes(ENTRY_ID));
+  const withOurs = presets.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
   const withNative = withOurs.filter((p) => /^\s*- id: compaction-basic\s*$/m.test(p.text));
-  const profilePkgFile = nodePath.join(profileDir, "package.json");
   let profileOk = false;
   let inBundles = false;
-  if (nodeFs.existsSync(profilePkgFile)) {
-    try {
-      const pkg = JSON.parse(nodeFs.readFileSync(profilePkgFile, "utf8"));
-      profileOk = Boolean(pkg.dependencies?.[PKG_NAME]) || nodeFs.existsSync(nodePath.join(profileDir, "node_modules", PKG_NAME));
-      inBundles = (pkg.dsh?.profile?.bundles ?? []).includes(PKG_NAME);
-    } catch {
-      /* profile/package.json 读不出/坏 JSON ⇒ 保持 false（health 是自检，不许抛） */
-    }
+  const packageState = readProfilePackageState(profileDir);
+  if (packageState.ok) {
+    const pkg = packageState.pkg;
+    profileOk = Boolean(pkg.dependencies?.[PKG_NAME]) || nodeFs.existsSync(nodePath.join(profileDir, "node_modules", PKG_NAME));
+    const bundlesState = bundlesStateFromPackage(pkg);
+    inBundles = bundlesState.ok && bundlesState.bundles.includes(PKG_NAME);
   }
   return {
     profile: profileName,
@@ -1079,7 +1192,7 @@ function readBody(req) {
  *
  * 变更纪律：**只加不改**（新字段随版本号 +1；删/改字段必须先让旧版浏览器半退役）。
  */
-export const UI_API_SCHEMA_VERSION = 1;
+export const UI_API_SCHEMA_VERSION = 2;
 
 function sendJson(res, status, payload) {
   // 所有 JSON 响应统一带 `schemaVersion`；已是对象的才注入（字符串/数组原样发）。
@@ -1101,10 +1214,107 @@ export const BACKUP_MARK = ".bak-before-ui-";
 
 /** ★ C664：staging 后缀。面板只写它，实时 preset 不碰（运行中写它会热重载 → host exit(1)）。 */
 export const PENDING_SUFFIX = ".pending";
+/** 面板写入 `.pending` 时同目录记录基线摘要（仅哈希，不含正文），应用前用于确认实时文件未被别人替换。 */
+export const PENDING_META_SUFFIX = ".meta.json";
+export function pendingTextSha256(text) {
+  return nodeCrypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+/** 暂存恢复确认所绑定的版本标识：覆盖所有目标 preset 的实时/暂存/元数据原始内容。 */
+function pendingRecoveryVersionForFiles(files) {
+  const hash = nodeCrypto.createHash("sha256");
+  const unique = [...new Set((Array.isArray(files) ? files : []).map((file) => String(file)))].sort();
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  for (const file of unique) {
+    for (const target of [file, `${file}${PENDING_SUFFIX}`, `${file}${PENDING_SUFFIX}${PENDING_META_SUFFIX}`]) {
+      hash.update(target, "utf8");
+      hash.update("\u0000");
+      let data = null;
+      try {
+        data = nodeFs.readFileSync(target);
+      } catch (error) {
+        if (!missing(error)) data = Buffer.from(`!ERR:${String(error?.code ?? error?.message ?? "ERR")}`, "utf8");
+      }
+      if (data === null) {
+        hash.update("missing\u0000");
+      } else {
+        hash.update(String(data.length));
+        hash.update("\u0000");
+        hash.update(data);
+        hash.update("\u0000");
+      }
+    }
+  }
+  return hash.digest("hex");
+}
 
-/** ★ C664：preset 的**生效文本** = pending 优先（读路径也要 pending-aware，否则面板存完再读还是旧值）。 */
+/**
+ * 统一判断某个 preset 的实时正文与 `.pending` 是否可继续作为编辑基线。
+ * 面板读取、saveConfig 与 apply-pending-preset 共用同一口径：
+ *   · active：元数据有效、暂存摘要匹配且实时摘要仍等于首次暂存基线 → 使用 pending；
+ *   · none/already-same：无暂存或 pending 已与实时逐字相同 → 使用实时；
+ *   · legacy/invalid-meta/live-changed：不可继续应用，面板回落到实时正文，并在写盘前要求用户显式确认丢弃旧暂存。
+ * @returns {{ok:boolean,text:string|null,liveText:string|null,pendingText:string|null,liveFile:string,pendingPath:string,metaPath:string,meta?:object|null,pendingState?:object,error?:string}}
+ */
+export function inspectPendingPreset(file, options = {}) {
+  const includePending = options.includePending !== false;
+  const liveFile = String(file);
+  const pendingPath = `${liveFile}${PENDING_SUFFIX}`;
+  const metaPath = `${pendingPath}${PENDING_META_SUFFIX}`;
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  const base = { ok: true, liveFile, pendingPath, metaPath };
+  let liveText = null;
+  try {
+    liveText = nodeFs.readFileSync(liveFile, "utf8");
+  } catch (error) {
+    if (!missing(error)) return { ok: false, error: `无法读取 preset 文件 ${liveFile}：${String(error?.message ?? error)}` };
+  }
+  if (!includePending) return { ...base, text: liveText, liveText, pendingText: null, meta: null, pendingState: { state: "none", reason: null, canReloadLive: false } };
+  let pendingText = null;
+  try {
+    pendingText = nodeFs.readFileSync(pendingPath, "utf8");
+  } catch (error) {
+    if (missing(error)) return { ...base, text: liveText, liveText, pendingText: null, meta: null, pendingState: { state: "none", reason: null, canReloadLive: false } };
+    return { ok: false, error: `无法读取已有暂存 ${pendingPath}：${String(error?.message ?? error)}` };
+  }
+  // 与实时完全一致说明上次已实际应用，只是清理暂存前中断；无需应用，也不必阻塞保存。
+  if (liveText !== null && pendingText === liveText) {
+    return { ...base, text: liveText, liveText, pendingText, meta: null, pendingState: { state: "already-same", reason: "暂存内容已与实时文件逐字相同，无需应用", canReloadLive: false } };
+  }
+  if (liveText === null) {
+    return { ...base, text: null, liveText, pendingText, meta: null, pendingState: { state: "live-missing", reason: "实时 preset 不存在，只有孤立暂存", canReloadLive: false } };
+  }
+  let metaRaw = null;
+  try {
+    metaRaw = nodeFs.readFileSync(metaPath, "utf8");
+  } catch (error) {
+    if (!missing(error)) return { ok: false, error: `无法读取暂存元数据 ${metaPath}：${String(error?.message ?? error)}` };
+  }
+  if (metaRaw === null) {
+    return { ...base, text: liveText, liveText, pendingText, meta: null, pendingState: { state: "legacy", reason: "暂存缺少元数据（旧版本或上次发布未完成）", canReloadLive: true } };
+  }
+  let meta = null;
+  try { meta = JSON.parse(metaRaw); } catch { meta = null; }
+  if (
+    meta === null ||
+    typeof meta !== "object" ||
+    meta.version !== 1 ||
+    typeof meta.liveSha256 !== "string" ||
+    typeof meta.pendingSha256 !== "string" ||
+    pendingTextSha256(pendingText) !== meta.pendingSha256
+  ) {
+    return { ...base, text: liveText, liveText, pendingText, meta, pendingState: { state: "invalid-meta", reason: "暂存正文与元数据摘要不一致或元数据无效", canReloadLive: true } };
+  }
+  if (pendingTextSha256(liveText) !== meta.liveSha256) {
+    return { ...base, text: liveText, liveText, pendingText, meta, pendingState: { state: "live-changed", reason: "实时 preset 已在首次暂存后发生变化，不能再应用旧暂存", canReloadLive: true } };
+  }
+  return { ...base, text: pendingText, liveText, pendingText, meta, pendingState: { state: "active", reason: null, canReloadLive: false } };
+}
+
+/** 旧调用名保留给测试/兼容：只返回生效文本（不可继续的暂存不再遮蔽实时文件）。 */
 function readPresetTextOrNull(file) {
-  return readTextOrNull(`${file}${PENDING_SUFFIX}`) ?? readTextOrNull(file);
+  const state = inspectPendingPreset(file);
+  if (!state.ok) throw new Error(state.error);
+  return state.text;
 }
 
 /** 键名以这些词结尾 ⇒ 视为密钥载体（注意 `headroomTokens` 之类复数不会被误判）。 */
@@ -1394,8 +1604,130 @@ export function sanitizePatch(patch) {
  * 这样「提交了不支持的键」在现有页面（`client.js` 只渲染 `error` 文本）里也一定看得见。
  * 只有显式传 `{strictKeys:false}` 才退回旧行为（保留给离线批处理，仓库内无调用方）。
  */
+function resolvePhysicalTarget(target) {
+  const full = nodePath.resolve(String(target ?? ""));
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  try {
+    return nodeFs.realpathSync(full);
+  } catch (error) {
+    if (!missing(error)) throw error;
+    try {
+      return nodePath.join(nodeFs.realpathSync(nodePath.dirname(full)), nodePath.basename(full));
+    } catch (parentError) {
+      if (!missing(parentError)) throw parentError;
+      return full;
+    }
+  }
+}
+
+function physicalTargetIdentity(target) {
+  const missing = (error) => error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  try {
+    const st = nodeFs.statSync(target);
+    return `inode:${st.dev}:${st.ino}`;
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return `path:${resolvePhysicalTarget(target)}`;
+  }
+}
+
+function presetFileTargetPaths(file) {
+  const pending = `${file}${PENDING_SUFFIX}`;
+  return [file, pending, `${pending}${PENDING_META_SUFFIX}`];
+}
+
+function resolvedTargetIds(paths) {
+  const wanted = new Set();
+  for (const target of paths) {
+    const resolved = resolvePhysicalTarget(target);
+    wanted.add(physicalTargetIdentity(resolved));
+  }
+  return wanted;
+}
+
+function findSharedProfilePresetOwner(home, profile, targets) {
+  const profilesRoot = nodePath.join(home, "profiles");
+  let entries = [];
+  try {
+    entries = nodeFs.readdirSync(profilesRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw new Error(`无法枚举其它 profile 以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
+  }
+  const wantedTargets = resolvedTargetIds(targets);
+  for (const entry of entries) {
+    if (entry.name === profile || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name)) continue;
+    let isReadableDir = entry.isDirectory();
+    if (!isReadableDir && entry.isSymbolicLink()) {
+      // profile 目录别名/符号链接（含 Windows junction）必须纳入隔离检查，不能因 dirent 不是目录就跳过。
+      try {
+        isReadableDir = nodeFs.statSync(nodePath.join(profilesRoot, entry.name)).isDirectory();
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") isReadableDir = false;
+        else throw new Error(`无法解析 profile (${entry.name}) 的目录别名以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
+      }
+    }
+    if (!isReadableDir) continue;
+    let detail;
+    try {
+      detail = findPresetFilesDetailed(home, entry.name, { includePending: true });
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      throw new Error(`无法扫描 profile (${entry.name}) 以确认 preset 目标独立性（${String(error?.message ?? error)}）`);
+    }
+    if (!detail.complete || detail.errors.length > 0) {
+      throw new Error(`无法完整扫描 profile (${entry.name}) 的 preset 目标（${detail.errors[0] ?? "扫描不完整"}）；不能确认目标独立，已拒绝保存`);
+    }
+    const otherPresets = detail.files;
+    for (const other of otherPresets) {
+      const otherIds = resolvedTargetIds(presetFileTargetPaths(other.file));
+      for (const id of otherIds) if (wantedTargets.has(id)) return entry.name;
+    }
+  }
+  return null;
+}
+
+export function assertProfilePresetTargetsIndependent(home, profile, presets) {
+  const seen = [];
+  const describe = (file) => {
+    const targets = presetFileTargetPaths(file);
+    const ids = resolvedTargetIds(targets);
+    const owner = findSharedProfilePresetOwner(home, profile, targets);
+    if (owner !== null) {
+      throw new Error(
+        `当前 profile (${profile}) 的 preset 与 profile (${owner}) 共享同一物理文件或暂存目标（可能是符号链接指向同一 checkout）：为避免一次保存改动另一个 profile 的暂存配置，已拒绝保存`,
+      );
+    }
+    for (const prev of seen) {
+      for (const id of ids) {
+        if (prev.targets.has(id)) {
+          throw new Error(`当前 profile (${profile}) 的多个 preset 指向同一物理文件或暂存目标（${file} 与 ${prev.file}）：已拒绝保存以免互相覆盖`);
+        }
+      }
+    }
+    seen.push({ file, targets: ids });
+  };
+  for (const preset of presets) describe(typeof preset === "string" ? preset : preset.file);
+}
+
 export function saveConfig(patch, options = {}) {
   const home = options.home ?? resolveHome();
+  // 与 apply-pending-preset / 退出钩子共用 home 级锁：发布暂存期间应用脚本不能替换实时 preset，
+  // 也避免另一端按旧实时状态覆盖本次刚保存的新暂存。
+  const lock = acquireHomePatchLock(nodePath.join(home, "cordis.patch.yml"));
+  if (!lock.ok) throw new Error(`无法获取 home patch 锁（${lock.reason}${lock.detail ? `：${lock.detail}` : ""}）；未保存配置`);
+  try {
+    const lease = typeof lock.verify === "function" ? lock.verify() : { ok: true };
+    if (!lease.ok) throw new Error(`home patch 锁校验失败（${lease.reason}${lease.detail ? `：${lease.detail}` : ""}）；未保存配置`);
+    return saveConfigUnlocked(patch, options);
+  } finally {
+    lock.release?.();
+  }
+}
+
+function saveConfigUnlocked(patch, options = {}) {
+  const home = options.home ?? resolveHome();
+  const profile = typeof options.profile === "string" && options.profile.trim() !== "" ? options.profile.trim() : "desktop";
   const { patch: clean, skipped } = sanitizePatch(patch);
   if (skipped.length > 0 && options.strictKeys !== false) {
     const error = new Error(`不支持的配置键：${skipped.join("、")}（只有 ${Object.keys(DEFAULTS).length} 个已知键可以通过页面写入，这些键一个都没写）`);
@@ -1406,58 +1738,305 @@ export function saveConfig(patch, options = {}) {
     // ★ T62：`label` 在本文件从未定义。这里要打印的是**键名**（不是值），直接用 `key` 即可。
     if (SECRET_KEY_RE.test(key)) throw new Error(`含密钥的键不允许通过页面写入：${key}`);
   }
-  const presets = findPresetFiles(home).filter((p) => p.text.includes(ENTRY_ID));
+  // 第三方接管的授权读的是当前 profile：若用户层 patch 显式写了 foreignPresets，
+  // 它会压过 bundle preset；此时不能把保存结果假装成“已修改当前授权”，明确让用户改来源。
+  if (Object.prototype.hasOwnProperty.call(clean, "foreignPresets")) {
+    const foreignState = readForeignPresetsSpecState(home, profile);
+    if (foreignState.error !== null) {
+      throw new Error(`无法确认当前 profile (${profile}) 的 foreignPresets 配置来源（${foreignState.error}）；修复读取问题前不会保存该项`);
+    }
+    if (foreignState.source === "user") {
+      const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
+      throw new Error(`当前 profile (${profile}) 的用户层 patch 显式定义了 foreignPresets（优先级高于 bundle preset）：请直接修改 ${userPatch}`);
+    }
+  }
+  const detail = findPresetFilesDetailed(home, profile);
+  if (!detail.complete || detail.errors.length > 0) {
+    throw new Error(`无法完整发现当前 profile (${profile}) 的 preset 目标：${detail.errors[0] ?? "扫描不完整"}；拒绝暂存整次保存`);
+  }
+  const presets = detail.files.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
   if (presets.length === 0) throw new Error(`没有找到含 ${ENTRY_ID} 的 preset（先跑 install）`);
   const changed = [];
   const staged = [];
   const pruned = [];
+  const discardedPending = [];
+  const staleCleanup = [];
   let backup = null;
   let backupSkipped = null;
   let lastConfig = null;
+  const allowReloadLive = options.pendingRecovery === "reload-live";
+  const recoveryVersion = () => pendingRecoveryVersionForFiles(presets.map((preset) => preset.file));
+  const currentRecoveryVersion = recoveryVersion();
+  const assertRecoveryVersionAtCommit = () => {
+    if (!allowReloadLive) return;
+    const latestVersion = recoveryVersion();
+    if (latestVersion !== currentRecoveryVersion) {
+      const error = new Error("暂存内容在确认后已发生变化：请刷新表单并重新确认后再保存");
+      error.code = "pending-recovery-changed";
+      error.canReloadLive = true;
+      error.pendingRecoveryVersion = latestVersion;
+      throw error;
+    }
+  };
+  if (allowReloadLive) {
+    const suppliedVersion = typeof options.pendingRecoveryVersion === "string" ? options.pendingRecoveryVersion : "";
+    if (suppliedVersion === "" || suppliedVersion !== currentRecoveryVersion) {
+      const error = new Error(
+        suppliedVersion === ""
+          ? "缺少暂存版本确认：请刷新表单后重新确认是否丢弃旧暂存"
+          : "暂存内容在确认后已发生变化：请刷新表单并重新确认后再保存",
+      );
+      error.code = suppliedVersion === "" ? "pending-recovery-version-required" : "pending-recovery-changed";
+      error.canReloadLive = true;
+      error.pendingRecoveryVersion = currentRecoveryVersion;
+      throw error;
+    }
+  }
+  // 先解析并校验**全部**目标（语法、密钥、同值跳过），任何一项失败都在写任何备份/暂存前抛错，
+  // 避免被拒绝的保存留下前几个 preset 的 .pending 被之后的 apply 命令应用。
+  const plans = [];
   for (const preset of presets) {
-    const parsed = parseEngineBlock(preset.text);
-    if (parsed === null) continue;
+    const state = inspectPendingPreset(preset.file);
+    if (!state.ok) throw new Error(state.error);
+    const pendingPath = state.pendingPath;
+    const metaPath = state.metaPath;
+    const pstate = state.pendingState?.state ?? "none";
+    let editText;
+    let liveSha256;
+    let backupText;
+    if (pstate === "active") {
+      editText = state.pendingText;
+      liveSha256 = state.meta.liveSha256;
+      backupText = state.pendingText;
+    } else {
+      if (state.liveText === null) throw new Error(`实时 preset 不存在，无法从最新内容保存：${preset.file}`);
+      editText = state.liveText;
+      liveSha256 = pendingTextSha256(state.liveText);
+      backupText = state.liveText;
+      if (pstate === "legacy" || pstate === "invalid-meta" || pstate === "live-changed") {
+        const label = pstate === "live-changed" ? "实时 preset 已在首次暂存后发生变化" : state.pendingState.reason;
+        if (!allowReloadLive) {
+          const error = new Error(`已有暂存无法继续应用（${label}）：请确认丢弃旧暂存并从最新实时配置重新加载后再保存；实时 preset 本身不会被覆盖`);
+          error.code = `pending-${pstate}`;
+          error.canReloadLive = true;
+          error.pendingRecoveryVersion = recoveryVersion();
+          throw error;
+        }
+        discardedPending.push(pendingPath);
+        staleCleanup.push({ pendingPath, metaPath, file: preset.file });
+      }
+    }
+    const parsed = parseEngineBlock(editText);
+    if (parsed === null) {
+      const presence = engineBlockPresence(editText);
+      if (presence.status === "uncertain") {
+        throw new Error(`无法确认 ${preset.file} 的引擎块结构（${presence.reason ?? "存在无法解码的结构键"}）；已中止整批保存，未发布任何暂存`);
+      }
+      continue;
+    }
+    if (parsed.configError) {
+      throw new Error(`无法安全解析 ${preset.file} 的引擎配置块（${parsed.configError}）；拒绝暂存以免丢失其它字段`);
+    }
     const next = { ...parsed.config, ...clean };
     lastConfig = next;
-    const block = renderEngineBlock(next, parsed.indent, parsed.commentLines);
-    // ★ C664：`preset.text` 已是生效文本（pending 优先）⇒ 同值判断天然正确。
-    const text = preset.text.replace(parsed.raw, block);
-    if (text === preset.text) continue;
-    const pendingPath = `${preset.file}${PENDING_SUFFIX}`;
-    // 密钥面：源文件里已有密钥样式 ⇒ 不复制整份文件（否则每个备份都是明文副本）。
-    // 新块里出现源文件没有的密钥样式 ⇒ 直接拒绝写（防止页面把密钥带进来）。
-    const secretInSource = findSecretLike(preset.text);
+    // 只替换本次编辑的字段行，成员外层字段（如 name 上的 YAML 锚点）、未编辑配置与注释原文保持不变；
+    // 无法确认如何保留原文时拒绝暂存，绝不整块重写导致锚点/外部字段丢失。
+    const updated = patchEngineBlockConfigRaw(parsed, clean);
+    if (!updated.ok) {
+      throw new Error(`无法在保留原文的前提下更新 ${preset.file} 的引擎配置：${updated.error}；拒绝暂存以免丢失其它字段`);
+    }
+    const block = updated.raw;
+    // 按原文行范围替换（保留 CRLF/块尾分隔换行）；直接字符串替换找不到 LF 化后的 raw 会静默丢弃修改。
+    const text = replaceEngineBlockRaw(editText, parsed, block);
+    if (text === null) throw new Error(`无法按原文行范围替换 ${preset.file} 的引擎配置块；拒绝暂存`);
+    if (text === editText) continue;
+    const secretInSource = findSecretLike(editText);
     const secretInNew = findSecretLike(block).filter((key) => !secretInSource.includes(key));
     if (secretInNew.length > 0) {
       throw new Error(`拒绝写入疑似密钥（${secretInNew.join("、")}）：密钥不得进 preset，也不得进备份`);
     }
-    if (secretInSource.length > 0) {
-      backupSkipped = {
-        file: preset.file,
-        keys: [...new Set(secretInSource)],
-        reason: "preset 含疑似密钥，已跳过明文备份（旧备份也不会被这份密钥覆盖）",
-      };
-    } else {
-      // 同一毫秒内多次保存（或一次保存命中多个 preset）时也不能互相覆盖。
+    plans.push({ preset, text, pendingPath, metaPath, secretInSource, liveSha256, pendingSha256: pendingTextSha256(text), backupText });
+  }
+  // 配置/语法全部校验通过后再做跨 profile 物理目标独立性检查（只读，不写盘）；
+  // 范围覆盖本次将写入（正文/meta）以及只清理旧暂存（reload 且正文未变）的全部目标，
+  // 这样非法配置优先报自己的解析错误，也不会在无新写入计划时误删另一 profile 的暂存。
+  const isolationFiles = new Set();
+  for (const plan of plans) isolationFiles.add(plan.preset.file);
+  for (const item of staleCleanup) isolationFiles.add(item.file);
+  if (isolationFiles.size > 0) assertProfilePresetTargetsIndependent(home, profile, [...isolationFiles].map((file) => ({ file })));
+
+  const readSnapshot = (filePath) => {
+    try {
+      const data = nodeFs.readFileSync(filePath);
+      let mode = null;
+      try { mode = nodeFs.statSync(filePath).mode & 0o777; } catch { /* 权限读取失败交给默认 */ }
+      return { exists: true, data, mode };
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return { exists: false, data: null, mode: null };
+      throw error;
+    }
+  };
+  const restoreSnapshot = (filePath, snapshot) => {
+    if (!snapshot.exists) {
+      nodeFs.rmSync(filePath, { force: true });
+      return;
+    }
+    const restoreTmp = `${filePath}.restore-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    nodeFs.writeFileSync(restoreTmp, snapshot.data, { mode: 0o600 });
+    if (snapshot.mode !== null && snapshot.mode !== undefined) {
+      try { nodeFs.chmodSync(restoreTmp, snapshot.mode); } catch { /* 尽力保留权限 */ }
+    }
+    nodeFs.renameSync(restoreTmp, filePath);
+  };
+  const cleanupTemp = (tmp) => { try { nodeFs.rmSync(tmp, { force: true }); } catch { /* 保留原错误 */ } };
+
+  // 先把所有 presets 的正文与元数据都写到临时文件；这一阶段不动任何最终路径。
+  const prepared = [];
+  try {
+    for (let index = 0; index < plans.length; index += 1) {
+      const plan = plans[index];
+      const stamp = `${process.pid}-${Date.now()}-${index}`;
+      const tmpPending = `${plan.pendingPath}.tmp-${stamp}`;
+      const tmpMeta = `${plan.metaPath}.tmp-${stamp}`;
+      // 先登记再写：正文写成功、meta 写失败时 catch 也能清掉已落盘的临时正文。
+      prepared.push({ plan, tmpPending, tmpMeta });
+      nodeFs.writeFileSync(tmpPending, plan.text, { encoding: "utf8", mode: 0o600 });
+      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256: plan.liveSha256, pendingSha256: plan.pendingSha256 }), { encoding: "utf8", mode: 0o600 });
+    }
+  } catch (error) {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    throw error;
+  }
+
+  const published = [];
+  const publishMove = (tmp, finalPath) => {
+    const snapshot = readSnapshot(finalPath);
+    // 暂存可能从实时文件重载未编辑内容：始终以 0600 私有权限发布，绝不因旧暂存是 0644 而放宽。
+    try { nodeFs.chmodSync(tmp, 0o600); } catch { /* 临时文件已按 0600 创建 */ }
+    nodeFs.renameSync(tmp, finalPath);
+    published.push({ path: finalPath, snapshot });
+  };
+  const rollbackPublished = () => {
+    const failures = [];
+    for (const item of [...published].reverse()) {
+      try { restoreSnapshot(item.path, item.snapshot); } catch (error) { failures.push(String(error?.message ?? error)); }
+    }
+    return failures;
+  };
+
+  // 提交边界复核：规划/临时文件写入期间其他受支持写入者可能替换了待处理暂存；
+  // 版本一旦变化，丢弃本次计划并保留新暂存，要求用户重新确认。
+  try {
+    assertRecoveryVersionAtCommit();
+  } catch (error) {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    throw error;
+  }
+  // 发布阶段全有或全无：任一 rename 失败都把已替换的正文/元数据恢复到旧版本。
+  // 单份暂存也走同一快照回滚，因此 meta rename 失败不会破坏上一份有效暂存。
+  try {
+    for (const item of prepared) {
+      publishMove(item.tmpPending, item.plan.pendingPath);
+      publishMove(item.tmpMeta, item.plan.metaPath);
+    }
+  } catch (error) {
+    const failures = rollbackPublished();
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+    if (failures.length > 0) error.message = `${error.message}；回滚旧暂存失败：${failures.join("；")}`;
+    throw error;
+  } finally {
+    for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
+  }
+
+  // 用户显式确认“丢弃旧暂存并从实时重载”，但本次没有产生新暂存（例如 patch 与实时相同）时，
+  // 仍需清掉旧暂存，避免下一次 apply 继续撞上它；清理失败同样按事务回滚语义处理。
+  const changedFiles = new Set(plans.map((plan) => plan.preset.file));
+  const toClean = staleCleanup.filter((item) => !changedFiles.has(item.file));
+  if (toClean.length > 0) {
+    // 清理也属于同一发布事务：记录进 published，若后续清理或备份失败，
+    // rollbackPublished 会把已删除的旧暂存恢复，同时撤销已发布的新暂存文件。
+    try {
+      if (plans.length === 0) assertRecoveryVersionAtCommit();
+      for (const item of toClean) {
+        for (const path of [item.pendingPath, item.metaPath]) {
+          const snapshot = readSnapshot(path);
+          if (!snapshot.exists) continue;
+          nodeFs.rmSync(path, { force: true });
+          published.push({ path, snapshot });
+        }
+      }
+    } catch (error) {
+      const failures = rollbackPublished();
+      if (failures.length > 0) error.message = `${error.message}；回滚旧暂存/本次新暂存失败：${failures.join("；")}`;
+      throw error;
+    }
+  }
+
+  // 备份与轮转必须等全部暂存事务成功后再做；备份内容取“本次编辑前的真实基线”（旧暂存或实时正文），
+  // 不能用已经提交的新 .pending 顶替，否则备份里会混入刚保存的改动。
+  const backupFailedFiles = new Set();
+  try {
+    for (const plan of plans) {
+      if (plan.secretInSource.length > 0) {
+        backupSkipped = {
+          file: plan.preset.file,
+          keys: [...new Set(plan.secretInSource)],
+          reason: "preset 含疑似密钥，已跳过明文备份（旧备份也不会被这份密钥覆盖）",
+        };
+        continue;
+      }
+      let sourceMode;
+      try {
+        sourceMode = nodeFs.statSync(plan.preset.file).mode & 0o777;
+      } catch (error) {
+        backupSkipped = {
+          file: plan.preset.file,
+          keys: [],
+          reason: `无法读取源 preset 权限，已跳过备份以避免生成更宽权限副本：${String(error?.message ?? error)}`,
+        };
+        backupFailedFiles.add(plan.preset.file);
+        continue;
+      }
       const stamp = `${Date.now()}`;
-      let candidate = `${preset.file}${BACKUP_MARK}${stamp}`;
+      let candidate = `${plan.preset.file}${BACKUP_MARK}${stamp}`;
       let n = 1;
       while (nodeFs.existsSync(candidate)) {
         n += 1;
-        candidate = `${preset.file}${BACKUP_MARK}${stamp}-${n}`;
+        candidate = `${plan.preset.file}${BACKUP_MARK}${stamp}-${n}`;
+      }
+      published.push({ path: candidate, snapshot: { exists: false, data: null } });
+      try {
+        nodeFs.writeFileSync(candidate, plan.backupText, { encoding: "utf8", mode: sourceMode });
+        nodeFs.chmodSync(candidate, sourceMode);
+      } catch (error) {
+        try { nodeFs.rmSync(candidate, { force: true }); } catch { /* 清理失败交给后续回滚快照 */ }
+        backupSkipped = {
+          file: plan.preset.file,
+          keys: [],
+          reason: `备份权限保持失败，已清理备份并跳过：${String(error?.message ?? error)}`,
+        };
+        backupFailedFiles.add(plan.preset.file);
+        continue;
       }
       backup = candidate;
-      // ★ C664：备份源 pending 优先 —— 保存不再改实时文件，备份实时文件会让连存 8 次的备份完全一样。
-      nodeFs.copyFileSync(nodeFs.existsSync(pendingPath) ? pendingPath : preset.file, backup);
-      pruned.push(...pruneBackups(preset.file, options.backupKeep ?? BACKUP_KEEP));
     }
-    // ★ C664：写 staging，不写实时文件。
-    nodeFs.writeFileSync(pendingPath, text, "utf8");
-    staged.push({ file: preset.file, pending: pendingPath });
-    changed.push(preset.file);
+    for (const plan of plans) {
+      if (plan.secretInSource.length === 0 && !backupFailedFiles.has(plan.preset.file)) {
+        pruned.push(...pruneBackups(plan.preset.file, options.backupKeep ?? BACKUP_KEEP));
+      }
+    }
+  } catch (error) {
+    const failures = rollbackPublished();
+    if (failures.length > 0) error.message = `${error.message}；回滚旧暂存/清理新备份失败：${failures.join("；")}`;
+    throw error;
+  }
+  for (const plan of plans) {
+    staged.push({ file: plan.preset.file, pending: plan.pendingPath, meta: plan.metaPath });
+    changed.push(plan.preset.file);
   }
   const described = describeConfig(lastConfig ?? {});
   return {
+    profile,
     changed,
     staged,
     /** ★ C664：页面写入只到 staging ⇒ 本次运行内什么都没生效。 */
@@ -1466,6 +2045,7 @@ export function saveConfig(patch, options = {}) {
     backup,
     backupSkipped,
     prunedBackups: pruned,
+    discardedPending,
     restartRequired: changed.length > 0,
     // 写完之后「引擎会拿到的生效值」（关闭缺口 B4：页面据此显示真实生效值，而不是文件里有没有）
     effectiveConfig: described.effective,
@@ -1482,37 +2062,933 @@ export function saveConfig(patch, options = {}) {
  * 退出时同步写一个小文件，不改运行中的树。下次启动即接管 —— 用户不需要跑任何命令。
  */
 let homePatchHealScheduled = false;
-function scheduleHomePatchHeal(ctx) {
+/**
+ * 从 preset 文本里读 `foreignPresets`（配置在引擎块的 `config:` 里）。
+ *
+ * 不解析 YAML：preset 里有 `!!js` 表达式，round-trip 会改写语义。这里按行缩进只读
+ * `- id: gokifu-compact` 块中 `config:` 的直接字段，忽略块标量/嵌套内容里的示例；
+ * 标量只允许同一行，引号外的行尾注释不算值。抓不到就当关闭。
+ */
+function parseForeignPresetScalarInfo(rawRest) {
+  const raw = String(rawRest ?? "").replace(/^[ \t]+/, "");
+  if (raw === "" || raw.startsWith("#")) return { value: "", quoted: false };
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    let value = "";
+    let closed = false;
+    let i = 1;
+    for (; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        const esc = raw[i + 1];
+        const simple = {
+          0: "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r",
+          e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029",
+        };
+        if (Object.prototype.hasOwnProperty.call(simple, esc)) {
+          value += simple[esc];
+          i += 1;
+          continue;
+        }
+        const hexLen = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
+        if (hexLen > 0) {
+          const hex = raw.slice(i + 2, i + 2 + hexLen);
+          if (hex.length !== hexLen || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+          const cp = Number.parseInt(hex, 16);
+          if (!Number.isFinite(cp) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+          value += String.fromCodePoint(cp);
+          i += 1 + hexLen;
+          continue;
+        }
+        if (esc === "\n" || esc === "\r") {
+          let j = i + 2;
+          if (esc === "\r" && raw[j] === "\n") j += 1;
+          while (j < raw.length && (raw[j] === " " || raw[j] === "\t")) j += 1;
+          i = j - 1;
+          continue;
+        }
+        // YAML 双引号里未登记的转义不是「去掉反斜杠」：拒绝解析，保留旧覆盖并报配置错误。
+        return null;
+      }
+      if (quote === '"' && (ch === "\n" || ch === "\r")) {
+        // YAML 双引号内未转义换行：折叠成空格，并吞掉下一行缩进。
+        if (ch === "\r" && raw[i + 1] === "\n") i += 1;
+        while (raw[i + 1] === " " || raw[i + 1] === "\t") i += 1;
+        value += " ";
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        break;
+      }
+      value += ch;
+    }
+    if (!closed) return null;
+    if (!/^[ \t\r\n]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
+    // 引号内空白是 YAML 字符串的一部分，不能 trim（否则 "\tall" 会被误当成全选 all）。
+    return { value, quoted: true };
+  }
+  // 无引号 YAML 标量中只有空白后的 `#` 才是注释；`all#draft` 是完整字符串。
+  const hash = raw.search(/[ \t]#/);
+  const plainValue = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
+  // 未加引号的流映射/流集合不是字符串 ID/开关值：返回 null 走错误路径保留旧覆盖。
+  if (plainValue.startsWith("{") || plainValue.startsWith("[")) return null;
+  return { value: plainValue, quoted: false };
+}
+
+function parseForeignPresetScalar(rawRest) {
+  return parseForeignPresetScalarInfo(rawRest)?.value ?? null;
+}
+
+/** 解析 flow 集合中的一项标量（支持空数组/空值显式关闭）。 */
+function parseForeignPresetValue(rawRest) {
+  const flowRaw = stripFlowComments(String(rawRest ?? "")).trim();
+  // flow 列表必须在通用标量截断之前处理：多行列表里的行尾 `# 注释` 不能把后续行一并裁掉。
+  if (flowRaw.startsWith("[")) {
+    if (!flowRaw.endsWith("]")) return null;
+    const inner = flowRaw.slice(1, -1).trim();
+    if (inner === "") return "";
+    const parts = splitFlowTopLevel(inner, ",");
+    // 嵌套集合（如 [[all]] / [{all: true}]）不是合法 ID 列表；报配置错误，绝不当成标量清掉旧覆盖。
+    if (parts.some((part) => /^[ 	]*[\[{]/.test(part))) return null;
+    const parsedParts = parts.map((part) => parseForeignPresetScalar(part));
+    if (parsedParts.some((part) => part === null)) return null; // 任一元素解析失败都报配置错误，绝不退化成空列表
+    return parsedParts.filter((part) => part !== "").join(",");
+  }
+  const info = parseForeignPresetScalarInfo(rawRest);
+  if (info === null) return null;
+  // 带引号的值始终是 YAML 字符串：保留引号内首尾空白与换行折叠结果，`'[all]'` 不是 flow 列表；
+  // 裸 all 与带引号的 "all" 仍按明确的全选值返回。
+  if (info.quoted) return info.value;
+  const value = stripFlowComments(info.value).trim();
+  // 块标量（`|` / `>`）无法用单行标量语义表示；不静默当成字面值 "|"。
+  if (value.startsWith("|") || value.startsWith(">")) return null;
+  if (value === "[]" || value === "null" || value === "~") return "";
+  return value;
+}
+
+/** 引号外 YAML 注释：只有空白后的 `#` 才开始注释（`all#draft` 保留）；保留换行供多行 flow 继续扫描。 */
+function stripFlowComments(text) {
+  const src = String(text ?? "");
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote !== null) {
+      out += ch;
+      if (quote === "'" && ch === "'" && src[i + 1] === "'") { out += src[i + 1]; i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < src.length) { out += src[i + 1]; i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; out += ch; continue; }
+    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      if (i < src.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function splitFlowTopLevel(text, sep) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === sep && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter((part) => part !== "");
+}
+
+function flowCollectionClosed(text) {
+  const src = String(text ?? "");
+  let depth = 0;
+  let quote = null;
+  let seenOpen = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && src[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < src.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "#" && (i === 0 || /\s/.test(src[i - 1]))) {
+      const nl = src.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl; // 只跳过当前行注释，继续扫描多行 flow 集合
+      continue;
+    }
+    if (ch === "[" || ch === "{") { depth += 1; seenOpen = true; }
+    else if (ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+      if (seenOpen && depth === 0) return true;
+    }
+  }
+  return seenOpen && depth === 0;
+}
+
+function parseInlineFlowMap(rawRest) {
+  let text = stripFlowComments(String(rawRest ?? "")).trim();
+  if (!text.startsWith("{")) return null;
+  const end = text.lastIndexOf("}");
+  if (end < 0) return null;
+  text = text.slice(1, end);
+  const map = new Map();
+  for (const entry of splitFlowTopLevel(text, ",")) {
+    let quote = null;
+    let depth = 0;
+    let colon = -1;
+    for (let i = 0; i < entry.length; i += 1) {
+      const ch = entry[i];
+      if (quote !== null) {
+        if (quote === "'" && ch === "'" && entry[i + 1] === "'") { i += 1; continue; }
+        if (quote === '"' && ch === "\\" && i + 1 < entry.length) { i += 1; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "[" || ch === "{") depth += 1;
+      else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      else if (ch === ":" && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    const keyRaw = entry.slice(0, colon).trim();
+    const keyScalar = parseForeignPresetScalar(keyRaw);
+    const key = keyScalar === null ? keyRaw.replace(/^["']|["']$/g, "") : keyScalar;
+    if (key !== "") map.set(key, entry.slice(colon + 1));
+  }
+  return map;
+}
+
+/** 把 `key: rest` 行按引号外的第一个冒号拆开（只用于直接配置键扫描）。 */
+function splitDirectMappingEntry(content) {
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    if (quote !== null) {
+      if (quote === "'" && ch === "'" && content[i + 1] === "'") { i += 1; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < content.length) { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === ":" && depth === 0) {
+      const key = parseForeignPresetScalar(content.slice(0, i));
+      if (key === null || key === "") return null;
+      return { key, rest: content.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
+/** 双引号标量是否在当前文本里闭合（正确处理反斜杠转义）。 */
+function doubleQuotedClosed(text) {
+  let started = false;
+  let escaped = false;
+  for (const ch of String(text ?? "")) {
+    if (!started) {
+      if (ch === '"') started = true;
+      else if (ch !== " " && ch !== "\t") return true; // 不是双引号标量，交给普通解析
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') return true;
+  }
+  return false;
+}
+
+function sequenceIdValueAtLine(line) {
+  const seq = /^[ \t]*-[ \t]+(.*)$/.exec(String(line ?? ""));
+  const body = seq === null ? String(line ?? "").replace(/^[ \t]+/, "") : seq[1];
+  const entry = splitDirectMappingEntry(body);
+  if (entry === null || entry.key !== "id") return null;
+  return parseForeignPresetScalar(entry.rest);
+}
+
+/** preset 块内真实插件成员（含 group 递归）里的引擎条目；返回 idIndex → 成员范围元数据。 */
+function presetEngineMemberEntries(presetLines, offset = 0) {
+  const entries = new Map();
+  const found = findCompactionPluginMembers(presetLines);
+  if (found.uncertain === true) {
+    Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    return entries;
+  }
+  if (!found.structured) return entries;
+  const tracker = createBlockScalarTracker();
+  const kinds = presetLines.map((line) => tracker.skipLineKind(line));
+  const leadOf = (line) => (/^[ \t]*/.exec(String(line ?? "")) ?? [""])[0].length;
+  for (const member of found.members) {
+    if (sequenceIdValueAtLine(presetLines[member.idIndex] ?? "") !== "gokifu-compact") continue;
+    let end = presetLines.length;
+    for (let j = member.startIndex + 1; j < presetLines.length; j += 1) {
+      const line = presetLines[j];
+      if (line.trim() === "" || line.trim().startsWith("#")) continue;
+      const kind = kinds[j];
+      if (kind?.blockScalar && kind.propertyLine !== true) continue;
+      if (leadOf(line) < member.fieldIndent) { end = j; break; }
+    }
+    entries.set(offset + member.idIndex, {
+      startIndex: offset + member.startIndex,
+      idIndex: offset + member.idIndex,
+      seqIndent: leadOf(presetLines[member.startIndex] ?? ""),
+      fieldIndent: member.fieldIndent,
+      endIndex: offset + end,
+    });
+  }
+  return entries;
+}
+
+/** 仅按结构位置找出真实顶层引擎条目或 preset 直接引擎成员的条目范围，示例对象不算。 */
+function structuralForeignPresetEntries(text, lines, skip) {
+  const entries = new Map();
+  const source = String(text ?? "").replace(/\r\n/g, "\n");
+  // 顶层条目先按真实条目边界切块，再从直接字段读取 id：支持独占短横、name 在 id 前，排除嵌套示例。
+  for (const block of splitTopLevelBlocks(source).blocks) {
+    if (block.start >= lines.length) continue;
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id === "gokifu-compact") {
+      const idField = parsed.fields.find((field) => field.key === "id");
+      if (idField === undefined) continue;
+      entries.set(block.start + idField.lineIndex, {
+        startIndex: block.start,
+        idIndex: block.start + idField.lineIndex,
+        seqIndent: 0,
+        fieldIndent: parsed.keyIndent ?? 0,
+        endIndex: Math.min(lines.length, block.end + 1),
+      });
+      continue;
+    }
+    if (parsed.id === null || !parsed.id.startsWith("preset-")) continue;
+    const blockEntries = presetEngineMemberEntries(block.lines, block.start);
+    if (blockEntries.uncertain === true) Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    for (const [idIndex, entry] of blockEntries) entries.set(idIndex, entry);
+  }
+  for (const block of extractPresetBlocks(source)) {
+    if (block.indent === 0) continue; // 顶层条目已由 splitTopLevelBlocks 按真实条目边界处理
+    const blockStart = Number.isInteger(block.startLine) ? block.startLine : -1;
+    if (blockStart < 0 || blockStart >= lines.length) continue;
+    const blockEntries = presetEngineMemberEntries(block.lines, blockStart);
+    if (blockEntries.uncertain === true) Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    for (const [idIndex, entry] of blockEntries) {
+      entries.set(idIndex, entry);
+    }
+  }
+  return entries;
+}
+
+/** 兼容只给行号集合的内部调用：把行号解析为最小条目范围（无成员结构时）。 */
+function entriesFromAllowedIdStarts(lines, allowedIdStarts) {
+  const entries = new Map();
+  for (const i of allowedIdStarts) {
+    const line = lines[i];
+    if (typeof line !== "string") continue;
+    const seq = /^([ \t]*)-[ \t]+(.*)$/.exec(line);
+    let seqIndent = 0;
+    let fieldIndent;
+    let body;
+    if (seq !== null) {
+      seqIndent = seq[1].length;
+      fieldIndent = seqIndent + ((/^[ \t]*-[ \t]*/.exec(line.slice(seqIndent)) ?? ["- "])[0].length);
+      body = seq[2];
+    } else {
+      const plain = /^([ \t]*)(.*)$/.exec(line);
+      fieldIndent = plain[1].length;
+      body = plain[2];
+    }
+    const direct = splitDirectMappingEntry(body);
+    if (direct === null || direct.key !== "id" || parseForeignPresetScalar(direct.rest) !== "gokifu-compact") continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (next.trim() === "" || next.trim().startsWith("#")) continue;
+      const lead = (/^[ \t]*/.exec(next) ?? [""])[0].length;
+      if (lead < fieldIndent) { end = j; break; }
+    }
+    entries.set(i, { startIndex: i, idIndex: i, seqIndent, fieldIndent, endIndex: end });
+  }
+  return entries;
+}
+
+/** 从任一 patch/preset 文本抓引擎 `config:` 直接配置的 `foreignPresets`（含引号 ID / 内联 config / 显式关闭）。 */
+function matchForeignPresetsSpecDetailed(text, options = {}) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const scalars = createBlockScalarTracker();
+  const scalarKinds = lines.map((line) => scalars.skipLineKind(line));
+  const skip = scalarKinds.map((kind) => kind.skip === true);
+  const allowedEntries = options.allowedEntries instanceof Map
+    ? options.allowedEntries
+    : options.allowedIdStarts instanceof Set
+      ? entriesFromAllowedIdStarts(lines, options.allowedIdStarts)
+      : structuralForeignPresetEntries(text, lines, skip);
+  if (allowedEntries.uncertain === true) {
+    return { found: true, value: null, error: "引擎成员结构键无法确认，无法安全读取 config.foreignPresets" };
+  }
+  for (const [i, entry] of allowedEntries) {
+    if (skip[i]) continue;
+    const blockIndent = entry.seqIndent ?? 0;
+    let directIndent = entry.fieldIndent ?? null;
+    let configIndex = -1;
+    let configInlineRest = null;
+    for (let j = entry.startIndex; j < entry.endIndex; j += 1) {
+      // 块标量正文不是成员字段；头/属性行保留，`config: |` 要进入既不支持的错误路径。
+      const kind = scalarKinds[j];
+      if (kind?.blockScalar && kind.propertyLine !== true) continue;
+      const inner = lines[j];
+      if (inner.trim() === "") continue;
+      if (j === entry.startIndex) {
+        const first = /^[ \t]*-[ \t]*(.*)$/.exec(inner);
+        if (first === null) continue;
+        const direct = splitDirectMappingEntry(first[1]);
+        if (direct !== null && direct.key === "config") {
+          configIndex = j;
+          configInlineRest = direct.rest.trim();
+          break;
+        }
+        continue;
+      }
+      const innerLead = inner.match(/^[ \t]*/)[0].length;
+      const innerContent = inner.slice(innerLead);
+      if (innerContent.startsWith("#")) continue;
+      if (innerLead <= blockIndent) break;
+      if (directIndent === null) directIndent = innerLead;
+      if (innerLead === directIndent) {
+        const direct = splitDirectMappingEntry(innerContent);
+        if (direct !== null && direct.key === "config") {
+          configIndex = j;
+          configInlineRest = direct.rest.trim();
+          break;
+        }
+      }
+    }
+    if (configIndex < 0) continue;
+    const configIndent = /^[ \t]*/.exec(lines[configIndex])[0].length;
+    if (configInlineRest !== null && configInlineRest.startsWith("{") && !configInlineRest.startsWith("#")) {
+      let inlineText = configInlineRest;
+      if (!flowCollectionClosed(inlineText)) {
+        let j = configIndex + 1;
+        while (j < entry.endIndex && !flowCollectionClosed(inlineText)) {
+          const next = lines[j];
+          if (next.trim() === "") { inlineText += "\n"; j += 1; continue; }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= configIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
+          inlineText += "\n" + next;
+          j += 1;
+        }
+        if (!flowCollectionClosed(inlineText)) {
+          return { found: true, value: null, error: "内联 config 映射未闭合，无法读取 config.foreignPresets" };
+        }
+      }
+      const map = parseInlineFlowMap(inlineText);
+      if (map === null) return { found: true, value: null, error: "无法解析内联 config 映射" };
+      if (!map.has("foreignPresets")) continue;
+      const value = parseForeignPresetValue(map.get("foreignPresets"));
+      if (value === null) return { found: true, value: null, error: "无法解析内联 config.foreignPresets 标量" };
+      return { found: true, value, error: null };
+    }
+    if (configInlineRest !== null && configInlineRest !== "" && !configInlineRest.startsWith("#")) {
+      // config 不是块映射也不是可识别的 flow map：不静默当作未配置。
+      return { found: true, value: null, error: "config 写法无法识别（既不是块映射也不是内联映射）" };
+    }
+    let fieldIndent = null;
+    for (let k = configIndex + 1; k < entry.endIndex; k += 1) {
+      const inner = lines[k];
+      if (inner.trim() === "") continue;
+      const innerLead = inner.match(/^[ \t]*/)[0].length;
+      const innerContent = inner.slice(innerLead);
+      if (innerContent.startsWith("#")) continue;
+      if (innerLead <= configIndent) break;
+      if (fieldIndent === null) fieldIndent = innerLead;
+      if (innerLead !== fieldIndent) continue; // 嵌套 map / 块标量正文里的同名字样不算直接配置
+      const direct = splitDirectMappingEntry(innerContent);
+      if (direct === null || direct.key !== "foreignPresets") continue;
+      let fieldRest = direct.rest;
+      let consumedNextLines = false;
+      const inlineFieldRest = fieldRest.trim();
+      if (inlineFieldRest === "" || inlineFieldRest.startsWith("#")) {
+        // 下一行缩进标量（如 `foreignPresets:\n  all`）：只收集比字段更深缩进、且不是兄弟键/列表项的行。
+        const continued = [];
+        for (let j = k + 1; j < entry.endIndex; j += 1) {
+          const next = lines[j];
+          if (next.trim() === "") continue;
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          const nextContent = next.slice(nextLead);
+          if (nextContent.startsWith("#")) continue;
+          if (nextLead <= fieldIndent) break;
+          continued.push(nextContent);
+        }
+        if (continued.length > 0) {
+          const first = continued[0].trim();
+          if (/^[-?]/.test(first) && !/^-?[0-9]/.test(first)) {
+            return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（块序列/映射写法）" };
+          }
+          if (first.startsWith("|") || first.startsWith(">")) {
+            return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（块标量不支持）" };
+          }
+          if (first.startsWith("[") || first.startsWith("{") || first.startsWith('"') || first.startsWith("'")) {
+            fieldRest = continued.join("\n");
+          } else {
+            fieldRest = continued.map((line) => line.trim()).join(" ");
+          }
+          consumedNextLines = true;
+        }
+      }
+      // 同一行已有普通标量文本，后面的更深缩进行是 YAML 折行续行（例如 `preset-hub,\n  preset-ops`）：
+      // 必须完整收集；遇到有歧义的结构/注释后无法确认值时返回解析错误，保留旧覆盖而不截断。
+      if (!consumedNextLines && inlineFieldRest !== "" && !inlineFieldRest.startsWith("#")
+          && !/^[\[{'"]/.test(inlineFieldRest) && !/^[|>]/.test(inlineFieldRest)) {
+        const continued = [];
+        let ambiguous = false;
+        const inlineHasComment = /[ \t]#/.test(inlineFieldRest);
+        for (let j = k + 1; j < entry.endIndex; j += 1) {
+          const next = lines[j];
+          if (next.trim() === "") continue;
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          const nextContent = next.slice(nextLead);
+          if (nextContent.startsWith("#")) continue;
+          if (nextLead <= fieldIndent) break;
+          const trimmedNext = nextContent.trim();
+          if (/^[-?](?:\s|$)/.test(trimmedNext) || /^[|>]/.test(trimmedNext) || /^[\[\]{}]/.test(trimmedNext)
+              || /^[A-Za-z0-9_.-]+\s*:(?:\s|$)/.test(trimmedNext)) {
+            ambiguous = true;
+            break;
+          }
+          continued.push(trimmedNext);
+        }
+        if (ambiguous || (inlineHasComment && continued.length > 0)) {
+          return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（续行存在歧义）" };
+        }
+        if (continued.length > 0) {
+          fieldRest = [inlineFieldRest, ...continued].join(" ");
+          consumedNextLines = true;
+        }
+      }
+      const trimmedFieldRest = fieldRest.trim();
+      // YAML 双引号标量允许跨行：只要还没闭合，就把更深缩进的续行原样并入（保留换行，
+      // 由 parseForeignPresetScalarInfo 处理反斜杠续行或普通换行折叠）。
+      if (!consumedNextLines && (trimmedFieldRest.startsWith("[") || trimmedFieldRest.startsWith("{")) && !flowCollectionClosed(fieldRest)) {
+        let j = k + 1;
+        while (j < entry.endIndex && !flowCollectionClosed(fieldRest)) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            fieldRest += "\n";
+            j += 1;
+            continue;
+          }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
+          fieldRest += "\n" + next;
+          j += 1;
+        }
+        if (!flowCollectionClosed(fieldRest)) {
+          return { found: true, value: null, error: "无法解析 config.foreignPresets 列表（flow 集合未闭合）" };
+        }
+      }
+      if (!consumedNextLines && /^[ \t]*"/.test(fieldRest) && !doubleQuotedClosed(fieldRest)) {
+        let j = k + 1;
+        while (j < entry.endIndex && !doubleQuotedClosed(fieldRest)) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            fieldRest += "\n";
+            j += 1;
+            continue;
+          }
+          const nextLead = next.match(/^[ \t]*/)[0].length;
+          if (nextLead <= fieldIndent && !/^[\]}](?:[ \t]*(?:#.*)?)?$/.test(next.trim())) break;
+          fieldRest += "\n" + next;
+          j += 1;
+        }
+        if (!doubleQuotedClosed(fieldRest)) {
+          return { found: true, value: null, error: "无法解析 config.foreignPresets 标量（双引号未闭合）" };
+        }
+      }
+      const value = parseForeignPresetValue(fieldRest);
+      if (value === null) return { found: true, value: null, error: "无法解析 config.foreignPresets 标量" };
+      return { found: true, value, error: null };
+    }
+  }
+  return { found: false, value: null, error: null };
+}
+
+function matchForeignPresetsSpec(text) {
+  const detail = matchForeignPresetsSpecDetailed(text);
+  return detail.found && detail.error === null ? detail.value : null;
+}
+
+function readUserForeignPresetsState(home, profile = "desktop") {
+  // 用户层 patch 优先：手写配置最常落在这里（doctor 的「用户层 patch 遮蔽」说的就是它）。
+  // 命中就不再看 preset；读取失败（非 ENOENT）必须保留错误，不能当“用户没配置”。
+  const userPatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
+  try {
+    const text = nodeFs.readFileSync(userPatch, "utf8");
+    const hit = matchForeignPresetsSpecDetailed(text);
+    if (hit.found) {
+      if (hit.error !== null) {
+        return { value: "", source: "user", file: userPatch, error: `用户层 patch 的 foreignPresets 写法无法识别：${hit.error}` };
+      }
+      return { value: hit.value, source: "user", file: userPatch, error: null };
+    }
+    return null;
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    return {
+      value: "",
+      source: "default",
+      file: null,
+      error: `无法读取用户层 patch ${userPatch}：${String(error?.message ?? error)}`,
+    };
+  }
+}
+
+/** 收集一份 patch/bundle 文本里按顺序出现的 foreignPresets 声明（含同预设后置覆盖的重置声明）。 */
+function collectForeignPresetDeclarations(text) {
+  const source = String(text ?? "").replace(/\r\n/g, "\n");
+  const lines = source.split("\n");
+  const declarations = [];
+  const topBlocks = splitTopLevelBlocks(source).blocks;
+  // ① 顶层直接引擎条目（`- id: gokifu-compact` / 独占短横 / name 在 id 前）。
+  for (const block of topBlocks) {
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id !== "gokifu-compact") continue;
+    const blockText = block.lines.join("\n");
+    const hit = matchForeignPresetsSpecDetailed(blockText);
+    if (hit.found) declarations.push({ index: block.start, key: "gokifu-compact", hit });
+    else if (parsed.fields.some((field) => field.key === "config")) {
+      declarations.push({ index: block.start, key: "gokifu-compact", reset: true });
+    }
+  }
+  // ② 顶层 preset-* 块（同样按真实顶层条目边界定位）。
+  for (const block of topBlocks) {
+    const parsed = inspectPresetEntryFields(block.lines);
+    if (parsed.id === null || !parsed.id.startsWith("preset-")) continue;
+    const blockText = block.lines.join("\n");
+    const allowedEntries = presetEngineMemberEntries(block.lines, 0);
+    const hit = matchForeignPresetsSpecDetailed(blockText, { allowedEntries });
+    if (hit.found) {
+      declarations.push({ index: block.start, key: parsed.id, hit });
+    } else if (parsed.fields.some((field) => field.key === "config")) {
+      declarations.push({ index: block.start, key: parsed.id, reset: true });
+    }
+  }
+  // ③ 顶层 insert 直接子项（缩进 > 0）。
+  for (const block of extractPresetBlocks(source)) {
+    if (block.indent === 0) continue;
+    const index = Number.isInteger(block.startLine) ? block.startLine : lines.length;
+    const allowedEntries = presetEngineMemberEntries(block.lines, 0);
+    const hit = matchForeignPresetsSpecDetailed(block.text, { allowedEntries });
+    if (hit.found) {
+      declarations.push({ index, key: block.id, hit });
+    } else if (block.inserted === true || hasDirectConfigField(block.text, block.indent, block.keyIndent)) {
+      declarations.push({ index, key: block.id, reset: true });
+    }
+  }
+  declarations.sort((a, b) => a.index - b.index);
+  return declarations;
+}
+
+/** 按 bundle patch 文件顺序计算最终生效的 foreignPresets（同一 preset ID 后置声明胜出）。 */
+function resolvePresetFilesForeignState(presetFiles, extraError = null) {
+  const states = new Map();
+  const order = [];
+  for (const file of Array.isArray(presetFiles) ? presetFiles : []) {
+    if (file === null || typeof file !== "object" || typeof file.text !== "string") continue;
+    const declarations = collectForeignPresetDeclarations(file.text);
+    for (const decl of declarations) {
+      if (decl.reset === true) {
+        if (!states.has(decl.key)) continue; // 没有更早声明时，默认关闭不抢先压过其它 preset 的显式配置
+        states.set(decl.key, { value: "", error: null, file: file.file ?? null });
+        continue;
+      }
+      if (!states.has(decl.key)) order.push(decl.key);
+      states.set(decl.key, { value: decl.hit.value ?? "", error: decl.hit.error ?? null, file: file.file ?? null });
+    }
+  }
+  if (order.length === 0) return null;
+  const state = states.get(order[0]);
+  if (state.error !== null) {
+    const own = `bundle preset 的 foreignPresets 写法无法识别：${state.error}`;
+    return {
+      value: "",
+      source: "preset",
+      file: state.file,
+      error: extraError !== null ? `${extraError}；${own}` : own,
+    };
+  }
+  return { value: state.value, source: "preset", file: state.file, error: extraError };
+}
+
+function readForeignPresetsSpecState(home, profile = "desktop", options = {}) {
+  // ① 用户层 patch 优先；② 用户层没写才用活动 bundle 清单发现 preset（安装器 / make-preset 生成的那份）。
+  // 不读机器级 `$DSH_HOME/cordis.patch.yml`：那是本插件自己写的产物（覆盖行从别人的 preset 抄来）。
+  const userState = options?.userState === undefined ? readUserForeignPresetsState(home, profile) : options.userState;
+  if (userState !== null) return userState;
+  try {
+    const includePending = options?.includePending !== false;
+    if (options?.presetScan !== undefined) {
+      const scan = options.presetScan;
+      if (scan?.complete === false) {
+        return {
+          value: "",
+          source: "default",
+          file: null,
+          error: `无法读取 bundle preset：${scan.errors?.[0] ?? "未知读取错误"}`,
+        };
+      }
+      const presetFiles = Array.isArray(scan?.files) ? scan.files : [];
+      const resolved = resolvePresetFilesForeignState(presetFiles, null);
+      return resolved ?? { value: "", source: "default", file: null, error: null };
+    }
+    let presetFiles;
+    if (Array.isArray(options?.presetFiles)) {
+      presetFiles = options.presetFiles;
+    } else {
+      const profileDir = nodePath.join(home, "profiles", profile);
+      let manifest = options?.manifest;
+      if (manifest === undefined) manifest = readProfileBundlesState(profileDir);
+      let manifestError = null;
+      if (!manifest.ok && manifest.missing !== true) {
+        manifestError = `无法读取当前 profile 的活动 bundle 清单：${manifest.reason}`;
+      }
+      const detailed = findPresetFilesDetailed(home, profile, {
+        includePending,
+        allActivePatches: true,
+        manifestChecked: true,
+        bundles: manifest.ok ? manifest.bundles : [],
+      });
+      const detailError = !detailed.complete ? `无法读取 bundle preset：${detailed.errors[0] ?? "未知读取错误"}` : null;
+      if (detailError !== null && manifestError === null) {
+        return { value: "", source: "default", file: null, error: detailError };
+      }
+      presetFiles = detailed.files;
+      if (manifestError !== null) {
+        // 清单错误与详细发现错误都要保留，不能后续错误覆盖前者。
+        const combinedError = detailError === null ? manifestError : `${manifestError}；${detailError}`;
+        const resolved = resolvePresetFilesForeignState(presetFiles, combinedError);
+        if (resolved !== null) return resolved;
+        return {
+          value: "",
+          source: "default",
+          file: null,
+          error: combinedError,
+        };
+      }
+    }
+    const resolved = resolvePresetFilesForeignState(presetFiles, null);
+    if (resolved !== null) return resolved;
+  } catch (error) {
+    return { value: "", source: "default", file: null, error: `无法读取 bundle preset：${String(error?.message ?? error)}` };
+  }
+  return { value: "", source: "default", file: null, error: null };
+}
+
+export function readForeignPresetsSpecInfo(home, profile = "desktop", options = {}) {
+  const state = readForeignPresetsSpecState(home, profile, options);
+  return { value: state.value, source: state.source, file: state.file, error: state.error ?? null };
+}
+
+export function readForeignPresetsSpec(home, profile = "desktop") {
+  return readForeignPresetsSpecState(home, profile).value;
+}
+
+/**
+ * 按配置算出「第三方 preset 覆盖行」（已换好引擎、已提升为顶层行）。
+ * 扫描只在开关非空时发生 —— 默认路径零 IO 增量。
+ * 任何来源读取失败/清单损坏/扫描不完整都返回 planningError，让调用方保留磁盘已有覆盖而不是当成关闭。
+ */
+export function planForeignRows(home, profile = "desktop", options = {}) {
+  const includePending = options?.includePending !== false;
+  const closed = { spec: "", rows: [], unknown: [], ambiguous: [], skipped: [] };
+  // 用户层明确关闭优先于清单读取：即使 bundle 清单暂时坏了也允许清掉旧覆盖。
+  const userState = readUserForeignPresetsState(home, profile);
+  if (userState !== null && userState.error !== undefined && userState.error !== null) {
+    return { ...closed, planningError: `${userState.error}；保留已有覆盖不变` };
+  }
+  if (userState !== null && userState.source === "user" && userState.value === "") {
+    return { ...closed, spec: userState.value };
+  }
+  const profileDir = nodePath.join(home, "profiles", profile);
+  // 活动清单只读一次，同一份已验证结果传给配置发现与候选扫描，避免两次读取之间被替换。
+  const manifest = readProfileBundlesState(profileDir);
+  if (!manifest.ok) {
+    // 清单坏了也要尽量带出只读诊断值（旧式 preset 发现仍可读），但必须报 planningError 保留旧覆盖。
+    const diagnostic = readForeignPresetsSpecState(home, profile, { includePending, userState, manifest });
+    return {
+      ...closed,
+      spec: diagnostic.value ?? "",
+      planningError: `无法读取当前 profile 的活动 bundle 清单（${manifest.reason}）；保留已有覆盖不变`,
+    };
+  }
+  const info = readForeignPresetsSpecState(home, profile, { includePending, userState, manifest });
+  const spec = info.value;
+  const closedWithSpec = { spec, rows: [], unknown: [], ambiguous: [], skipped: [] };
+  if (info.error !== null) {
+    return { ...closedWithSpec, planningError: `${info.error}；保留已有覆盖不变` };
+  }
+  if (spec === "") return closedWithSpec;
+  const scan = scanForeignPresetSourcesDetailed(profileDir, { activeBundles: manifest.bundles });
+  if (!scan.complete) {
+    const why = scan.errors[0] ?? "未知读取错误";
+    return {
+      ...closedWithSpec,
+      planningError: `无法完整读取活动 bundle 的 preset 覆盖来源（${why}）；保留已有覆盖不变`,
+    };
+  }
+  const { selected, unknown, ambiguous } = selectForeignPresets(spec, scan.sources);
+  const built = buildOverrideRows(selected);
+  // 机器级 patch 按 id 全 profile 生效：若其它 profile 的用户层定义同名自定义 preset，
+  // 把本 profile 的第三方覆盖写进 home 层会整项替换对方配置。拒绝该 ID（双方都关闭时由归属
+  // profile 退出重算清掉旧行；任何持有者退出都会过滤冲突行）。
+  const rows = [];
+  const skipped = [...built.skipped];
+  for (const row of built.rows) {
+    let others;
+    try {
+      others = otherProfilesDefiningPresetUnderHome(home, profile, row.id);
+    } catch (error) {
+      return {
+        ...closedWithSpec,
+        planningError: `无法确认其它 profile 是否加载了同名预设（${String(error?.message ?? error)}）；保留已有覆盖不变`,
+      };
+    }
+    if (others.length > 0) {
+      skipped.push({ id: row.id, reason: `其它 profile 定义了同名预设（${others.join(", ")}），不生成跨 profile 覆盖` });
+      continue;
+    }
+    rows.push(row);
+  }
+  return { spec, rows, unknown, ambiguous, skipped };
+}
+
+export function scheduleHomePatchHeal(ctx) {
   if (homePatchHealScheduled) return;
   homePatchHealScheduled = true;
   if (String(process.env.DSH_GOKIFU_NO_HEAL ?? "") === "1") return;
   if (isTestRuntime()) return;
-  const home = String(process.env.DSH_HOME ?? "").trim() !== "" ? process.env.DSH_HOME : nodePath.join(nodeOs.homedir(), ".dsh");
-  const profile = String(process.env.DSH_PROFILE ?? "desktop");
+  const home = resolveHome();
+  const profile = resolveProfileName(process.env.DSH_PROFILE ?? "");
   // 启动时先算一次：需要的话在日志里说清「下次启动生效」，其余情况完全安静。
   let pending = false;
+  /** 第三方 preset 覆盖行（exit 钩子里还要用，必须在这里声明）。 */
+  let foreignRows = [];
   try {
     const profilePatch = nodePath.join(home, "profiles", profile, "cordis.patch.yml");
     const homePatch = nodePath.join(home, "cordis.patch.yml");
     const profileText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
     const homeText = nodeFs.existsSync(homePatch) ? nodeFs.readFileSync(homePatch, "utf8") : "";
-    const plan = planHomePatch(profileText, homeText);
+    const foreign = planForeignRows(home, profile, { includePending: false });
+    foreignRows = foreign.rows;
+    const plan = planHomePatch(profileText, homeText, {
+      foreignRows,
+      profile,
+      preserveForeign: typeof foreign.planningError === "string" && foreign.planningError !== "",
+      profileExists: (name) => profileExistsUnderHome(home, name),
+    });
     pending = plan.needed;
+    if (foreign.planningError) {
+      ctx?.logger?.warn?.(`[gokifu-compact] ${foreign.planningError}`);
+    }
+    if (plan.foreignConflict) {
+      const conflictIds = Array.isArray(plan.conflictingIds) && plan.conflictingIds.length > 0 ? `（同 ID：${plan.conflictingIds.join(", ")}）` : "";
+      ctx?.logger?.warn?.(`[gokifu-compact] 机器级第三方覆盖归属 profile=${plan.foreignConflict}${conflictIds}，当前 profile=${profile} 不会覆盖/清除；共享 DSH_HOME 下请只在归属 profile 管理该开关`);
+    }
     if (pending) {
-      ctx?.logger?.info?.(`[gokifu-compact] 用户层 patch 遮蔽了引擎（${plan.ids.join(", ")}）；已登记，退出后写入机器级 patch，下次启动生效`);
+      const ids = Array.isArray(plan.ids) ? plan.ids : [];
+      ctx?.logger?.info?.(
+        ids.length > 0
+          ? `[gokifu-compact] 待写入机器级 patch（${ids.join(", ")}）；退出后写入，下次启动生效`
+          : "[gokifu-compact] 待清理机器级托管段；退出后清理，下次启动生效"
+      );
+    }
+    if (foreign.spec !== "" && !foreign.planningError) {
+      const parts = [`配置 foreignPresets=${foreign.spec}`, `接管 ${foreign.rows.length} 个第三方 preset`];
+      if (foreign.unknown.length > 0) parts.push(`找不到 ${foreign.unknown.join(", ")}`);
+      if (foreign.ambiguous.length > 0) parts.push(`同 ID 多来源无法消歧 ${foreign.ambiguous.join(", ")}`);
+      if (foreign.skipped.length > 0) parts.push(`跳过 ${foreign.skipped.map((s) => s.id).join(", ")}`);
+      ctx?.logger?.info?.(`[gokifu-compact] ${parts.join(" · ")}`);
     }
   } catch {
     pending = false;
   }
   process.once("exit", () => {
-    const result = healHomePatch({ home, profile });
-    if (result.wrote) {
-      try {
-        process.stderr.write(`[gokifu-compact] 已登记 ${result.ids.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）
+    // 宿主/其它插件可能已经带着非零退出码退出；这里只负责把未失败状态标成部分失败，
+    // 绝不把已有的具体非零码（如 2）覆盖成 1。
+    const priorExitCode = process.exitCode;
+    const keepPriorFailure = typeof priorExitCode === "number" && priorExitCode !== 0;
+    // 运行期用户可能改过 `foreignPresets`：退出写盘前在锁内按**当前**配置重算覆盖行，
+    // 既让新值当次退出就生效，也保证关掉开关后能及时把旧托管段清干净；
+    // 清单读取失败时保留磁盘上的已有覆盖，并明确报告未更新原因。
+    const resolveExitForeign = () => {
+      // 退出规划只认实时 bundle 文件；面板保存的 .pending 尚未应用，不能提前拿来生成机器级覆盖。
+      const current = planForeignRows(home, profile, { includePending: false });
+      if (current.planningError) return { rows: [], preserveForeign: true, error: current.planningError };
+      return { rows: current.rows };
+    };
+    let result;
+    try {
+      result = healHomePatch({ home, profile, resolveForeignRows: resolveExitForeign });
+    } catch (error) {
+      result = { wrote: false, reason: String(error?.message ?? error) };
+    }
+    try {
+      if (result.foreignRequestSkipped || result.selfRequestSkipped || result.reason === "self-conflict") {
+        if (!keepPriorFailure) process.exitCode = 1;
+        if (result.foreignRequestSkipped) process.stderr.write(`[gokifu-compact] 部分失败：${result.wrote ? "机器级托管段已更新，" : ""}第三方覆盖请求未应用：${result.foreignNotice ?? (result.foreignConflict ? `归属 profile=${result.foreignConflict} 与当前 profile=${profile} 不一致` : "请求未写入最终托管行")}\n`);
+        if (result.selfRequestSkipped || result.reason === "self-conflict") process.stderr.write(`[gokifu-compact] 部分失败：${result.selfNotice ?? result.detail ?? "自愈登记请求未写入"}\n`);
+        if (result.wrote) {
+          const writtenIds = Array.isArray(result.ids) ? result.ids : [];
+          if (writtenIds.length > 0) process.stderr.write(`[gokifu-compact] 已登记 ${writtenIds.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）\n`);
+        }
+      } else if (result.wrote) {
+        const writtenIds = Array.isArray(result.ids) ? result.ids : [];
+        if (writtenIds.length > 0) {
+          process.stderr.write(`[gokifu-compact] 已登记 ${writtenIds.join(", ")} 到 ${result.path}（下次启动接管压缩引擎）\n`);
+        } else {
+          process.stderr.write(`[gokifu-compact] 已清理 ${result.path} 中的机器级托管段（不再接管相应压缩引擎）\n`);
+        }
+      } else if (result.reason !== "nothing-to-do" && result.reason !== "no-home") {
+        process.stderr.write(`[gokifu-compact] 机器级第三方覆盖未更新（原因：${result.reason}${result.detail ? `：${result.detail}` : ""}）；可关闭 DSH 后重试
 `);
-      } catch {
-        /* 退出钩子里绝不再抛 */
       }
+      if (result.warning) {
+        process.stderr.write(`[gokifu-compact] 本次保留了磁盘上的既有第三方覆盖：${result.warning}
+`);
+      }
+    } catch {
+      /* 退出钩子里绝不再抛 */
     }
   });
 }
@@ -1611,16 +3087,102 @@ function applyInner(ctx) {
         }
         const body = await readBody(req);
         const action = String(body.action ?? "state");
-        // ★ W-D：profile 由请求体可选传入（缺省 desktop，向后兼容）。preset 发现与 health 自检
-        //   必须用**同一个** profile，否则非默认 profile 的实例会报「装好了却未装」。
-        const profileName = profileFromRequest(body);
+        // ★ W-D：profile 由请求体可选传入；缺省绑定当前运行实例的 DSH_PROFILE（手写环境默认
+        // desktop，向后兼容）。若宿主显式给出了 DSH_PROFILE，则面板/保存只允许操作该实例 profile，
+        // 防止一个实例的页面去改另一个 profile 的暂存配置。
+        const envProfile = String(process.env.DSH_PROFILE ?? "").trim();
+        const boundProfile = resolveProfileName(envProfile);
+        const rawRequested = typeof body?.profile === "string" ? body.profile.trim() : "";
+        const requestedValid = isSafeProfileName(rawRequested);
+        const profileName = profileFromRequest(body, boundProfile);
+        if (
+          envProfile !== "" &&
+          requestedValid &&
+          (action === "state" || action === "save" || action === "health") &&
+          rawRequested !== boundProfile
+        ) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "profile-bound",
+            error: `当前面板绑定运行实例 profile=${boundProfile}，不能操作 ${rawRequested}`,
+          });
+        }
         if (action === "state") {
           const home = resolveHome();
-          const allPresets = findPresetFiles(home, profileName);
-          const presets = allPresets.filter((p) => p.text.includes(ENTRY_ID));
+          // 配置与 pendingRecoveryVersion 必须来自同一份文件快照：先读配置，再独立重读版本；
+          // 若两者之间发生变更则重新扫描，避免把新令牌配旧配置交给浏览器后被误用来覆盖新暂存。
+          let presetScan = null;
+          let allPresets = null;
+          let presets = null;
+          let pendingRecoveryVersion = "";
+          let stateStable = false;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            const scanned = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
+            const scannedFiles = scanned.files;
+            const scannedPresets = scannedFiles.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
+            const scanVersion = pendingRecoveryVersionForFiles(scannedPresets.map((preset) => preset.file));
+            const confirmed = findPresetFilesDetailed(home, profileName, { allActivePatches: true });
+            const confirmedFiles = confirmed.files;
+            const confirmedPresets = confirmedFiles.filter((p) => typeof p.text === "string" && p.text.includes(ENTRY_ID));
+            const confirmedVersion = pendingRecoveryVersionForFiles(confirmedPresets.map((preset) => preset.file));
+            if (confirmedVersion === scanVersion) {
+              presetScan = confirmed;
+              allPresets = confirmedFiles;
+              presets = confirmedPresets;
+              pendingRecoveryVersion = confirmedVersion;
+              stateStable = true;
+              break;
+            }
+            presetScan = confirmed;
+            allPresets = confirmedFiles;
+            presets = confirmedPresets;
+            pendingRecoveryVersion = confirmedVersion;
+          }
+          if (!stateStable) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: "state-unstable",
+              error: "预设文件在读取过程中持续变化，无法取得配置与暂存版本的一致快照；请稍后重试",
+            });
+          }
           const parsed = presets.length > 0 ? parseEngineBlock(presets[0].text) : null;
-          const presetConfig = parsed?.config ?? {};
-          const described = describeConfig(presetConfig);
+          const presetConfigRaw = parsed?.config ?? {};
+          const foreignInfo = readForeignPresetsSpecInfo(home, profileName, { presetScan });
+          // foreignPresets 的生效值/来源一律以 foreignInfo（与退出自愈同一解析器）为准，
+          // 不再让 parseEngineBlock 的“键是否写在同一行”另算一套默认值/未配置状态。
+          const effectivePresetConfig = { ...presetConfigRaw };
+          delete effectivePresetConfig.foreignPresets;
+          if (foreignInfo.source !== "default") effectivePresetConfig.foreignPresets = foreignInfo.value;
+          const described = describeConfig(effectivePresetConfig);
+          const presetConfig = { ...presetConfigRaw };
+          if (foreignInfo.source === "preset") presetConfig.foreignPresets = foreignInfo.value;
+          else if (foreignInfo.source === "default") delete presetConfig.foreignPresets;
+          const effectiveConfig = described.effective;
+          const fields = describeFields().map((field) => {
+            if (field.key !== "foreignPresets") return field;
+            if (typeof foreignInfo.error === "string" && foreignInfo.error !== "") {
+              return {
+                ...field,
+                readOnly: true,
+                hint: `无法确认配置来源（${foreignInfo.error}）；修复读取问题前该项不会保存`,
+              };
+            }
+            if (foreignInfo.source === "user") {
+              return {
+                ...field,
+                readOnly: true,
+                hint: `当前值来自用户层 patch（${foreignInfo.file}）；该层优先于 bundle preset，请直接修改该文件`,
+              };
+            }
+            return field;
+          });
+          const pendingIssuePreset = allPresets.find((p) => p.pendingState?.canReloadLive === true);
+          const pendingRecovery = pendingIssuePreset === undefined ? null : {
+            file: pendingIssuePreset.file,
+            state: pendingIssuePreset.pendingState.state,
+            reason: pendingIssuePreset.pendingState.reason,
+            canReloadLive: true,
+          };
           // ★ P4：两个聚合共用一次目录扫描；解析结果按 (path, mtime, size) 命中缓存。
           const scan = scanGraphs(home);
           return sendJson(res, 200, {
@@ -1628,19 +3190,25 @@ function applyInner(ctx) {
             // ★ C675：配置布局版本（键序即 preset 行序）—— 浏览器半据此判断怎么解释 config。
             configSchemaVersion: CONFIG_SCHEMA_VERSION,
             // ★ C677：面板要用的**完整字段声明**（唯一来源 = SCHEMA）。client 不许再手写一份。
-            fields: describeFields(),
+            fields,
+            foreignPresetsSource: foreignInfo,
             // ★ W-D：带出实际用的 profile，排障时一眼看出读的是哪个（不传 = desktop，旧行为不变）。
             profile: profileName,
+            platform: process.platform,
+            pendingRecoveryVersion,
             version: readVersion(),
             // ★ U5：**只读缓存**（不发网络）。没有缓存/已过期 ⇒ null，页面自己决定要不要补一次检查。
             //   这样首屏的耗时与 registry 完全无关。
             update: cachedUpdate(profileName),
             // ★ B4：`config` 给的是**引擎生效值**（缺失键补默认、非法值按引擎规则净化）。
             //   页面直接渲染它就不会再把 true/semantic 显示成「未配置/空」。
-            config: described.effective,
+            config: effectiveConfig,
             // 文件里实际写了哪些键（诊断用；也是「哪些是用户显式设过」的事实来源）
             presetConfig,
-            configOrigins: described.origins,
+            configOrigins:
+              foreignInfo.source === "user"
+                ? { ...described.origins, foreignPresets: "user" }
+                : described.origins,
             unconfiguredKeys: described.unconfiguredKeys,
             defaults: uiDefaults(),
             fieldLabels: uiFieldLabels(),
@@ -1650,6 +3218,7 @@ function applyInner(ctx) {
             foldMarks: latestFoldMarksFrom(scan),
             today: todayAggregateFrom(scan),
             health: health(home, allPresets, profileName),
+            pendingRecovery,
             // ★ U1：首屏一次拿全 —— 摘要模型下拉直接用 state.models，少一个请求。
             //   只**新增**字段：上面所有既有字段语义未动。拿不到就是 { providers: [] }。
             models: await catalog(),
@@ -1667,13 +3236,7 @@ function applyInner(ctx) {
           //   用户的设计 = 「补折**点一下派个子代理去补折**，可以用免费模型」。
           //   客户端发 `action:"backfill-subagent", summarizationProvider, summarizationModel`，
           //   这里把它接到引擎桥的 `runBackfillWithModel({provider, model})`（一次 startActivation，无定时器）。
-          const bridge = (() => {
-            try {
-              return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
-            } catch {
-              return null;
-            }
-          })();
+          const bridge = engineBridge();
           if (bridge === null || typeof bridge.runBackfillWithModel !== "function") {
             return sendJson(res, 503, {
               ok: false,
@@ -1717,13 +3280,7 @@ function applyInner(ctx) {
           // ★ C216「补做收尾」：归档那一刻**没压完**的会话，账是欠着的（宿主的压缩只对 idle agent 有效，
           //   归档会话没有 agent）。这条路把它补齐：取消归档 → resume → 收尾折叠 → 原样归档回去。
           //   dryRun:true 只报清单（不 resume、不调模型），面板上先看一眼再动手。
-          const bridge = (() => {
-            try {
-              return globalThis[Symbol.for("dsh-gokifu.engine")] ?? null;
-            } catch {
-              return null;
-            }
-          })();
+          const bridge = engineBridge();
           if (bridge === null || typeof bridge.closeoutNow !== "function") {
             return sendJson(res, 503, {
               ok: false,
@@ -1905,8 +3462,14 @@ function applyInner(ctx) {
           return sendJson(res, 200, { ok: true, defaults: uiDefaults(), fieldLabels: uiFieldLabels(), configItems: CONFIG_ITEMS });
         }
         if (action === "save") {
-          const result = saveConfig(body.patch ?? {}, { home: resolveHome() });
-          return sendJson(res, 200, { ok: true, ...result });
+          const home = resolveHome();
+          const result = saveConfig(body.patch ?? {}, {
+            home,
+            profile: profileName,
+            pendingRecovery: typeof body.pendingRecovery === "string" ? body.pendingRecovery : undefined,
+            pendingRecoveryVersion: typeof body.pendingRecoveryVersion === "string" ? body.pendingRecoveryVersion : undefined,
+          });
+          return sendJson(res, 200, { ok: true, home, ...result });
         }
         if (action === "health") {
           const home = resolveHome();
@@ -1925,6 +3488,9 @@ function applyInner(ctx) {
         return sendJson(res, 400, { error: `未知 action: ${action}` });
       } catch (error) {
         const payload = { error: String(error?.message ?? error) };
+        if (typeof error?.code === "string" && error.code !== "") payload.code = error.code;
+        if (error?.canReloadLive === true) payload.canReloadLive = true;
+        if (typeof error?.pendingRecoveryVersion === "string" && error.pendingRecoveryVersion !== "") payload.pendingRecoveryVersion = error.pendingRecoveryVersion;
         // B6：白名单外的键必须可见 —— 键名跟着 400 回给页面。
         if (Array.isArray(error?.skipped) && error.skipped.length > 0) payload.skipped = error.skipped;
         return sendJson(res, 400, payload);

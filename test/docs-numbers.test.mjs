@@ -103,6 +103,7 @@ tests["C117 现行文档里的「N passed」必须带时间戳或当次输出提
     const lines = read(rel).split(String.fromCharCode(10));
     for (const [i, line] of lines.entries()) {
       if (!/[0-9]+ passed/.test(line)) continue;
+      if (line.includes("历史")) continue; // 历史巡检行是当时事实，不随当前基线更新（当前值单独一行同步）
       seen += 1;
       const context = [lines[i - 1] ?? "", line, lines[i + 1] ?? ""].join(" ");
       const dated = /20[0-9]{2}-[0-9]{2}-[0-9]{2}/.test(context);
@@ -155,7 +156,10 @@ tests["C158 现行文档里的「N passed」必须彼此一致（单一真相，
   const seen = [];
   for (const rel of CHECKED_DOCS) {
     if (!nodeFs.existsSync(nodePath.join(REPO, rel))) continue;
-    for (const m of read(rel).matchAll(/(\d+)\s+passed/g)) seen.push({ rel, n: Number(m[1]) });
+    for (const line of read(rel).split(String.fromCharCode(10))) {
+      if (!/[0-9]+ passed/.test(line) || line.includes("历史")) continue; // 历史巡检行不计入当前值一致性
+      for (const m of line.matchAll(/(\d+)\s+passed/g)) seen.push({ rel, n: Number(m[1]) });
+    }
   }
   t.eq(seen.length > 0, true, "至少要有一处现行文档记录测试数");
   const values = new Set(seen.map((x) => x.n));

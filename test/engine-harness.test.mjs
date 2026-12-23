@@ -12,7 +12,9 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import nodeOs from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import nodeZlib from "node:zlib";
 export const tests = {};
+const HAS_ZSTD = typeof nodeZlib.zstdCompressSync === "function" && typeof nodeZlib.zstdDecompressSync === "function";
 import { foldBoundaryOf, foldClosureOf } from "../src/rooms/kifu-model.mjs";
 import { collectConstraints } from "../src/rooms/ledger.mjs";
 // ★ AX-06（2026-11-07）：事实守卫的契约镜像与纯函数（渲染器/抽取器）从**真源码**导入，
@@ -158,13 +160,28 @@ export function makeSession({ id = "sess-1", tokensPerNode = 7000 } = {}) {
 }
 export function makeCtx({ window = 200_000, measureTotal = () => 10_000, failModels = new Set(), usage = null, services = {}, summaryText = "## 目标\n- mock" } = {}) {
   const listeners = new Map();
-  const overlay = { ...services };
+  const registeredPresets = [];
+  const defaultAgentPresets = {
+    async register(definition) {
+      registeredPresets.push(definition);
+      return async () => {};
+    },
+    inspectCompositions() {
+      return registeredPresets.map((definition) => ({
+        id: definition.id,
+        modules: (definition.plugins ?? []).map((plugin) => ({ moduleName: plugin.name })),
+        leakedServices: [],
+      }));
+    },
+  };
+  const overlay = { agentPresets: defaultAgentPresets, ...services };
   const ctx = {
     logger: { info: () => {}, warn: (m) => ctx.warns.push(String(m)), debug: () => {}, error: (m) => ctx.errors.push(String(m)) },
     /** 记录 warn 文案（用于断言「摘要模型不可用时退回了路由」） */
     warns: [],
     /** ★ P7：记录 error 文案（impossible 必须是 error 级） */
     errors: [],
+    registeredPresets,
     /** 摘要（llm.stream）收到的 options，供断言 prompt 内容 */
     streamCalls: [],
     on(name, fn) {
@@ -2982,16 +2999,31 @@ tests["C524 自动补账：默认开、限量、跳过活会话、失败只 warn
 tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   // ① 无头：离线补折调用模型时**不许**带真实 sessionId（宿主会为它建/激活 surface ⇒ 会话被弹出来）
-  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 14000);
+  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 26000);
   // ★ C597：真因是 `routedTarget` 拿到合成会话就抛，不是宿主缺壳 ⇒ 保持 C525 的无头契约
   t.eq(offlineCall.includes("sessionId: id"), false, "不许把真实 sessionId 传给 llm.stream（会把会话弹出来）");
 
   t.includes(offlineCall, "purpose: \"compaction\"", "仍然标明用途");
   // ② 落盘：改完内存必须 flush（自动补账那条路没有别的地方会写）
-  t.includes(offlineCall, "this.persist.flush({ id, cwd: graph.cwd ?? \"\" }, graph, { full: true })", "必须落盘");
+  t.includes(offlineCall, "this.persist.flush({ id, cwd: graph.cwd ?? \"\" }, candidate, { full: true })", "必须落盘");
   // ③ 自动补账不碰 resume
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 6000);
   t.eq(/resolveAgent|resume|closeoutNow/.test(tick), false, "自动补账不许 resume 会话");
+};
+tests["C525b 自动补账无头行为：真实请求无 sessionId 且 foldMark 落盘（运行时需支持 zstd）"] = async (t) => {
+  if (!HAS_ZSTD) { t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过自动补账行为用例"); return; }
+  // ④ 真实请求与磁盘结果：不传 sessionId、参数走夹具默认模型、foldMark 真落盘。
+  const run = await runAutoBackfillTickFixture({
+    prefix: "c525-headless-",
+    sessions: [{ id: "c525-headless", events: 3 }],
+    rounds: 2,
+    max: 1,
+  });
+  t.eq(run.calls, ["c525-headless"], "必须真的发出一次无头自动补账请求");
+  t.eq(run.requestTargets, [{ provider: "fixture-provider", model: "fixture-model" }], "必须实际传入解析出的模型参数");
+  t.eq(run.requestHasSessionId, [false], "真实请求对象不得携带 sessionId");
+  t.eq(run.requestPurposes, ["compaction"], "真实请求仍标明 compaction 用途");
+  t.eq((run.graphs["c525-headless"]?.foldMarks ?? []).length, 1, "自动补账必须把 foldMark 真正写进磁盘图");
 };
 /**
  * 真跑一次自动补账 tick。所有会话、日志、模型与状态文件都在临时 home 里；
@@ -3014,8 +3046,8 @@ export async function runAutoBackfillTickFixture({
   const { default: zlib } = await import("node:zlib");
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const graphDir = nodePath.join(home, "chess-context");
-  const specs = sessions.map((spec) => ({ eventChars: offlineMaxChars <= 600 ? 550 : 24, fail: false, ...spec }));
-  const envKeys = ["DSH_HOME", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_MAX", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC"];
+  const specs = sessions.map((spec) => ({ eventChars: offlineMaxChars <= 600 ? 550 : 24, fail: false, missingLog: false, ...spec }));
+  const envKeys = ["DSH_HOME", "DSH_PROFILE", "DSH_GOKIFU_NO_HEAL", "DSH_GOKIFU_AUTO_BACKFILL_ROUNDS", "DSH_GOKIFU_AUTO_BACKFILL_MAX", "DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC"];
   const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
   const previousSummary = globalThis.__D460_SUMMARY_TEXT__;
   let engine = null;
@@ -3028,7 +3060,7 @@ export async function runAutoBackfillTickFixture({
       "utf8",
     );
     for (const spec of specs) {
-      const events = [];
+      const events = [{ type: "session", version: 4, id: `session-${spec.id}` }];
       for (let seq = 1; seq <= spec.events; seq += 1) {
         events.push({
           seq,
@@ -3036,12 +3068,14 @@ export async function runAutoBackfillTickFixture({
           data: { message: { content: [{ type: "text", text: `第 ${seq} 步 ${"x".repeat(spec.eventChars)}` }] } },
         });
       }
-      const logDir = nodePath.join(home, "sessions", "--fixture--", `session-${spec.id}`);
-      nodeFs.mkdirSync(logDir, { recursive: true });
-      const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
-      nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`, "utf8")));
-      const old = (Date.now() - 600_000) / 1000;
-      nodeFs.utimesSync(logFile, old, old);
+      if (!spec.missingLog) {
+        const logDir = nodePath.join(home, "sessions", "--fixture--", `session-${spec.id}`);
+        nodeFs.mkdirSync(logDir, { recursive: true });
+        const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+        nodeFs.writeFileSync(logFile, zlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`, "utf8")));
+        const old = (Date.now() - 600_000) / 1000;
+        nodeFs.utimesSync(logFile, old, old);
+      }
 
       const sessionDir = nodePath.join(graphDir, "sessions", spec.id);
       nodeFs.mkdirSync(sessionDir, { recursive: true });
@@ -3069,6 +3103,7 @@ export async function runAutoBackfillTickFixture({
     }
 
     process.env.DSH_HOME = home;
+    process.env.DSH_PROFILE = "desktop"; // 夹具默认模型固定写在 profiles/desktop，禁止继承外部 profile
     process.env.DSH_GOKIFU_NO_HEAL = "1";
     process.env.DSH_GOKIFU_AUTO_BACKFILL_ROUNDS = String(rounds);
     process.env.DSH_GOKIFU_AUTO_BACKFILL_MAX = String(max);
@@ -3077,15 +3112,19 @@ export async function runAutoBackfillTickFixture({
     const calls = [];
     const requestTargets = [];
     const requestOptions = [];
+    const requestHasSessionId = [];
+    const requestPurposes = [];
     let active = 0;
     let maxActive = 0;
     ctx.llm.stream = async function* (options) {
       const prompt = String(options?.messages?.at(-1)?.content?.[0]?.text ?? "");
-      const spec = specs.find((candidate) => prompt.includes(`goal-${candidate.id}`));
+      const spec = [...specs].sort((a, b) => b.id.length - a.id.length).find((candidate) => prompt.includes(`goal-${candidate.id}`));
       if (!spec) throw new Error("fixture: 模型请求里没有可识别的会话");
       calls.push(spec.id);
       requestTargets.push({ provider: options.provider ?? null, model: options.model ?? null });
       requestOptions.push({ thinking: options.thinking ?? null, reasoningEffort: options.reasoning_effort ?? null });
+      requestHasSessionId.push(Object.prototype.hasOwnProperty.call(options, "sessionId"));
+      requestPurposes.push(options.purpose ?? null);
       active += 1;
       maxActive = Math.max(maxActive, active);
       try {
@@ -3136,8 +3175,12 @@ export async function runAutoBackfillTickFixture({
       }
       report = await engine.closeoutNow({ session, options: {} });
     }
-    const graphs = Object.fromEntries(specs.map((spec) => [spec.id, engine.graphs.get(spec.id)]));
-    return { report, calls, requestTargets, requestOptions, maxActive, graphs };
+    // 折痕/收尾断言一律读 flush 后的磁盘 graph.json，不用驻留内存图自证落盘。
+    const graphs = Object.fromEntries(specs.map((spec) => [
+      spec.id,
+      JSON.parse(nodeFs.readFileSync(nodePath.join(graphDir, "sessions", spec.id, "graph.json"), "utf8")),
+    ]));
+    return { report, calls, requestTargets, requestOptions, requestHasSessionId, requestPurposes, maxActive, graphs };
   } finally {
     clearTimeout(engine?._autoBackfill?.first);
     clearInterval(engine?._autoBackfill?.timer);
@@ -3216,7 +3259,7 @@ tests["C557 彩排：引擎不许假成功（folded:true 却没有 foldMark）"]
   const sid = "session-e2e-offline";
   const sessionsDir = nodePath.join(home, "sessions", "--ws--", sid);
   nodeFs.mkdirSync(sessionsDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: sid }];
   for (let i = 1; i <= 80; i += 1) {
     events.push({
       seq: i,
@@ -3226,7 +3269,10 @@ tests["C557 彩排：引擎不许假成功（folded:true 却没有 foldMark）"]
   }
   const zlib = await import("node:zlib");
   const jsonl = events.map((e) => JSON.stringify(e)).join(String.fromCharCode(10)) + String.fromCharCode(10);
-  nodeFs.writeFileSync(nodePath.join(sessionsDir, "session.v4.jsonl.zstd"), zlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const rehearsalLog = nodePath.join(sessionsDir, "session.v4.jsonl.zstd");
+  nodeFs.writeFileSync(rehearsalLog, zlib.zstdCompressSync(Buffer.from(jsonl, "utf8")));
+  const rehearsalOld = (Date.now() - 600_000) / 1000;
+  nodeFs.utimesSync(rehearsalLog, rehearsalOld, rehearsalOld);
   const profileDir = nodePath.join(home, "profiles", "desktop");
   nodeFs.mkdirSync(profileDir, { recursive: true });
   nodeFs.writeFileSync(
@@ -3311,11 +3357,28 @@ tests["C570 日志没了的欠账不该每轮白占名额"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   const tick = src.slice(src.indexOf("async #autoBackfillTick"), src.indexOf("async #autoBackfillTick") + 9000);
   t.includes(tick, "withLog", "先按日志存在性过滤");
-  t.includes(tick, "findSessionLog(home", "判据是磁盘上还有没有日志");
+  t.includes(tick, "exactLogFor(item.sessionId ?? want)", "判据是磁盘上按会话目录名精确匹配的日志");
   t.includes(tick, "补不了", "跳过要留痕（否则人会以为在偷懒）");
   // ★ C591 起排序用的是冷却后的池子，但它仍然来自 withLog（日志已不在的先被剔除）
   t.eq(/rankDebts\((withLog|pickPool)/.test(tick), true, "排序与挑选用过滤后的列表");
-  t.includes(tick, "allLogs.find((p) => p.includes(want))", "日志判定仍以一次遍历的清单为准");
+  t.includes(tick, "logByDir", "日志判定仍以一次遍历的清单为准但按目录名精确建索引");
+  t.eq(tick.includes("allLogs.find((p) => p.includes(want))"), false, "不得再用路径子串匹配会话日志");
+};
+tests["C570b 日志缺失不占补账名额行为：abc 被跳过、abc-extra 完成补账（运行时需支持 zstd）"] = async (t) => {
+  if (!HAS_ZSTD) { t.skip("当前 Node 运行时不具备 zstd 压缩/解压能力，跳过自动补账行为用例"); return; }
+  // 行为验证：abc 缺日志，max=1 时也不能白占名额，abc-extra 必须被选中并真的完成补账。
+  const run = await runAutoBackfillTickFixture({
+    prefix: "c570-missing-log-",
+    // abc 欠账更大：若调度没在过滤阶段排除它，max=1 会先消耗一次尝试名额，abc-extra 就轮不到。
+    sessions: [{ id: "abc", events: 12, missingLog: true }, { id: "abc-extra", events: 3 }],
+    rounds: 2,
+    max: 1,
+  });
+  t.eq(run.report.attempts, 1, "缺日志的 abc 不得消耗补账尝试次数");
+  t.eq((run.report.results ?? []).some((item) => item.sessionId === "abc" || item.id === "abc"), false, "调度结果中不得出现缺日志的 abc");
+  t.eq(run.calls, ["abc-extra"], "缺日志的 abc 必须被跳过，名额让给有日志的 abc-extra");
+  t.eq((run.graphs.abc?.foldMarks ?? []).length, 0, "缺日志的图不得被假补账");
+  t.eq((run.graphs["abc-extra"]?.foldMarks ?? []).length, 1, "abc-extra 必须真的完成补账并落盘");
 };
 
 tests["C583 积压越大每轮补越多（>100 ⇒ 5 个；预算 240→420s）"] = async (t) => {
@@ -3452,9 +3515,11 @@ function ax06Sections(text) {
   return out;
 }
 
-/** AX-06：guard=false 的**旧行为指纹**（改代码之前用同一夹具跑出来的值，冻结在这里）。 */
-const AX06_LEGACY_INSTRUCTION_SHA256 = "8e65cf5fb57ff39e7afa9ff8bc0c3b9eab65573a5ae392f8fa2bb6dcbe09a76b";
-const AX06_LEGACY_INSTRUCTION_CHARS = 4081;
+/** AX-06：guard=false 的**行为指纹**（同一夹具冻结）。
+ *  ★ C721（2026-12-16）：交叉优化向摘要 prompt 追加 4 条写入侧规则（数据/指令边界、工件逐字、历史口吻、媒体句柄）
+ *    ⇒ 指纹随提示词更新；guard=false 的「隐式默认 = 显式 false」逐字一致与其余契约不变。 */
+const AX06_LEGACY_INSTRUCTION_SHA256 = "13e94e257ba1194e259607add201049ff9781203be1b30f9bcf4a394f1d296a6";
+const AX06_LEGACY_INSTRUCTION_CHARS = 5544;
 const AX06_LEGACY_OUTPUT_BLOCKS = [
   "## 目标\n- mock summary",
   "\n\n## 约束（机械保留，逐字；不由模型改写）\n- 不许动 prod 配置",

@@ -82,9 +82,9 @@ tests["C647① STOPPED_* 常量必须都登记（`??` 右侧那个字面量以�
   t.eq(isKnownStopped("no-such-reason"), false, "表外的值必须判否（否则这张表没有意义）");
 };
 
-tests["C647① 协议表本身：12 项、值非空、是冻结对象"] = (t) => {
+tests["C647① 协议表本身：24 项、值非空、是冻结对象"] = (t) => {
   const reasons = Object.keys(STOPPED_REASONS);
-  t.eq(reasons.length, 12, `登记项数（实际 ${reasons.join(", ")}）`);
+  t.eq(reasons.length, 24, `登记项数（实际 ${reasons.join(", ")}）`);
   t.eq(Object.isFrozen(STOPPED_REASONS), true, "协议表要冻结（运行时改它 = 下游静默改语义）");
   for (const [reason, why] of Object.entries(STOPPED_REASONS)) {
     t.eq(typeof why === "string" && why.trim() !== "", true, `${reason} 的语义必须写清`);
@@ -143,10 +143,23 @@ tests["C647② 模型交空回答 ⇒ stopped = empty-response（必须登记）
 /** 「零欠账」夹具 + 一个真引擎。整个文件只建一次（`load()` 自带缓存）。 */
 let fixture = null;
 async function makeFixture() {
+  // 每次取得夹具（含缓存命中）都保存本次调用前的环境，并同时绑定 HOME 与 PROFILE=desktop；
+  // 退出时只恢复本次调用前的值，避免 C647③ 还原成外部 web 后 C647④ 命中缓存却漏设 PROFILE。
+  const savedHome = process.env.DSH_HOME;
+  const savedProfile = process.env.DSH_PROFILE;
+  const bindEnvironment = (home) => {
+    process.env.DSH_HOME = home;
+    process.env.DSH_PROFILE = "desktop";
+  };
+  const restore = () => {
+    if (savedHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = savedProfile;
+  };
   if (fixture !== null) {
-    // ★ 缓存命中也要**重新指回夹具**：上一个用例的 finally 已经把 DSH_HOME 还原成真实 home 了
-    process.env.DSH_HOME = fixture.home;
-    return fixture;
+    bindEnvironment(fixture.home);
+    return { ...fixture, restore };
   }
   const harness = await import(pathToFileURL(nodePath.join(HERE, "engine-harness.test.mjs")).href);
   const { Engine } = await harness.load();
@@ -190,9 +203,8 @@ async function makeFixture() {
   const ctx = harness.makeCtx();
   const infoLogs = [];
   ctx.logger.info = (message) => infoLogs.push(String(message));
-  // ★ 引擎的 `resolveHome()` 读环境变量 —— 只在本测试内指向夹具，退出时还原
-  const savedHome = process.env.DSH_HOME;
-  process.env.DSH_HOME = home;
+  // ★ 引擎的 `resolveHome()` 读环境变量 —— 只在本次取得夹具的测试内指向夹具，退出时按调用前环境还原
+  bindEnvironment(home);
   const engine = new Engine(ctx, { graphDir: chess, auto: false, closeoutMinEvents: 40 });
   // 模型桩：必须是异步生成器（引擎是 `for await`）
   ctx.llm.stream = async function* () {
@@ -210,12 +222,8 @@ async function makeFixture() {
     writeGraph,
     readState: () => JSON.parse(nodeFs.readFileSync(nodePath.join(chess, "auto-backfill-state.json"), "utf8")),
     readGraph: (id) => JSON.parse(nodeFs.readFileSync(nodePath.join(sessions, id, "graph.json"), "utf8")),
-    restore: () => {
-      if (savedHome === undefined) delete process.env.DSH_HOME;
-      else process.env.DSH_HOME = savedHome;
-    },
   };
-  return fixture;
+  return { ...fixture, restore };
 }
 
 tests["C647③ 空转：清零后连打 10 轮 —— 不挑人、不写图、不打「干了活」的日志"] = async (t) => {
@@ -259,7 +267,7 @@ tests["C647④ 漏捡：清零后新归档的会话，同一台定时器下一�
     });
     const logDir = nodePath.join(f.logs, `session-${id}`);
     nodeFs.mkdirSync(logDir, { recursive: true });
-    const lines = [];
+    const lines = [JSON.stringify({ type: "session", version: 4, id: `session-${id}` })];
     for (let i = 1; i <= 200; i += 1) {
       lines.push(
         JSON.stringify({ seq: i, type: i % 2 === 1 ? "user/message" : "assistant/message", data: { message: { content: [{ type: "text", text: `第 ${i} 步` }] } } }),

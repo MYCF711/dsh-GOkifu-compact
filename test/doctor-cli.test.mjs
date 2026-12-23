@@ -26,8 +26,9 @@ const REPO = nodePath.join(HERE, "..");
 export const tests = {};
 
 /** 造最小 home；`mutate(graph)` 可在落盘前改图。 */
-function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, foreignPatches = null, uiRoute = null } = {}) {
+function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, foreignPatches = null, uiRoute = null, homePatch = null } = {}) {
   const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-doctor-"));
+  if (homePatch !== null) nodeFs.writeFileSync(nodePath.join(root, "cordis.patch.yml"), homePatch, "utf8");
   const dir = nodePath.join(root, "chess-context", "sessions", "session-doctor-1");
   nodeFs.mkdirSync(dir, { recursive: true });
   const g = createGraph({ sessionId: "session-doctor-1" });
@@ -47,9 +48,24 @@ function makeHome({ mutate = null, ledgerBudget = null, foreignPatch = null, for
   const patches = foreignPatches !== null ? foreignPatches : foreignPatch !== null ? [foreignPatch] : [];
   if (patches.length > 0) {
     const profDir = nodePath.join(root, "profiles", "desktop");
+    const manifestByBundle = new Map();
     for (const entry of patches) {
-      nodeFs.mkdirSync(nodePath.join(profDir, "node_modules", entry.bundle), { recursive: true });
-      nodeFs.writeFileSync(nodePath.join(profDir, "node_modules", entry.bundle, "cordis.patch.yml"), entry.text, "utf8");
+      // ★ C94 修补：`file` 可选 —— 第三方 preset 不只写在包根，`dsh-ops` 那种放在 presets/ 子目录
+      const rel = entry.file ?? "cordis.patch.yml";
+      const target = nodePath.join(profDir, "node_modules", entry.bundle, rel);
+      nodeFs.mkdirSync(nodePath.dirname(target), { recursive: true });
+      nodeFs.writeFileSync(target, entry.text, "utf8");
+      const list = manifestByBundle.get(entry.bundle) ?? [];
+      list.push(rel);
+      manifestByBundle.set(entry.bundle, list);
+    }
+    for (const [bundle, files] of manifestByBundle) {
+      const pkgFile = nodePath.join(profDir, "node_modules", bundle, "package.json");
+      let json = {};
+      try { json = JSON.parse(nodeFs.readFileSync(pkgFile, "utf8")); } catch {}
+      json.dsh = json.dsh && typeof json.dsh === "object" ? json.dsh : {};
+      json.dsh.bundle = { ...(json.dsh.bundle ?? {}), patch: files };
+      nodeFs.writeFileSync(pkgFile, JSON.stringify(json), "utf8");
     }
     nodeFs.writeFileSync(
       nodePath.join(profDir, "package.json"),
@@ -340,6 +356,93 @@ tests["C94 第三方 preset 仍用 compaction-basic ⇒ warn 并点名（设计�
     t.includes(row.detail, "不经过棋谱压缩", "要说明后果");
   } finally {
     nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+
+  // ★ 1.21.0：preset 单独放在包内 `presets/*.patch.yml`（dsh-ops 的布局）也要被点名 ——
+  //   只扫包根 `cordis.patch.yml` 会把 `ops-ptc` 整条漏掉（真机就是这么漏的）。
+  const homeSub = makeHome({
+    foreignPatch: {
+      bundle: "dsh-ops",
+      file: nodePath.join("presets", "ops-ptc.patch.yml"),
+      text: patchText,
+    },
+  });
+  try {
+    const row = runDoctor(homeSub).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `presets/ 子目录里的 preset 也要被点名：${JSON.stringify(row)}`);
+    t.includes(row.detail, "dsh-ops:preset-design", "要点名到包:preset");
+  } finally {
+    nodeFs.rmSync(homeSub, { recursive: true, force: true });
+  }
+
+  // 机器级 patch 已把该 preset 接管成棋谱引擎 ⇒ 最终生效后端是棋谱，不再误报 warn
+  const takenOver = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    id: design",
+      "    plugins:",
+      "      - id: compaction",
+      "        group: true",
+      "        config:",
+      "          - id: gokifu-compact",
+      "            name: 'dsh-gokifu-compact/engine'",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(takenOver).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "ok", `已由机器级 patch 接管就不该再 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "已由机器级 patch 接管", "结论里要说明已接管");
+    t.ok(!row.detail.includes("仍用 compaction-basic"), "不许再把已接管的 preset 说成仍用原生压缩");
+  } finally {
+    nodeFs.rmSync(takenOver, { recursive: true, force: true });
+  }
+
+  // 只有同 ID 的引擎行、内容与源 preset 不匹配 ⇒ 不能给该第三方来源背书
+  const staleOverride = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    plugins:",
+      "      - id: gokifu-compact",
+      "        name: dsh-gokifu-compact/engine",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(staleOverride).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `同 ID 但覆盖文本漂移时仍 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "覆盖文本与当前源块不一致", "文本漂移只作 warn 提醒重新生成覆盖");
+    t.eq(row.detail.includes("仍用 compaction-basic"), false, "已有生效棋谱引擎时不得误报成未接管");
+  } finally {
+    nodeFs.rmSync(staleOverride, { recursive: true, force: true });
+  }
+
+  // 机器级 patch 只在注释里提到引擎、实际仍配置 compaction-basic ⇒ 仍须 warn（不能把注释当接管证据）
+  const commentOnly = makeHome({
+    foreignPatch: { bundle: "dsh-foreign", text: patchText },
+    homePatch: [
+      "- id: preset-design",
+      "  name: dsh-foreign/preset",
+      "  config:",
+      "    # 从 dsh-gokifu-compact/engine 恢复原生后端",
+      "    plugins:",
+      "      - id: compaction-basic",
+      "        name: '@deepseek-ai/dsh-compaction-basic'",
+      "",
+    ].join(NL),
+  });
+  try {
+    const row = runDoctor(commentOnly).find("第三方 preset 的压缩后端");
+    t.eq(row.status, "warn", `仅注释提引擎名不能当作已接管：${JSON.stringify(row)}`);
+    t.includes(row.detail, "仍用 compaction-basic", "仍要保留原生压缩告警");
+  } finally {
+    nodeFs.rmSync(commentOnly, { recursive: true, force: true });
   }
 
   // 没有第三方 bundle ⇒ 「未采集」ok（不是失败）
@@ -1327,5 +1430,100 @@ tests["C401 doctor 要说清「折叠证据字段到底有没有值」（存在�
     t.includes(String(row.detail), "usage.model 1", "要数出有值的条数");
   } finally {
     nodeFs.rmSync(filled, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：同 profile 同时启用 billion-context / nano-context 时报共存告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "billion-context", "@quekenao/nano-context"] } } }, null, 2),
+      "utf8",
+    );
+    const r = runDoctor(home);
+    const row = r.find("压缩后端共存");
+    t.eq(row?.status, "warn", `应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:billion-context", "要点名发现 billion-context 的 profile");
+    t.includes(row.detail, "web:@quekenao/nano-context", "要点名发现 nano-context 的 profile");
+    t.includes(row.detail, "https://github.com/MYCF711/dsh-GOkifu-compact/blob/main/docs/research/10-nano-billion-cross-optimization.md", "要给出 npm 用户可访问的文档完整 URL");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：GOkifu 与 billion-context 单竞争包同装时告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "billion-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "warn", `只装 billion-context 应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:billion-context", "要点名 billion-context");
+    t.notIncludes(row.detail, "web:@quekenao/nano-context", "未装 nano 不应误报");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：GOkifu 与 nano-context 单竞争包同装时告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact", "@quekenao/nano-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "warn", `只装 nano-context 应报 warn：${JSON.stringify(row)}`);
+    t.includes(row.detail, "web:@quekenao/nano-context", "要点名 nano-context");
+    t.notIncludes(row.detail, "web:billion-context", "未装 billion 不应误报");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：仅登记 billion-context（未挂 GOkifu）作为控制组不告警"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["billion-context"] } } }, null, 2),
+      "utf8",
+    );
+    const row = runDoctor(home).find("压缩后端共存");
+    t.eq(row?.status, "ok", `未挂 GOkifu 时仅 billion-context 不应报共存：${JSON.stringify(row)}`);
+    t.includes(row.detail, "未发现同 profile 安装 billion-context / nano-context", "控制组不进入同装比较，结果保持 ok");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["C722 交叉优化：没有 billion/nano 同装时共存检查为 ok"] = (t) => {
+  const home = makeHome({});
+  try {
+    const prof = nodePath.join(home, "profiles", "web");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(
+      nodePath.join(prof, "package.json"),
+      JSON.stringify({ name: "fixture-web", dsh: { profile: { bundles: ["dsh-gokifu-compact"] } } }, null, 2),
+      "utf8",
+    );
+    const r = runDoctor(home);
+    const row = r.find("压缩后端共存");
+    t.eq(row?.status, "ok", `应报 ok：${JSON.stringify(row)}`);
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };

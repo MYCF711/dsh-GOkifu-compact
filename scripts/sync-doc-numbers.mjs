@@ -108,10 +108,23 @@ export function readPassed(root = REPO) {
       `${PASSED_FILE} 里没有可用的 passed（当前 ${JSON.stringify(json.passed)}）—— 先跑 \`node scripts/gate.mjs\` 让它回写；本脚本不猜`,
     );
   }
+  const skipped = json.skipped === undefined ? 0 : Number(json.skipped);
+  const failed = json.failed === undefined ? 0 : Number(json.failed);
+  if (!Number.isInteger(skipped) || skipped < 0 || !Number.isInteger(failed) || failed < 0) {
+    throw new Error(`${PASSED_FILE} 的 skipped/failed 必须是非负整数（当前 ${JSON.stringify({ skipped: json.skipped, failed: json.failed })}）；本脚本不猜`);
+  }
   const at = typeof json.passedAt === "string" ? json.passedAt : "";
-  // 时间戳只用于报告（不进文档 —— 见 TARGETS 里的说明），缺了不致命，列表里显示「未记录」
+  // 时间戳只用于报告与顶部现行块的「实测日期」（UTC 日粒度，避免每次 gate 刷新分钟导致文档漂移）。
   const minute = at.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})/);
-  return { passed, at, passedAtUtcZ: minute === null ? "未记录" : minute[1] };
+  const dateMatch = at.match(/^(\d{4}-\d{2}-\d{2})/);
+  return {
+    passed,
+    skipped,
+    failed,
+    at,
+    passedAtUtcZ: minute === null ? "未记录" : minute[1],
+    passedDate: dateMatch === null ? "未记录" : dateMatch[1],
+  };
 }
 
 /**
@@ -173,35 +186,42 @@ export function readChangelog(root = REPO) {
  *
  * 圈窄一点有两个好处：报告能精确到「哪个文件第几行、哪句锚点」，写回时也不会碰到别的字。
  */
+const FULL_SUMMARY_RE = "\\d+ passed \\/ \\d+ skipped \\/ \\d+ failed";
+const fullSummary = (v) => `${v.passed} passed / ${v.skipped} skipped / ${v.failed} failed（${v.passedDate} UTC 实测；以当次输出为准）`;
+
 export const TARGETS = Object.freeze([
   {
     file: "HANDOFF.md",
-    what: "版本行 · 全量测试通过数（C485 的第一处全量计数）",
-    re: /(\| 版本 \|[^\n]*?全量 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    scope: "handoff-current",
+    what: "版本行 · 全量测试通过数/结果与实测日期（C485 的第一处全量计数）",
+    re: new RegExp(`(\\| 版本 \\|[^\\n]*?全量 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "HANDOFF.md",
+    scope: "handoff-current",
     // ★ C687：这一行（「最新」段）也手写过全量通过数，且**排在版本行之前** ⇒
     //   C485 的正则先命中它，于是出现"文档同步了、测试仍然红"的假象。
     //   把它接进锚点表：一处来源，一处修复。
-    what: "最新段 · 全量测试通过数（C485 正则的首个命中点）",
-    re: /(\| \*\*🆕 最新[^\n]*?全量 \*\*)(\d+)( passed)/g,
-    want: (m, v) => m[1] + v.passed + m[3],
+    what: "最新段 · 全量测试通过数/结果与实测日期（C485 正则的首个命中点）",
+    re: new RegExp(`(\\| \\*\\*🆕 最新[^\\n]*?全量 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "HANDOFF.md",
-    // ★ C687：HANDOFF 的「全量 |」表格行。它落在 C485 正则的盲区（`全量\s*\*\*` 中间隔了 ` | `），
-    //   所以一直悄悄停在旧数（2541）而没人发现 —— 这正是"锚点表没覆盖到的地方一定会漂"的活例子。
-    what: "规模表 · 全量测试通过数",
-    re: /(\| 全量 \| \*\*)(\d+)( passed)/g,
-    want: (m, v) => m[1] + v.passed + m[3],
+    scope: "handoff-current",
+    // ★ C687：HANDOFF 的「全量 |」表格行。现行块必须存在这一行；
+    //   下面追加日志里的历史 `| 全量 |` 是当时事实，绝不随基线改写。
+    what: "规模表 · 全量测试通过数/结果与实测日期",
+    re: new RegExp(`(\\| 全量 \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "HANDOFF.md",
-    what: "门禁行 · 全量测试通过数",
-    re: /(\| 门禁 \|[^\n]*?全量 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    scope: "handoff-current",
+    what: "门禁行 · 全量测试通过数/结果与实测日期",
+    re: new RegExp(`(\\| 门禁 \\|[^\\n]*?全量 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "evidence/持续优化-总览-2026-11-02.md",
@@ -230,20 +250,20 @@ export const TARGETS = Object.freeze([
   {
     file: "evidence/持续优化-总览-2026-11-02.md",
     what: "规模表 · 全量测试",
-    re: /(\| 全量测试 \| \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(\\| 全量测试 \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "evidence/持续优化-总览-2026-11-02.md",
     what: "复核命令 · run.mjs 的预期通过数",
-    re: /(node test\/run\.mjs\s+# )(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(node test\\/run\\.mjs\\s+# )(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}`,
   },
   {
     file: "docs/research/00-蒸馏-对本插件的可执行结论.md",
     what: "§11.1 快照 · 全量测试",
-    re: /(最近实测 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(最近实测 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   // ⚠ **故意不同步「实测时间戳」**：`test/counts-baseline.json` 的 `passedAt` 由 `gate.mjs` 每次跑完
   //   都刷新（通过数没变也刷）。把它抄进文档 ⇒ 每跑一次门禁文档就变一次，`--check` 永远红、
@@ -251,36 +271,36 @@ export const TARGETS = Object.freeze([
   //   文档里改写成「实测时刻见 `test/counts-baseline.json` 的 `passedAt`」：机器写的那个才是戳。
   {
     file: "docs/knowledge/进度.md",
+    what: "现状摘要 · 门禁实测日期",
+    re: /(\*\*当前实测数字\*\*（本轮门禁为 )(\d{4}-\d{2}-\d{2}|未记录)( 当次输出)/g,
+    want: (m, v) => `${m[1]}${v.passedDate === "未记录" ? "未记录" : v.passedDate}${m[3]}`,
+  },
+  {
+    file: "docs/knowledge/进度.md",
     what: "现状摘要 · 全量测试",
-    re: /(^- 全量测试 \*\*)(\d+)( passed)/gm,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(^- 全量测试 \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "gm"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   // ── 以下 4 份是「面向用户的手写契约」（C603 之后扩进来的）─────────────────────
   {
     file: "README.md",
     what: "质量基线 · 全量测试通过数",
-    re: /(`node test\/run\.mjs` → \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    re: new RegExp(`(\`node test\\/run\\.mjs\` → \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
+  // 历史巡检/快照表（2026-11-01、2026-11-02 的当次实测）记录的是当时事实，绝不随当前基线改写；
+  // 这里只同步各文档里单独标出的「当前全量测试（自动同步）」行。
   {
     file: "docs/压缩的重注入契约.md",
-    what: "§7 端到端复核 · 全量测试（最后一次实测）",
-    // 「最后一次实测」与下面那条「最近实测」是同一段里的两处（§7 复核表 + 第 1 次巡检表），
-    // 圈窄到各自的修饰语，免得一条正则同时吃掉两处、报告里只剩一行。
-    re: /(最后一次实测 \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
-  },
-  {
-    file: "docs/压缩的重注入契约.md",
-    what: "巡检记录 · 全量测试（最近实测）",
-    re: /(最近实测 )(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    what: "当前全量测试基线（单独于历史巡检记录）",
+    re: new RegExp(`(当前全量测试（自动同步）：\\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "docs/发布就绪-2026-11-02.md",
-    what: "契约表 · 全量测试通过数",
-    re: /(\| 手写契约 \| `node test\/run\.mjs` \| \*\*)(\d+)( passed)/g,
-    want: (m, v) => `${m[1]}${v.passed}${m[3]}`,
+    what: "当前全量测试基线（契约表当前行）",
+    re: new RegExp(`(\\| 当前全量测试（自动同步） \\| \`node test\\/run\\.mjs\` \\| \\*\\*)(${FULL_SUMMARY_RE})(?:（[^）\\n]*）)?(\\*\\*)`, "g"),
+    want: (m, v) => `${m[1]}${fullSummary(v)}${m[3]}`,
   },
   {
     file: "evidence/README.md",
@@ -492,6 +512,17 @@ export const LIVE_TARGETS = Object.freeze([
 // ③ 扫描 / 落盘
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** 只允许改动现行块；历史追加日志是当时事实（日期与数字都不随之漂移）。 */
+export function sliceTargetScope(text, scope) {
+  if (scope === undefined) return { text, at: 0 };
+  if (scope !== "handoff-current") return null;
+  const start = text.indexOf("## ✅ 当前状态");
+  if (start < 0) return null;
+  const sep = text.indexOf("\n---", start);
+  const end = sep < 0 ? text.length : sep;
+  return { text: text.slice(start, end), at: start };
+}
+
 /** 第几行（1 起算）—— 报告要精确到行，否则「改了哪处」还得自己找。 */
 export function lineOf(text, at) {
   return text.slice(0, at).split("\n").length;
@@ -530,10 +561,10 @@ export function scanText(text, target, values) {
  * @returns {{values:object, files:Array<object>, problems:Array<string>, drifted:number, anchors:number}}
  */
 export function planSync({ root = REPO } = {}) {
-  const { passed, at, passedAtUtcZ } = readPassed(root);
+  const { passed, skipped, failed, at, passedAtUtcZ, passedDate } = readPassed(root);
   const changelog = readChangelog(root);
   const live = readLiveFolds(root);
-  const values = { passed, passedAt: at, passedAtUtcZ, ...changelog, live };
+  const values = { passed, skipped, failed, passedAt: at, passedAtUtcZ, passedDate, ...changelog, live };
   const activeTargets = live === null ? TARGETS : [...TARGETS, ...LIVE_TARGETS];
   const docs = live === null ? DOCS : [...new Set([...DOCS, ...LIVE_TARGETS.map((target) => target.file)])];
 
@@ -553,15 +584,21 @@ export function planSync({ root = REPO } = {}) {
     const text = nodeFs.readFileSync(abs, "utf8");
     const hits = [];
     for (const target of targets) {
-      const scanned = scanText(text, target, values);
+      const scoped = sliceTargetScope(text, target.scope);
+      if (scoped === null) {
+        problems.push(`锚点失配：${rel} ［${target.what}］ 找不到作用域 ${target.scope}`);
+        continue;
+      }
+      const scanned = scanText(scoped.text, target, values);
       anchors += 1;
       if (scanned.matched === 0) {
         problems.push(`锚点失配：${rel} ［${target.what}］ 找不到 /${target.re.source}/ —— 这处数字从此无人维护，改文案时请一并改 TARGETS`);
         continue;
       }
       for (const hit of scanned.hits) {
+        const absoluteAt = scoped.at + hit.at;
         const report = target.report?.(hit, values) ?? {};
-        hits.push({ ...hit, ...report, line: lineOf(text, hit.at), what: target.what });
+        hits.push({ ...hit, at: absoluteAt, ...report, line: lineOf(text, absoluteAt), what: target.what });
       }
     }
     // 同一文件里多处的行号顺序（报告好读）
@@ -588,7 +625,7 @@ export function renderReport(plan, { wrote = false } = {}) {
   const out = [];
   out.push("== 文档数字同步 ==");
   const stamp = values.passedAtUtcZ === "未记录" ? "未记录" : `${values.passedAtUtcZ}Z`;
-  out.push(`权威源：passed = ${values.passed}（${PASSED_FILE}，最近实测 ${stamp}）`);
+  out.push(`权威源：passed = ${values.passed} / skipped = ${values.skipped} / failed = ${values.failed}（${PASSED_FILE}，最近实测 ${stamp}）`);
   out.push(
     `        CHANGELOG = ${values.entries} 条条目 / ${values.ids} 个编号 / 最大 C${values.max}（经 changelog-index.parseEntries）`,
   );

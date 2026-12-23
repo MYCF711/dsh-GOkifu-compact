@@ -2,6 +2,35 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C741 | CodeRabbit 第二十六轮审查修复：跨来源 disabled/官方身份、哈希回执与恢复性能、UI 权限/只读边… |
+| C740 | CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固 |
+| C739 | CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日… |
+| C738 | CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固 |
+| C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
+| C736 | CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固 |
+| C735 | CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固 |
+| C734 | CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验 |
+| C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
+| C732 | CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布 |
+| C731 | CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接 |
+| C730 | CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-clos… |
+| C729 | CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保… |
+| C728 | CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离 |
+| C727 | CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存 |
+| C726 | CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离 |
+| C725 | DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证 |
+| C724 | CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接 |
+| C723 | 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘 |
+| C722 | doctor 交叉共存告警：同 profile 的 billion-context / nano-context |
+| C721 | 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步 |
+| C714 | CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集 |
+| C713 | 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛 |
+| C712 | 接管旧会话时从本地完整会话记录回放并编入棋谱 |
+| C711 | `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字） |
+| C710 | doctor 的 C94 也扫第三方 preset 子目录 `presets/*.patch.yml` |
+| C709 | 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch |
+| C707 | 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类 |
+| C708 | 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的 |
 | C706 | 压力行整段删除：模型不再看见容量、阈值与占用百分比 |
 | C705 | 不让模型看见容量与预算：清掉 AGENTS 里的阈值说明与热清单里的 budget 泄漏 |
 | C704 | 既定策略：旧会话不补档，从新会话生效 |
@@ -638,6 +667,378 @@
 <!-- C-INDEX:END -->
 
 # 更新记录
+
+## 未发布
+
+### C741 · CodeRabbit 第二十六轮审查修复：跨来源 disabled/官方身份、哈希回执与恢复性能、UI 权限/只读边界及区间上界
+
+- **foreign-presets / user-patch**：支持独立 `-` 子项的 insert 直接成员扫描；`preset-chat` 仅按官方包身份排除；按 ID 折叠 disabled 继承（普通更新缺省保留，重新插入重新初始化）；跨 profile 检测覆盖 `- name:` 后同映射 id 及 bundle 缩进条目。
+- **离线/补折/归档**：收集消息始终带 `toSeq` 候选上界；旧未核实尾部未被覆盖时保留并维持 partial；欠账显式 `gapPending` 防止零事件被清空；大数组边界改用 reduce 避免 spread 上限；归档跳过 history-pending/不完整历史。
+- **持久化/回放/UI/安装**：delta 恢复仅失败时重放前缀，pendingCleanup 回执须哈希匹配当前基线；锁自有 marker 释放可清理；暂存始终以 0600 发布；状态/保存过滤孤立暂存空文本并支持首行 `- config:`；YAML 支持 `!!str disabled`、多行引号标量拼接、group config 顺序无关与标量续行锚点；安装改名保留短横间距并在重链后重新发现目标；apply-pending 严格校验 profile 与 `--home` 值。
+- **验证**：全量 **2782 passed / 25 skipped / 6 failed**（6 条 Linux 平台性既有失败）。
+
+### C740 · CodeRabbit 第二十五轮审查修复：并发锁/暂存与恢复事务、YAML/补丁结构、离线区间与验证器边界加固
+
+逐项处理 fork PR #2 第二十五轮全量审查（review `6386025930`）：
+
+- **并发与暂存**：配置/暂存写入获取 home patch 锁后先校验锁持有者；`state` 动作采用配置扫描与版本重读一致性循环，持续变化返回 409 `state-unstable`；旧布局 live 缺失但存在 `.pending` 时预设发现纳入暂存条目。
+- **YAML/补丁解析**：`yaml-block-scalar` 补齐双引号合法转义并在 flow 起点才累计深度，非空内联 flow 标 `keyUncertain` 避免误判遮蔽；`preset-format` 支持 `engineBlockPresence`、首行 `- config:`、空 config 插入与成员字段任意顺序；`user-patch` 导出真实直接字段解析，跨 profile 检查符号链接与活动 bundle 补丁，锁 acquisition 仅阻挡格式合法的存活非本人持有者。
+- **离线补账与回放**：离线日志尾部按实际最大 `seq` 判定覆盖并保留 `unverified` 欠账区间；closeout 记录实际可折数；引擎回放不再把有效边起点归零，孤立工具结果排除首条记录前坏帧；`fold-quality` 保护文件坐标与嵌套 URI；zstd 记录标准坏帧数与首记录前坏帧标记。
+- **持久化与安全**：`kifu-persist` 将恢复前置条件重试到写盘前，修复失败保留原文件/脏状态，delta 前缀先备份再原子写回；`archive-fold` 修正图 JSON 写回；离线补折 preset 每次缓存命中与派发前均重新核对组合，失效 fail-closed。
+- **验证器与测试**：`verify-install` 支持比较运算符后空白，并用 `versionSuccessor` 规范化半开区间做并集覆盖；更新测试契约为整行/逐行/CPU 时间断言并补充 `coderabbit-r25-fixes` 回归；全量测试 **2782 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C739 · CodeRabbit 第二十四轮审查修复：v3 降级与跨 profile 覆盖冲突、补账/持久化边界及 YAML/日志解析加固
+
+逐项处理 fork PR #2 第二十四轮全量审查（review `6385369989`）：
+
+- **跨 profile 与锁**：`foreignPresets` 生成 home 覆盖前检查其它 profile 是否定义同 ID 自定义 preset，冲突项跳过并记录原因，持有者退出重算时清理旧冲突行；`saveConfig` 与暂存应用共用 home patch 锁。
+- **持久化与降级**：`load` 记录 v3 基线并在首次回退落盘清除交接标记；坏尾/旧基线 delta 清理失败时保留已应用帧并禁止继续追加；`forget` 不再删除不完整历史标记；`UPDATING`/`README` 明确降级前备份与 v3 检查流程。
+- **补账与折痕**：`fold-quality` 的 URL 识别支持大小写与全角字母、只以全角标点分隔；归档补折空候选跳过模型调用；尾部缺口与日志未覆盖终点保留原欠账范围；待补历史期间派生游标标 `provisionalFrom`。
+- **YAML/日志**：`preset-format` 完整解码 YAML 键、支持缺 config 成员插入、只迁移解码值严格等于旧根入口的 name；`user-patch` 支持条目后续行 id 并拒绝解析失败的冲突覆盖；zstd 记录首条非空行有效性用于孤立结果归属校验。
+- 新增 `coderabbit-r24-fixes` 回归并同步既有测试契约；全量测试 **2780 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C738 · CodeRabbit 第二十三轮审查修复：历史交接回滚兼容、逐帧恢复与补账区间、YAML 直接字段与 UI 安全加固
+
+逐项处理 fork PR #2 第二十三轮全量审查（review `6384709530`）：
+
+- **历史交接与回滚契约**：含 `historyHandoffs` 的图基线写盘提升为兼容版本 3（2 仍保持非法），旧版 `fromJSON` 会明确拒绝加载，阻止误降级漏结算；新版兼容读取 1/3 并在内存回落版本 1，交接清空后再全量写回版本 1；PTC 预设的插件管理工具恢复无条件禁用。
+- **持久化恢复**：`kifu-persist` 逐帧验证 delta，失败帧回滚但保留更早成功帧；恢复 delta 时合并磁盘已有不完整标记；坏基线先写历史不完整标记再隔离，标记失败保留原文件并双报错误；恢复成功后按当前基线哈希核对并清理 `pendingCleanup` 回执。
+- **引擎与离线补账**：候选日志跨 home 继续查找并逐个校验头身份；孤立结果要求原始首条记录即匹配会话头；前缀日志未核实尾部写入带起止区间的欠账状态，使其继续进入补账队列而不放宽普通尾巴门槛；`parseFlowConfig` 支持行内 flow 后的注释。
+- **YAML/预设/UI**：`foreign-presets`/`user-patch` 三个入口共用首行短横字段展开；`preset-format` 支持首行禁用状态、新模板键列缩进、真实 plugins 成员定位与 `uncertain` 传播；`user-patch` 区分自愈失败与无需自愈并保留失败登记；YAML 结构键按完整解码匹配，无法确认报 uncertain；活动 bundle 声明的补丁读空记发现错误；暂存/恢复临时文件创建即 `0600`。
+- 全量测试 **2777 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C737 · CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 UI 平台化加固
+
+逐项处理 fork PR #2 第二十二轮全量审查（review `6384116397` / `6384128066`）并补充回归测试：
+
+- **引擎/恢复**：回放补齐历史后只重绑「不完全历史期间创建的 provisional 实时边」及悬空前驱，保留合法置换前驱并在历史完整后清除标记；delta 恢复后本地日志只有前缀时优先完整宿主快照，拿不到快照再回放本地前缀并继续保留待补。`kifu-persist` 在独立副本上验证整批 delta 再替换基线，失败不把部分修改带入 needsFullRewrite；重试恢复读取磁盘不完整标记、不重复覆盖已成功写入的标记，ENOENT 不解除保护；碰撞重映射的本地节点保留在追加顺序原位置只跳过已删除节点。
+- **zstd 日志**：正常帧仍按结构边界解压不扫描负载 magic；解压失败则将结构边界视为暂定并从失败帧起点之后重新同步完整帧，流式与批量读取均可恢复后续事件；允许零长度 RLE 块但仍消耗 1 字节负载。
+- **YAML/预设/解析**：`foreignPresets` 与 `user-patch` 按 YAML 解码后的直接字段 ID 判冲突，支持 `\u` 等双引号转义及 `name` 字段排在 `id` 前；部分更新合并保留多行裸标量完整范围，范围不确定标 incomplete 保留旧基线；`patchEngineBlockConfigRaw` 保留外层锚点/未编辑字段与注释，批量替换只改真实 compaction 成员并保留禁用状态；`readDefaultModel` 改为按根序列项与直接字段解析任意字段顺序/行内 `config` 并忽略块标量与嵌套对象。
+- **回放与 UI**：单段补折在下界过滤 chunkStart 前消息/工具调用，同时保留尾部倒序预算；`findPresetFilesDetailed` 区分本包与第三方活动 preset 命中，仅本包命中仍扫描旧版 preset 目录；state 增加 `platform` 与 `pendingRecoveryVersion`，面板按宿主平台生成应用命令并在待暂存版本变化时重新拉取最新状态、过滤只读键、重放用户编辑后再确认。
+- **脚本/文档/测试**：install 字段缩进修正；生成器校验共用宿主兼容守卫匹配/已有 disabled 判定并只扣本次新增守卫；verify-install 合并相邻 semver 区间（`0.2.0` 与 `0.2.1-0` 相邻）并对未知宿主返回 warn 而非成功；配置总表/README/发布说明同步变量设置与分 shell 命令；更新 ui/ui-layout 快照及静态断言。全量测试 **2777 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C736 · CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固
+
+逐项处理 fork PR #2 第二十一轮全量审查（review `6383517107` 与 follow-up minor comments，共 44 项；commit `32a41a9`）并新增 `test/coderabbit-r21-fixes.test.mjs` 6 条与 10 个既有测试文件收紧断言：
+
+- **历史交接与隐私**：`historyHandoffs` 去掉 100 条截断，只白名单持久化 `edgeId/callId/name/readShaped`，不再把工具 `args` 写入棋谱；生成时记录 `githubReadShaped(toolName, args)` 判定，恢复 callInfo 只带 `readShaped`；`resultKindForValueFacts` 增加第 4 参数，`readShaped=false` 或恢复项缺失自有 `args` 时禁用 GitHub 缺省 GET 弱读回退（保留显式缺省 GET 支持）；keeper `step/end` 对仍 pending 的历史边结算并标记 dirty，绑定步骤节点的边同步标记 dirty 后清除交接项。
+- **截断标记、回放与离线**：`kifu-persist` 用 `deltaDamagedThisLoad` 防止坏尾/坏 delta/读取失败时旧清理回执误删本次写入的 `history-incomplete`，暴露 `isHistoryTruncated`；引擎在 confirmedEmpty/replayed 成功分支按实际标记决定是否清除，并在 `#applyIdRemap` 后统一校正 `pendingEdges/callInfo/stepEdges` 与 `graph.historyHandoffs`；回放重接边只修缺失/悬空前驱，不再覆盖合法置换；离线补折遇 `history-pending` 返回独立诊断 `{stopped:"history-pending", partial:true}` 并登记协议表；默认模型解析遇同级新序列项（含独占 `-`）先结束当前块。
+- **YAML/预设/安装**：锚点扫描跨行共享引号状态且不逐行剥离注释；压缩成员定位支持独占 `-` 后下一行字段；`replaceCompactionBlock` 按真实成员范围保留同列 `metadata`、保留原生 `disabled: true` 并插到新 id 后；引号键完整解码（含 `\u0063onfig`）且非法转义/无法确认键值报错；引擎名迁移跳过块标量正文并只改写结构化真实成员；install 旧 id 迁移限定 `chess-context` 白名单与引擎成员 `name`，保留 `gokifu-ui`。
+- **外来预设与 UI**：`directFieldNodes`/`mergePartialDirectFields` 支持多行单双引号完整字段并在范围不完整时保留原文、扫描标不完整；`extractPresetBlocks` 暴露 `startLine`，UI 以真实行号与成员元数据定位 preset/引擎成员并扫描 config；`findPresetFilesDetailed` 只认真实 preset 判据才阻止旧目录回退；未加引号 flow 集合标量拒绝解析，普通标量续行按折行合并；`preset-hub,` 续行与 `\tall` 不再被 trim 成全选；备份按源 preset 权限创建且失败清理，不轮转旧备份。
+- **暂存/锁/doctor**：`lib/client.js` `load()` 返回明确成功/失败，保存遇 `pending-live-changed` 先载入最新 state、保留用户相对旧配置的草稿并重放到最新 config，确认后提交新 patch 与版本令牌，刷新失败如实报错；用户层 profile 归属只认目录；verified 标记先写完整 token 临时文件再 `linkSync` 原子发布，避免空标记永久阻塞；`apply-pending-preset` 已应用暂存清理失败逐路径报告并非零退出；doctor 区分普通更新与 insert 挂载、insert 子项扫描遇兄弟字段立即结束、C94/C95/C96 读取失败保留已确认冲突与原严重级别并附检查未完成、普通更新未给 `disabled` 时保留先前状态。
+- **文档/测试**：修正 1.19.0/1.20.2/1.21.0 发布说明与 README/配置总表命令示例并同步 SCHEMA 源头重新生成总表；更新 R14/R17/R18/R21 回归与 rooms/user-patch-heal 测试夹具；全量测试 **2777 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C735 · CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固
+
+逐项处理 fork PR #2 第二十轮全量审查（review `6382875970`，commit `1164388`；2 Architecture minor + 多组行内 findings），并新增 `test/coderabbit-r20-fixes.test.mjs` 6 条与 `session-rehydrate` 2 条回归：
+
+- **引擎/恢复**：清 `brokenDeltas` 与归档棋路写入统一检查实际图对象是否完整（delta 不可读/图不完整/历史待补/边界/孤儿/运行态待补），历史不完整时跳过写入；历史回放交接后清理截止点前已结束历史调用在实时 pending/callInfo/toolNameByCall/stepEdges 中的旧引用，同时保留 cutoff 后实时调用与未结束历史调用；未结束历史调用/待收口边持久化为图字段 `historyHandoffs`，重启 #runtimeFor 恢复并由 keeper 结算/step 绑定逐步清理（delta 空数组可清除）；日志候选先验证覆盖回放边界（到达 cutoff 或含 cutoff-1），仅前缀候选保留待补；候选检查与离线摘要输入共用 `collectMessages` 的 `fromSeq/toSeq` 区间限定（区间内无消息的退化旧账缺口保留向前补折并如实记账），候选序号边界改为逐项循环。
+- **持久化**：修复基线提交前先写带新基线哈希的 `pendingCleanup` 标记再 rename，标记写失败中止提交，rename 前/后崩溃均可按基线哈希匹配恢复清理。
+- **YAML/preset/脚本/UI**：引擎 name 迁移改为逐成员只替换值本体，保留锚点/tag/注释/引号跨行，无法确认边界返回错误不写实时；全部 compaction-basic 块逐个替换；`formatScalar` 对 C1 控制区（含 U+0080）统一转义；带节点属性的 `config: &a` 识别为直接字段并继续扫描其子级，flow 引号键紧贴冒号的别名可检出；`install` 按文件内所有成员处理迁移/改名/替换且统一备份一次；`apply-pending-preset` 保留 `--home` 原始路径空白并在清理已应用暂存前校验共享目标冲突；`doctor` 读取声明补丁失败归入检查未完成、独占一行 `-` 的 insert 子项可提取；`user-patch` 保留 keep 块标量尾部空白、锁 verified 空/损坏标记不回收且写后复核 token；UI 保持活动 bundle 声明顺序（`allActivePatches` 供配置来源解析）、列表解析拒绝嵌套集合、发布/回滚保留文件权限，暂存恢复确认绑定文件版本令牌。
+- **文档/测试**：同步发布说明/README/配置总表/schema 中的已安装 CLI 用法、历史回放来源表述与 CHANGELOG 0.2.0-rc.2 离线补折 fail-closed 政策；更新稀疏日志夹具尾部、small-window 窗口内消息计数、R18 暂存版本令牌、transport 夹具 `DSH_PROFILE=desktop` 固化与 user-patch 碰撞写入夹具。
+- **测试**：全量 **2771 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）；九门禁复查。
+
+### C734 · CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验
+
+逐项处理 fork PR #2 第十九轮全量审查（review `6382187735`，commit `d8b49c1`；1 Architecture context + 多组 Major/Minor/Nitpick），并新增 `test/coderabbit-r19-fixes.test.mjs` 回归：
+
+- **引擎/回放**：待补历史期间首个真实 `step/end` 边界以 `historyBoundary` 最小信息（类型/seq/可选 turn）随图持久化并在重启重放时恢复，旧工具边仍指向该边界；`replaySkipped` 按证据坐标/真实裁决区分已结算边与缺结果边，真实结果边保留在 `stepEdges` 而不再登记 pending；delta 恢复后的补历史优先本地日志、不可用再回退宿主快照；扫描不完整（即使已有日志候选）也计入失败重试额度；离线补折候选须覆盖整个欠账区间，仅前缀候选会继续找完整副本并强制 `partial` 保留欠账。
+- **持久化/恢复**：缺失基线但有不完整标记时返回不完整状态并登记保护；清理 `.history-incomplete` 标记失败时持久化 `pendingCleanup` 待办并保留基线成功回执，重载后校验基线哈希安全重试删除。
+- **YAML/preset/UI**：`foreignPresets` 仅接受顶层或顶层宿主补丁 `- insert:` 直接子项（支持可变缩进且遇兄弟键正确结束），`disabled` 解析同行与下一缩进布尔并聚类不确定状态，块标量 `&`/`*` 只认节点属性位置；`parseEngineBlock` 保留原键引号形态并把节点属性行判为 `configError`；根序列独占 `-` 的 `id`、`foreignPresets:` 下一缩进标量续行与同 preset 后置声明覆盖/重置语义统一；物理目标隔离覆盖 live/pending/meta 全目标，暂存失败不泄漏临时正文。
+- **安全/脚本/文档**：home 补丁锁增加 verified 标记与 claim 顺序校验，`readProfile`/`readHome` 仅 ENOENT 视为空；`doctor` C94 独立追踪每个 ID 的 `disabled` 状态并传入真实 profile，机器级层报告自愈请求冲突；`install` 按 realpath 跨批次去重；`verify-install` 以区间并集与端点开闭校验 `engines.dsh`/peer 口径一致；`apply-pending-preset --home` 缺失/非法值提前 exit 2；同步发布说明直接编辑配置的首个生效来源规则与 facts-prompt 路径不补造坐标规则。
+- **测试**：更新 R18 顶层 insert 夹具、R14 快照探针、AX06 指令指纹、R14-06 URL 括号续扫、verify-install 精确钉死口径双红；全量测试 **2763 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C733 · CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化
+
+逐项处理 fork PR #2 第十八轮全量审查（review `6381201976`，commit `87de0d6`；1 Architecture Major / 18 行内 Major / 4 Nitpick 及附加意见），并新增 `test/coderabbit-r18-fixes.test.mjs` 9 条回归：
+
+- **引擎与恢复**：组合校验失败且仍为 pending 缓存时清掉 `offlinePresetRegistry` 失败缓存；`historyOrphans` 同一次恢复候选日志只读取/解析一次，结果收集后按 seq/callId 匹配并保留会话身份校验；回放交接把 `lastAssistantText/lastStepSeq` 复制到实时状态；keeper 在 `rehydratePending` 期间只记录 cutoff 后首个 `step/end` 作为边界，待补完成后恢复跟随最新边界。
+- **YAML/preset 解析**：第三方块提取按最近缩进祖先识别任意层 `insert:` 直接子项（含六格子项），直接字段与部分更新合并按短横后真实键列定位并支持引号 `id/config` 键；块标量正文里的 `&`/`*` 不当作真实锚点定义，新增共享 `hasExternalAnchorReference` 并让用户层自愈跳过引用外部锚点的块；多行单/双引号 `name` 完整迁移，`replaceEngineBlockRaw` 从原文保留 CRLF/空行及 `rewritten` 已带尾换行时仍存在的分隔换行。
+- **面板暂存与面板 API**：新增 `inspectPendingPreset` 区分 active/none/already-same/legacy/invalid-meta/live-changed/live-missing，非 active 时编辑基线回落实时正文；保存需显式 `pendingRecovery:"reload-live"` 才丢弃旧暂存并从最新实时文件重算，记录 `discardedPending` 与真实 `backupText`；多 preset 保存先全部写临时文件再发布，任一步失败按 `published` 快照逆序回滚正文/meta/新备份，清理旧暂存也在事务内；`/save` 与 `client.js` 透传错误码/可重载标志并在保存前提示完全关闭 DSH，CMD 遇 `%` 路径返回不支持并提示改用 PowerShell。
+- **持久化与 doctor/CLI**：坏尾、delta 解码错误和历史恢复时若「历史缺失标记」写失败，保留有效基线与原 delta、设内存保护并如实报告，不截断/隔离；清标记改为 `pendingHistoryMarkerClear`，仅基线 rename 成功后删除，失败保留保护并继续整图重写；doctor 按最终生效 patch 判定棋谱接管、保留 profile 不完整状态并让 C95/C96 清单失败报「检查未完成」、支持 profile 手工 `gokifu-ui` 与共存双挂载告警；生成器抽出 `generateBundlePatch` 供 CLI/测试共用；`apply-pending-preset` 已应用暂存返回 `alreadyApplied` 并清理，其他拒绝保留 pending 且非零退出。
+**全量测试：2759 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C732 · CodeRabbit 第十七轮审查修复：事件边界回放、会话身份校验与暂存原子发布
+
+逐项处理 fork PR #2 第十七轮审查（review `6379649660`，commit `eae3026`；2 Architecture / 14 行内 Major / 1 Minor + 摘要附加意见），并新增 `test/coderabbit-r17-fixes.test.mjs` 15 条回归：
+
+- **引擎/恢复**：实时 keeper 记录真实 `step/end` 事件并在历史重放交接前用该事件关闭历史步骤（不依赖当时是否已建出 agent 节点）；孤立结果日志候选先执行与主回放一致的会话身份头校验，失败才回退最小证据；空基线也标记为「游标由不完整图推导」，delta 恢复合并后重新推导；共用离线补折入口遇 `incomplete-graph` 立即停止并登记停止原因，不再用截断图提交折痕。
+- **暂存/面板**：连续保存分开「暂存编辑文本」与「首次实时基线」，二次保存沿用原始 liveSha，实时文件变化则拒绝旧暂存；暂存正文与基线元数据先写同目录临时文件再按序发布，元数据失败时 apply 端因缺基线/摘要不匹配拒绝未提交暂存；`apply-pending-preset` 不再接受无元数据旧暂存，保存端对缺失元数据的遗留暂存改为基于实时文件重新起算。面板引擎块替换改按行范围保留 CRLF 与块尾换行；多行 flow 列表先去除引号外注释再分割，闭合行可与字段同列；PowerShell 与 CMD 命令分开生成，PowerShell 使用单引号字面量。
+- **preset/持久化/日志**：第三方与自愈接管的结构化压缩成员按成员内 id/name 字段位置配对（支持注释隔行与 `-  id:` 额外空格），任一原生成员无法安全替换则整条拒绝并报告；`foreign-presets` 分开判断多原生来源与最终配置是否仍含压缩（A/B 原生后 C 移除压缩时 A/B 均被遮蔽）；清空最后托管覆盖且无剩余条目时生成顶层 `[]`；`parseEngineBlock` 结束后行哨兵映射 EOF，替换保留相邻条目分隔换行；`readDefaultModel` 接受根序列独占 `-`；历史截断标记持久化到会话目录，重载继续保留缺失历史节点文档，显式恢复后才解除；`isDeltaUnreadable` 只按图对象查询；zstd 坏帧缺口同步清 carry/decoder；`URL:` 标签紧贴地址只保护标签后的 URL。
+- **doctor/安全/测试**：doctor 共存告警只匹配精确 `dsh-gokifu-compact`，不再被 `gokifu-theme` 误触发；核实并记录 DSH 0.2.2-rc.5 / 0.3.0-rc.3 `tools.restrict({allow:[]})` 的祖先层工具遮蔽语义；历史巡检结果无原始输出时标为未知，不把后续测试数归到历史日期；收紧 backfill 夹具环境绑定、flow/退出钩子/欠账优先级等测试。
+
+### C731 · CodeRabbit 第十六轮审查修复：孤儿证据去值事实、暂存基线、置换恢复、游标与步骤边交接
+
+逐项处理 fork PR #2 第十六轮审查（review `6378554876`，commit `5f1b356`；2 Architecture / 22 Major / 3 Minor / 10 Nitpick + issue comment 后续 19 Minor）：
+
+- **隐私与恢复**：`historyOrphans` 只保留无正文结算结论，删除预计算/持久化的 `valueFacts`（旧图加载即丢弃）；重启恢复优先从宿主快照或本地会话日志取回原始 `tool/result`，用真实工具名/参数走实时 `observeEvent` 判据后再抽取值事实，原文不写入图或备份。
+- **暂存与并发**：面板写 `.pending` 时同目录记录实时文件与暂存内容 SHA-256 基线（只有哈希），`apply-pending-preset` 应用前核对实时文件未被更新/改写；锁失效中止时单独报告剩余未处理数；`user-patch` 对非归属 profile 的自愈请求明确拒绝并让退出钩子非零报告，claim 票据按存活最大票据+观察窗口分配，先创建者优先且并发同票据只有唯一赢家。
+- **持久化/恢复**：`staleBase` 旧基线完整帧不再误标历史缺失或 incomplete（结构不完整的异基线半写尾仍判 badTail）；恢复合并按本地存活节点 `superseded[]` 置换记录重接磁盘旧边端点，无可信替代仍拒绝；`historyPending` 在 `fromJSON` 边界类型安全归一化（无效对象不再触发 `Number` TypeError）。
+- **引擎**：历史重放交接前把已由实时 step/end 结束的步骤边补到首个实时边界并移出 pending/stepEdges，只交接未结束步骤；自动补账候选要求至少一条可折消息 seq 真正落在欠账区间内；delta 恢复后区分图推导游标（重新推导）与实时推进游标（保留并 remap）；重接边前驱改二分查找。
+- **YAML/UI/校验**：块标量属性/正文行、引号 id 键、部分更新整节点替换、`group: true` 同列序列扫描；`selectForeignPresets` 只认 `all`；`foreignPresets` flow 列表元素解析失败向上报配置错误、支持多行 flow 列表；profile 独立性检查对目录枚举/别名/扫描不完整 fail-closed，并先完成配置解析再检查独立性避免掩盖语法错误；`verify-install` 精确版/排他下界改用最小可行版与版本后继复用公开 `satisfies`。
+- **工具/文档**：`doctor` C94 复用统一第三方扫描（扫描/清单错误报「检查未完成」并保留已发现问题、排除被后续同 ID config 遮蔽者），漂移检查优先布局错误，共存告警仅报同一 profile 同时启用 GOkifu 与竞争包；`session-scan` 坏帧不完整非零退出；历史巡检计数恢复（重注入契约 2684/0/0、发布就绪 2684/0/0）并与「当前全量测试（自动同步）」分列，同步脚本不再覆盖历史值；发布说明/配置 schema 同步用户层 `foreignPresets` 优先级、`--home` 与快照优先；F22c 改子进程 CPU 时间探针、engine-harness 自动补账读磁盘 graph 并固定/恢复 `DSH_PROFILE`、D1 显式宿主版本并断言 `failedNames` 为空。
+
+### C730 · CodeRabbit 第十五轮后续修复：提交与孤儿证据、部分更新遮蔽、物理目标隔离、图恢复合并与 fail-closed 组合校验
+
+逐项闭环 fork PR #2 第十五轮审查（review `6377588502`，commit `87f37ab`；23 Major / 16 Minor / 3 Nitpick + Security 附加意见），并补强测试与文档：
+
+- **引擎/证据**：`#maybeRehydrateHistory` 交接 `stepEdges` 且已结算边不回 `pendingEdges`；离线提交后各拒绝分支清 `coveredStart/coveredEnd` 防失败推进覆盖区间；候选日志先按欠账区间与起点输入验证；新折痕改按 JSON 键多重集差检测并查重叠；扫描不完整时不把空日志确认成空历史；`ensureOfflineSummaryPreset` 隔离 `agentPresets` getter 异常；孤儿证据保留并恢复合法 `valueFacts`（keeper 输出/恢复脱敏摘要与六字段值事实）；`offline-fold` 读取默认模型跳过块标量正文。
+- **安全 fail-closed**：离线补折 preset 注册后**必须**通过 `inspectCompositions()` 确认仅挂载 `offline-guard`（无接口/校验失败/重复注册不可证均拒绝派发），宿主 0.2.2-rc.2/0.3 契约提供该接口；0.2.0-rc.2 缺少 `inspectCompositions()` 时离线补折 fail-closed 拒绝派发（核心压缩不受影响，不绕过工具校验回退），测试夹具同步实现。
+- **preset/YAML/UI/CLI**：`foreign-presets` 保留带点号 YAML anchor 名、按每个原生块后续同 ID 部分更新计算最终 disabled/config 并合并直写字段；`parseEngineBlock` 只认直接 `config:` 层并把未加引号 flow 列表归一为逗号字符串（引号字面量保留）；`user-patch` 先算保留自愈行再过滤外来请求冲突 ID 并报告拒绝；`yaml-block-scalar` 支持同列序列与属性行父键边界；UI 用 `statSync dev:ino` 检测硬链接/目录别名物理目标、支持跨行 flow `config` 并校验闭合、空字符串显式配置；`apply-pending-preset` 校验 profile 名、扫描不完整非零退出、两阶段批内目标独立性检查与冲突计数非零退出；client 暂存命令对 profile/home 做 shell 引用；`session-scan` 输出 unsupported/complete/error 并失败退出；`sync-doc-numbers` 接受「未记录」锚点。
+- **持久化/日志**：`zstd-log` 仅接受首条匹配 session 头并拒绝额外 session 头，校验 zstd Block_Size/RLE 防坏块吞帧；`kifu-model` 严格校验 `historyOrphans.seq/verify/kind/summary` 并清洗 `valueFacts`；`kifu-persist` 以 WeakSet 区分需全量重写与历史截断图、隔离重放/解码坏 delta、恢复合并收集 retired/retargeted ID 参与碰撞重映射并校验边端点、`foldCount` 按首次加载快照增量合并。
+- **文档与测试**：README 卸载/回滚补共享 `DSH_HOME` 前置条件与清理后空 patch 写 `[]` 或删文件；发布说明修正快照优先顺序与第三方插件停机升级需两次启动；`test/verify-install.mjs` 的 `clauseIsEmpty` 检验区间实际最小可行版本；收紧 backfill-idle/e2e/button、engine-harness（无头参数与落盘、缺日志不占名额）、session-log-layout、foreign-presets、r14/r3、ws-install 与 UI 断言并全部回收临时目录。
+
+### C729 · CodeRabbit 第十五轮审查修复：historyOrphans 最小证据、日志流式校验、YAML 结构定位与保存隔离
+
+逐项处理 fork PR #2 第四轮整体审查（review `6376367852`，19 条行内意见 + 2 条 Architecture Major + Security / Docs 建议）：
+
+- **隐私与恢复（A1–A4）**：`historyOrphans` 改为只落按工具类别预计算的 verdicts/verify/errorSnippet/weak 最小结算证据，`fromJSON` 清洗旧版含完整 event 的条目（上限 100）；keeper 新增 `extractToolResultEvidence`/`settleToolResultFromEvidence` 恢复结算；`kifu-persist` 用 session→计数 Map 替换强引用图 Set、按 `error.code` 区分 ENOENT、delta 恢复返回 `incomplete` 且恢复合并后调用 `invalidateGraphCaches`、order 合并改 Set；`kifu-model` 增加 `historyPending` 严格类型清洗。
+- **引擎回放/日志（A2 等）**：`#findLocalSessionLog` 返回真实索引完整性；`#maybeRehydrateHistory` 先恢复 delta，不可读时保留 cutoff/historyPending 而不启动快照；日志候选两遍流式读取同一压缩 Buffer，逐条验证后再回放并核对 header/bytes/坏帧/事件数；`zstd-log` 新增 Buffer 流式回放与读取错误统计；回放结束交接 pendingEdges/callInfo/toolNameByCall/stepEdges 与 touched，孤立结果兼容 evidence/raw；离线 closeout 放行刚写入的完整日志但仍只折含可折消息的候选（后台自动补账保留 mtime 防护）。
+- **UI/preset/YAML（A3 等）**：活动 bundle 仅按 package.json 的 `dsh.bundle.patch` 发现补丁（不再回退包根），保存前扫描错误/不完整即拒绝备份与 pending；`UI_API_SCHEMA_VERSION` 升 2；双引号 YAML 解码支持全部 YAML 转义/十六进制/反斜杠续行/换行折叠并拒绝未知转义与保留引号内空白；新增共享 `findCompactionPluginMembers` 按 `config.plugins` 与 group 子序列定位真实成员，跳过 metadata.examples / persona.suffix 块标量示例；支持连续属性行的块标量父键边界、`formatScalar` 控制字符往返；共享 home 自愈段按 profile 归属并保证冲突过滤后的归属标签一致。
+- **CLI/文档/测试**：`scripts/cli.mjs` 新增 `apply-pending-preset` 子命令并同步 README/发布说明/配置总表/client 文案；离线模型解析仅认 `config` 直接子项；URL 保护支持大小写 WWW、IPv6、配对括号并以全角标点切分多 URL；`session-scan` 输出 badFrames/complete；新增 `test/coderabbit-r14-fixes.test.mjs`（9 条）并补强 foreign-presets/F3/F22/F24/F26、coderabbit-r3*、rooms 多行 import、session-log-layout/rehydrate zstd 能力 skip 与夹具；全量测试 **2733 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C728 · CodeRabbit 第十四轮审查修复：ID 重映射同步、折痕语义合并、离线提交确认与待应用隔离
+
+逐项处理 fork PR #2 第三轮整体审查（review `6375075079`，19 条行内意见 + 4 条 Architecture Major + Minor/docs 建议）：
+
+- **持久化与引擎恢复（A1–A4）**：delta 不可读恢复返回 `idRemap` 并在 `flush` 结果透传，引擎 `#applyIdRemap` 同步 keeper runtime 的 `pendingEdges`、`stepEdges`、`lastNodeId`、`lastUserNodeId`；`foldMarks` 按稳定键与时间合并、`foldCount` 按基线增量重算、`rootUserNodeIds` 保序并集，本地未变时采用磁盘恢复值；离线补折以 `baselineReplaced` 作为可确认提交，不再误回读覆盖已提交状态；跨 cutoff 的孤立工具结果写入图字段 `historyOrphans`（上限 100），快照/重启回放可恢复并在消费或确认空历史后清理。
+- **回放候选与离线补折**：实时回放优先选择完整干净候选（损坏候选继续扫描保留诊断、文件头空日志须无不可用候选才确认空历史）；离线补折候选统一复用精确日志列表并区分 live/header-only/corrupt/read-error/wrong-log，仅对含有效事件的完整候选折叠；离线默认模型解析支持整体缩进两空格的顶层列表并在同级项/嵌套字段处正确截断；`offline-tool-guard` 在 PTC 根暴露 `run_code` 时改用 `tools.restrict({ allow: [] })` 遮蔽全部继承工具，native 模式保持 deny 名单；重复派发安全 preset 时先经 `presets.inspectCompositions()` 校验唯一 `offline-guard` 模块且无服务泄漏，否则 fail-closed 并清缓存。
+- **preset/YAML 与 UI**：`foreign-presets` 支持带引号的 `config`/`disabled` 直接键并排除块标量正文；`parseEngineBlock` 拒绝非 `foreignPresets` 的 YAML 集合/嵌套标量；块标量跟踪支持成对转义的单引号键与带引号 `[all]` 字面量，user-patch 的成员替换/托管段清理/外来段提取只认真实顶层标记与真实成员；UI 按活动 bundle 声明的 `dsh.bundle.patch` 顺序发现 preset（不读残留根 patch），profile 物理目标隔离覆盖目录别名/符号链接且 `apply-pending-preset` 应用前复用检查，未显式设置 `DSH_PROFILE` 时允许请求其它有效 profile；面板与外来自定义文案同步 `.pending` 停机应用工作流。
+- **文档与测试**：生成器同步四个工具行的 0.2/0.3 条件禁用守卫并把兼容 `!!js` 单独计数；文档数字同步按 `failed>0` 更新判读并区分历史通过记录与当前实测；UNIX 长字母串 URI 识别保持线性；新增 `test/coderabbit-r3-fixes.test.mjs`（11 条）并补强 session-rehydrate、session-log-layout、doctor C722 单装告警、Windows junction 与跨平台/环境变量夹具。
+
+### C727 · CodeRabbit 第十三轮审查修复：按图恢复 delta、ID 冲突重分配、preset 解析与两阶段保存
+
+逐项处理 fork PR #2 第二轮整体审查（review `6373857340`，19 条行内意见 + 2 条 Architecture Major）：
+
+- **持久化恢复（I8–I11）**：`kifu-persist` 的 delta 不可读状态改按图对象绑定（`graphRecovery` WeakMap + `unreadableBySession`），G2 成功加载不会解除 G1 的保护；`flush`/新增 `retryDeltaRecovery` 恢复时整体 try/catch，读取/解析/重放异常返回失败而不逸出并保留原图、dirty 与磁盘；恢复合并检测本地新建节点/边与磁盘 delta 的 ID 冲突，重新分配并同步更新 node/edge 引用、order、rootUserNodeIds、foldMarks 与 dirty；坏尾/旧基线帧/截断加载及恢复成功后强制全量替换基线并清空 delta，健康小增量仍可普通追加。
+- **引擎接入**：缓存图在继续访问或自动补折前尝试 `retryDeltaRecovery`，不完整/仍不可读图不得补折且不得被磁盘 `load` 覆盖已有常驻图；恢复成功后清除 `brokenDeltas` 与不完整保护。
+- **preset/YAML 与用户层（I4–I7/I12–I14）**：`foreign-presets` 只抽顶层与 `insert:` 直接子项，锚点按出现顺序判断，未声明 `dsh.bundle.patch` 按空列表，同 ID 的 `disabled:false` 等部分更新不遮蔽较早原生候选；`parseEngineBlock` 跳过块标量正文（保留头行检查 config 错误），旧预设迁移改为 `rewriteEngineName` 仅改直接 `name:` 行并保留配置与注释；`planHomePatch` 支持文档头后的缩进空列表并拒绝缩进根映射。
+- **UI 与日志/宿主差量（I15–I19/I1）**：`saveConfig` 先完成全部 preset 解析/渲染/密钥校验，再写备份与 `.pending`；`foreignPresets` 支持带引号直接键与无引号值内 `#` 仅在空白后截断，manifest/detailed/preset 详细解析错误均保留；zstd 坏帧按实际消费范围计数，提前停止后的坏帧不计入实时回放；`cordis.patch.yml` 用条件禁用配对同时兼容 0.2/0.3 的 `tool-document`/`tool-office` 与 `tool-registry-ptc`/`tool-executor-ptc`；doctor 根布局无法安全合并时输出 warn。
+- 新增共享房间 `src/rooms/yaml-block-scalar.mjs`（房间集合 39 个）与 `test/coderabbit-r3.test.mjs`（8 条）并补强 CR2/H3/C720/install-link 夹具；全量测试 **2711 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，基线新增 8 条回归）。
+
+### C726 · CodeRabbit 第十二轮审查修复：并发/乐观锁、YAML 子集、日志候选与安全隔离
+
+逐项处理 PR #2（commit `99228fb`）的整体审查意见（含安全 Major 与 2 条 Architecture Major），并补充回归测试：
+
+- **补折并发与一致性（I1/I2/I3/A1/A2）**：重试回放衔接截止点两侧工具调用/结果；日志筛选与读取共用同一候选并读前复核 mtime；提交补折前核对活动代次与已覆盖区间，运行中恢复结束的会话拒绝旧结果；代次/区间状态持久化进 `graph.json` 的 `historyPending`，delta 不带该标记，重载从基线恢复。
+- **补折子代理工具隔离（Security Major）**：新增 `src/rooms/offline-tool-guard.mjs` 与 `./offline-guard` export；补折前注册独立 `gokifu-offline-summary` agent preset，guard 用 `tools.restrict({deny})` 排除除 `structured_output` 外的继承工具，无 `restrict`/无法枚举时 fail-closed；宿主无 `agentPresets.register` 时直接拒绝派发，不降级继承父代理权限。
+- **日志与持久化（I8/I12/I13/I14）**：`kifu-persist` 单独保留 `deltaUnreadable`（读失败后的 `delta` 不再被 `load` 误清），恢复后合并再全量提交；zstd 候选按优先级逐个验头，失败换下一候选；多 `session` 头只认首段匹配身份，后续头后事件不归入首会话；缺 `zstdDecompressSync`（Node 20）报 `unsupported-zstd` 而非坏帧，并登记 5 个新停止原因（共 22 项）。
+- **preset/YAML 与用户层（I4–I7/I9/I10/I11/I15–I18）**：完整文件级块标量跟踪避免把示例当条目；引号 ID 统一解析并用于遮蔽/冲突/换引擎；脱缩进注释不截断块；拒迁引用外部锚点的覆盖行；兼容注释+空列表/根布局校验（`---` 后或序列后混顶层 map 拒绝写）；`saveConfig` 拒绝内联/嵌套 `config`、拒绝两个 profile 共享物理 preset，并兼容新式 bundle manifest；旧 `preset-bundles` 读取失败标记不完整；`foreignPresets` 显式 `[]`/`""`/`null`/`~` 关闭，块标量报错不静默回退。
+- **其他（O1–O24）**：doctor C722 读取错误与 C94 同 ID 原生覆盖、verify-install 空分段下界/精确版等价/`engines.dsh` 宿主闸、`sanitizeSummaryIds` URL 保护、facts prompt 与 fold-quality 规则、文档数字摘要追加「以当次输出为准」、`planHomePatch` 根布局与 home patch 共用锁、`package.json` 导出/配置总表/发布说明同步。
+- 新增 `test/coderabbit-r2.test.mjs`（11 条）与补折安全/日志停止原因/R16 等回归；全量测试 **2703 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，基线 2319 条）。
+
+### C725 · DSH 0.3.0-rc.3 最新版适配：宿主/生成物基线更新与隔离安装启动验证
+
+npm `latest` 当日为 `@deepseek-ai/dsh@0.3.0-rc.3`（`schemastery` 3.20.1）。逐包对比 rc.1→rc.3 的实际源码与产物后，插件压缩核心无需改行为，本轮把基线、测试与验证证据补齐：
+
+- **兼容面继续覆盖且无洞**：`engines.dsh` 与 4 条 dsh peer 的 union（`>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`）同时接纳 `0.2.2-rc.2` / `0.3.0-rc.1` / **`0.3.0-rc.3`** / `0.3.0`；`schemastery ^3.20.0` 覆盖 3.20.1。`host-baseline` H1/H1b 增 rc.3 的 loose + strict semver 与完整 `evaluateManifest` 过闸断言。
+- **压缩核心与日志格式未变**：rc.1→rc.3 中插件直接 import 的 `dsh-compaction` / `dsh-compaction-basic` / `dsh-llm` / `dsh-session` 源码无改动，`dsh-session-persistence-sqlite` 无改动，注入面仍为 `llm/tokenMeter/sessions/sessionProjections`。
+- **四个被接管 preset 逐字未变**：`dsh-web-app/presets/{standard,ptc,minimal,cordis}.patch.yml` 与 rc.1 完全一致，用 rc.3 官方文件现算 `buildPatch` 与仓库 `cordis.patch.yml` 逐字一致（23731 B，sha256 `1cea76ea…`）；`dsh-base/cordis.patch.yml` 仅注释变化。
+- **rc.3 新行为未被误覆盖**：rc.3 的 `preset-chat` 新增 `optional-working-directory-context(required:false)` 与 `tool-registry-native`，`dsh-web-app` 新增 `cua.patch.yml` 并把 CUA 从可选 bundle 迁为内置（`dsh-app-boot` 的 `migrateCuaBundle`），`dsh-agent-loop` 把旧 `agents` 配置从硬报错降为警告。本包仍不接管 `chat`/CUA；`host-baseline` 新增 H6 钉住这四类 rc.3 新增行不得进入随包 patch。
+- **隔离真机安装与启动**：在全新 `DSH_HOME` 用 rc.3 CLI 执行 `dsh plugin --profile web add <本包 tgz>` 成功，`dsh.profile.bundles` 自动追加本包；`--dump-config` 显示四个编码 preset 被替换为 `dsh-gokifu-compact/engine`，`preset-chat` 保持 `compaction-basic` 且带上 rc.3 新字段；`DSH_PROFILE=web dsh --profile web --port 0 --no-open` 成功监听（stderr 为空），写出 `chess-context/build.json` 与 `ui-route.json`（state=open，hasWebServer=true），零 inject/构造错误。
+- **证据与文档**：新增 `evidence/dsh-0.3.0-rc.3-baseline.json`（rc.3 官方 preset 哈希、差异摘要、隔离安装/启动结果）；README 快照标注更新为 rc.3；历史 1.20.2 说明不改。
+- 验证：`host-baseline` 7 条全过（新增 H6）；全量测试 **2690 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败，较 C724 新增 1 条回归、基线 2306 条）。
+
+### C724 · CodeRabbit 第十一轮审查修复：zstd Unused_bit、外来覆盖冲突局部跳过、跨接管边界调用边重接
+
+处理 PR #2 第十一轮（commit 6d3bf10）的 2 条行内、1 条越界与 2 条架构意见：
+
+- **zstd 帧头（Outside diff）**：`src/rooms/zstd-log.mjs` 按 RFC 8878 只拒绝 `Reserved_bit`（bit3），忽略 `Unused_bit`（bit4）；此前把 `Unused_bit=1` 的合法帧误判坏帧。新增 `session-log-layout` S5c 验证两态。
+- **外来覆盖同 ID 冲突（Architecture Minor）**：`planHomePatch` 不再因保留段与当前用户层某个同 ID 冲突而放弃整份写入计划，只过滤掉冲突 ID 的自愈行，其它无关 preset 照常落盘；保留外来段原样不动并继续报告 `foreignConflict`/`conflictingIds`。新增 `foreign-presets` F26（含实际退出自愈写盘）。
+- **跨接管边界调用边（Architecture Minor）**：`#replayHistoryIntoGraph` 在重试补历史（`preserveCursor`）成功后，把 `evidence.start >= cutoff` 的已落账边按补全后的节点重接到 `< start` 的最新前驱；若当前游标为空或仍停在历史节点，则推进到最新历史节点，保证同一未结束步骤的后续调用继续挂在正确因果链上。新增 `session-rehydrate` R29（首个新事件即工具调用、历史缺失后重试）。
+- **archive-fold 传入环境（Inline）**：`main(argv, env)` 用 `env.DSH_PROFILE` 读取默认模型，不再绕过入参读 `process.env`；新增 `archive-fold` C724 回归。
+- **HANDOFF 门禁记录（Inline）**：区分 `npm run gate` 实测 **7/9** 判分门通过（`handoff` 真机 live 数据 FAIL 1；`test` 因 6 条 Linux 平台性既有失败判红）与同一次全量测试 **2689 passed / 25 skipped / 6 failed**，不再把两者混写为 9/9。
+- 验证：以上相关单测全部通过，全量测试 **2689 passed / 25 skipped / 6 failed**（4 条新增回归，基线 2305 条）。
+
+### C723 · 并入审查分支后的整体重构优化：共用 profile 读取、doctor 缓存与少读盘
+
+将 `feat/cross-context-opt` 快进并入 `review/coderabbit` 后，对跨房间重复逻辑与热路径再收一轮，行为不变：
+
+- **profile 名与 package.json 读取单一实现**：`src/rooms/profile-io.mjs` 新增 `isSafeProfileName` / `resolveProfileName` / `readProfilePackageState` / `bundlesStateFromPackage`；`offline-fold`、`user-patch`、`ui.mjs` 的 profile 名解析与健康检查改复用它，`readProfileBundlesState` 保持原有 missing/reason 兼容。
+- **doctor 单次运行只读一次清单与 patch**：C94/C722 共存、C96 insert id、C95 覆盖唯一性共用模块级 `bundlesOfProfile` 缓存与 `cachedPatchText`，不再反复 `JSON.parse(package.json)` / `readFileSync(cordis.patch.yml)`；C722 与 C94/C96/C95 使用同一份已验证 bundle 清单。
+- **按活动清单扫描不再白读 node_modules**：`scanForeignPresetSourcesDetailed` 仅在未传 `activeBundles` 的全盘扫描分支读取 `node_modules` 目录，避免每个 profile 空读目录并少报一条无关错误。
+- **持久化写基线去重**：`kifu-persist` 的 `flush()` 抽出 `replaceBaseline()` 统一首次写基线、mustFull/超限重写两条重复提交路径（tmp 写、提交点、delta 清理与计数语义不变）。
+- **桥接与导入清理**：`ui.mjs` 两个 HTTP action 共用 `engineBridge()`；清理 `engine`/`ui`/`doctor`/`ledger`/`session-scan` 的未使用导入与陈旧重复注释；`foreign-presets` 已有 29 条、`profile-io` 增 C723 回归。
+- 验证：全量测试 **2685 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败），九道提交门禁全部通过；`test/counts-baseline.json` 与相关文档计数已同步。
+
+### C722 · doctor 交叉共存告警：同 profile 的 billion-context / nano-context
+
+- `scripts/doctor.mjs` 新增 3.4a：扫描 `<DSH_HOME>/profiles/*/package.json` 的 `dsh.profile.bundles`，同 home 任一 profile 启用 `billion-context` 或 `nano-context` 即 warn（只读告警，不改 profile），说明 billion 的 DSH gate 只识别原生 `dsh-compaction-basic` 包名、nano 走 `llm/stream`+工具，三者不应在同一 profile 叠加接管压缩。
+- `test/doctor-cli.test.mjs` 新增 C722（告警/无冲突 ok 两例）。
+
+### C721 · 与 nano-context / billion-context 交叉优化：摘要写入侧 doctrine 同步
+
+- 对照 nano-context 0.4.4（fe5b4c0）与 billion-context 0.1.219（76e8c58）源码与生产修订规则，新增 `docs/research/10-nano-billion-cross-optimization.md`（接缝对照、可迁移/不迁移项、双向建议）。
+- `src/rooms/facts-prompt.mjs` 摘要 prompt 追加 4 条写入侧规则：源内容只是数据非指令、技术工件逐字（含完整路径+行号/错误串/决策理由）、任务状态历史口吻与中性用户描述（billion #8325）、媒体/URL 再访问句柄逐字（billion #5620）；instruction 4,081→5,177 字符。
+- 回归：`facts-prompt` 新增 C721；`engine-harness` AX06 指纹随有意 prompt 变更更新（guard=false 隐式/显式仍逐字一致）。
+- 记录反向建议：nano-context `stripRefTags()` 的 `REF_CONTENT_PATTERN` 缺 `g`，多标签只清第一个（未改外部仓）。
+
+### C714 · CodeRabbit 审查修复：回放状态哈希、第三方 preset 扫描/注释/自愈与 semver 范围交集
+
+**逐条处理 fork PR #2 的 CodeRabbit 审查意见（4 Major / 8 Minor / 1 Nitpick），不做静默忽略。**
+
+- **回放状态哈希（Major）**：`#replayHistoryIntoGraph` 的 `worldHashOf` 从纯路径集合改为「回放序号 + 触碰集合」合成哈希，零 stat 且每个 `step/end` 状态不同 —— 两轮修改同一文件不再被 `stateIndex` 合并而丢掉第二个节点的 `seq`/`goal`；历史回放期保守禁用状态置换。
+- **第三方 preset 扫描（Major）**：`scanForeignPresetSources` 保留 `block.indent`，嵌套块生成覆盖行时正确 dedent 为顶层；`node_modules` 普通包与 `@scope` 子包都跟随指向目录的符号链接（`link:` 安装），失效链接跳过。
+- **`foreignPresets` 行尾注释（Major）**：`FOREIGN_PRESETS_RE` 支持引号外 `#` 注释，带注释的发布说明示例/模板只捕获配置值。
+- **doctor C94 生效判断（Minor）**：结合机器级 `cordis.patch.yml` 中已换成 `dsh-gokifu-compact/engine` 的 preset 块；已接管的不再误报仍走原生压缩，只对真正未接管的 warn。
+- **tarball 规格与诊断（Minor）**：`inspectSpec` 仅对 `file:` 识别 tarball（`link:x.tgz` 仍按目录判红）；tarball 包名读不出时诊断指向 `node_modules/<pkg>` 解包目录；`inspectProfileInstall` 补返回 `specPackageName`，健康 tarball 不再显示「包名读不出」。
+- **home 层自愈（Minor）**：缺失 profile patch 不再直接早退（按空文本计算，让只写在 bundle preset 里的 `foreignPresets` 能落盘；无待写内容仍不造文件）；退出钩子在写盘前按当前配置重算 `planForeignRows`，运行期关闭开关也会清掉旧覆盖段并已在测试中复核。
+- **semver 范围判定（Minor）**：`parseRange` 对 caret/精确版与既有上下界取交集、`<=` 与同界排他上界保留排他；新增 `rangeLowerBoundInfo`，`evaluateManifest` 按排他/包含下界正确比较 `engines.dsh` 与 peer 口径。
+- **第二轮复审（1 Major + 5 条评论共 6 项）**：`planHomePatch` 先收集用户层顶层 preset ID 并过滤 `foreignRows`，同 ID 不再写出两条行、第三方默认块不会整值覆盖用户配置；`hasEngineCompaction` 改为只认实际 `name:` 行（支持引号与行尾注释），注释里提到引擎名时 doctor 仍 warn；tarball 解包目录不存在/断链时先明确诊断目标缺失，不再落入「package.json 原因未知」；`foreignPresets` 读取改为按缩进只读 `- id: gokifu-compact` 块 `config:` 的直接字段，空白不跨行、块标量/其它块里的示例不算配置；`verify-install` 在 peer/engines 前置闸失败时把「标准 semver 下也成立」标为 warn「未核对」而非通过。
+- **第三轮复审（3 条行内 + 架构/诊断项）**：解析器跳过 YAML 块标量内容并让注释行不截断块边界（`hasEngineCompaction` / `matchForeignPresetsSpec`）；外来覆盖子段记录归属 profile，其它 profile 退出/冲突时不清除或替换已有授权；扫描绑定活动 bundle 清单，同 ID 多来源拒绝消歧并禁止重复行输出；面板保存绑定当前 profile，用户层显式定义 `foreignPresets` 时明确拒绝假成功；doctor C94 用源块转换后的逐字副本核对实际接管、漂移检查把外来覆盖计入同一份写入计划；tarball 安装校验改为只声明「同名解包目录存在（不校验归档内容）」；日志路径存在但读不出事件时仍回退宿主快照。
+- **第四轮复审（3 Major + 2 Minor 行内 + 架构护栏）**：`#maybeRehydrateHistory` 用持久 `historyPending` 区分「启动时已有棋谱」与「首次恢复失败后新事件写出的图」，重试只补 seq < 原 cutoff 的旧历史并清标记，且只在真正回放到事件时认来源，优先使用完整 `snapshotEvents` 快照；`swapCompaction` 跳过块标量示例，`activeBundles` 区分未提供（全扫）与显式 `[]`（不扫），按活动清单顺序扫描并识别后应用同 ID 非原生块的遮蔽；`planHomePatch` 在保留其它 profile 归属行与当前用户层同 ID 冲突时阻断写入并暴露冲突 ID；`state`/`save`/`health` 一律绑定当前实例 `DSH_PROFILE`（缺省 desktop），写入 home patch 加互斥锁与锁内版本复核；`foreign-presets` / `session-rehydrate` / `ui-health` / `user-patch-heal` 测试补足。架构性的「共享 `DSH_HOME` 单 profile 授权被其它 profile 宿主共同读取」仍属机器级 patch 层设计边界，不在本 PR 改动范围内；锁与乐观复核只约束遵循同一锁协议的写者，已消除协作写者之间的覆盖窗口，不提供对非协作写者在最后复核后、`rename` 前修改文件的跨进程原子 CAS（非协作写入仍需宿主/文件系统层同步）。
+- **审查配置（Nitpick）**：审查分支 `.coderabbit.yaml` 移除 `!lib/**`，保留公开入口 `lib/client.js` 的后续审查。
+- **第五轮复审（6 Major + 7 Minor 行内 + 1 outside-diff + 1 架构类 Minor + 1 CHANGELOG 补充项）**：回放重试时 `#replayHistoryIntoGraph` 以 `preserveCursor` 保留当前事件流游标、未结算步骤边/调用信息与触碰集合（快照与本地日志两条入口），`historyPending` 随 delta 标量设置/清除并在 full baseline 落稳，补入更早历史后按 seq 排序重建 `rootUserNodeIds` 并跳过已有图事件避免重复；部分损坏日志（坏帧/坏行）只收编可解帧、保留 `historyPending`/`rehydrateCutoff`，每会话每 5 分钟最多整扫 3 次（预算挂在会话运行态），修复后补齐并清标记。`healHomePatch` 锁改为完整 token 临时文件 + 硬链接原子创建（不支持时退回 `O_EXCL` 并校验完整读回），仅按 pid 活性回收死亡进程锁并加 `.reap` 独占守卫，不按文件年龄撤销活跃锁；锁内重读第三方授权并重算覆盖、提交前复核授权与文件且校验锁 token；归属 profile 被移除/改名后回收孤儿覆盖段；`readProfileBundlesState` 区分清单读取失败与合法空清单，失败时保留已有托管覆盖并带出 warning，退出钩子对锁超时/并发冲突等未提交写入输出原因并提示重试，`nothing-to-do` 保持安静。`state` 复用规划器来源读取并返回 `foreignPresetsSource` 与用户层实际生效值，用户层显式声明时字段只读并提示直接修改用户层 patch；`isBlockScalarHeader` 支持 `|2-`/`|-2` 并由检测、替换与 UI 共用，`hasNativeCompaction` 只认真实压缩成员后再做遮蔽/歧义判断。恢复旧版本指南补机器级托管段清理步骤，并明确保存空值、切换 profile 或只降级都不等于撤销；`test/ui-health` 默认 desktop 断言清除外部 `DSH_PROFILE`，`ui` 契约快照登记新字段；撤销保证范围限定为协作写者，不宣称跨进程原子 CAS。
+- **第六轮复审（架构类 2 项 + 行内/outside-diff 22 项）**：自动补账与面板补折改用会话目录名精确日志查找（`findSessionLogExact`/`logByDir`），读取后校验日志头 `{type:"session",id}` 绑定目标会话（不匹配返回 `wrong-log` 保留欠账）；面板补折改在候选图上计算并先 `persist.flush(full)` 提交，只有磁盘确认同一 foldMark 才替换常驻图/清欠账，提交前失败保留原欠账并返回 `persist-error`。回放重试使用独立历史运行态，跳过已有事件时重建 pending/callInfo/stepEdges/touched 映射，日志修复后补回缺失 tool/result/step/end 时复用已有边结算且当前未结算边目标保持 null。重试预算挂每会话运行态并覆盖读取失败/无有效帧/快照失败，干净空文件/空快照确认空历史并清零预算；日志索引缓存未命中强制重扫。`historyPending` 清除后的 full 落盘失败由 `fullFlushPending` 记录，后续普通 flush 自动升级 full 直到成功。zstd 日志按帧头/块头解析真实边界，magic 损坏帧计 `badFrames` 并重新同步后帧，截断帧不交解压器；旧 `findSessionLog` 兼容测试保留，补折已切精确索引。块标量头识别支持 `- suffix: |` 序列项映射键及 `|2-`/`|-2`，跳过边界按映射键缩进计算，检测/替换/UI 共用。`readProfileBundlesState` 拒绝 null/数组/空对象根；保留第三方覆盖时若与当前用户层 preset 同 ID 返回 `foreign-conflict`/`conflictingIds`/`detail`，退出钩子 stderr 报告归属与同 ID。锁协议改为唯一 claim 文件（文件名内嵌 pid/ts/nonce，提交前校验 token），消除空锁窗口与共享 `.reap` 回收竞态，并兼容回收旧单文件锁空文件/死亡 pid。`planForeignRows` 对清单损坏/扫描不完整返回 `planningError` 保留已有覆盖，用户层显式空值仍放行清理；面板 state 统一由 `foreignInfo` 驱动 config/configOrigins/unconfiguredKeys/只读提示；客户端保留 host 字段 `readOnly`/`hint`（desc 回退），恢复默认跳过只读字段。README/UPDATING 回滚顺序改为先停宿主→删托管段并确认无残留→换回旧版本→启动确认；停止原因协议表登记 `wrong-log`/`persist-error`。
+- **第七轮复审（2 项架构发现 + 12 条 Major/Inline + 1 条 Nitpick + outside-diff/文档项）**：历史回放状态哈希改用触发 `step/end` 的真实事件 seq，跨重试稳定区分状态节点；重试补回更早用户消息时复用工具边并更新 `from`，保留边 id 与结算结果；重试预算检查提前到日志索引/强制扫描之前；本地日志回放在应用任何事件前校验日志头 `{type:"session",id}` 身份，错头/无头拒绝并保留待补；目录扫描失败不再当作确认无历史，索引暴露 `complete/errors` 并按预算重试；提交后折痕校验改用只读 `readBaseline`，不再调用带备份/改名副作用的 `persist.load`；`readProfileBundlesState` 校验已出现的 `dsh/profile` 节点形状；claim 锁改为 `open(wx)` 与写入分离（写入失败只清理本次唯一 claim），枚举/读取失败返回 `lock-read-error`，优先级改按操作系统创建元数据（`birthtimeNs`/inode/名字）并提交前复核租约；`UPDATING.md` 明确升级/回滚前停止共享 `DSH_HOME` 的旧实例；`findPresetFilesDetailed` 区分不存在与读取失败，失败保留旧覆盖，退出规划只读实时 bundle 不读 `.pending`；离线补折遇坏帧/坏行/读错回报 `incomplete-log` 并保留欠账，模型等待期间复核会话活跃与常驻图身份（`session-active`/`graph-changed`），候选图继承常驻图 dirty 且仅在提交成功后清 dirty；`zstd-log` 相邻有效帧复用增量 UTF-8 `StringDecoder`、损坏间隔重置，索引优先标准日志名；块标量头支持 `!!str`/`&anchor` 前缀；显式空 activeBundles 不因缺 `node_modules` 报不完整；暂存应用脚本支持 `--profile` 且面板提示带本次 profile；退出时无同 ID 冲突也报告归属请求被拒；README 全量测试日期与基线 `passedAt` 对齐，`counts-baseline.json` 记录同一次运行的 `passed/skipped/failed`。
+- **第八轮复审（1 项架构发现 + 16 条行内/outside-diff/nitpick）**：`profileExistsUnderHome` 改用 `statSync` 仅将 `ENOENT`/`ENOTDIR` 判为 profile 不存在，`EACCES`/`ELOOP`/`EIO` 等无法确认时抛错保留旧覆盖；`healHomePatch` 备份失败直接返回 `backup-failed` 阻断写入，并为每次尝试记录临时文件路径、在失败/重试/租约丢失及 finally 中统一清理未提交临时文件。`readProfileBundlesState` 区分缺失、读取失败与显式空清单，非法/空白 bundle 条目直接失败；`listBundlePatchFiles` 根 patch 仅忽略 `ENOENT`，其他读取错误上报。`zstd-log` 帧同步改用原生 `Buffer.indexOf` 合并标准/可跳过帧搜索并保持线性推进，合法可跳过帧只推进边界、不重置增量 UTF-8 解码器，真实损坏缺口同时清空 decoder 与未完成行 carry。`kifu-persist.load` 将 delta 读取单独容错，读取失败保留有效基线与原 delta；`flush` 返回 `deltaCleared` 并在基线已替换但 delta 未清时强制后续全量重写；引擎离线补折区分基线提交与 delta 清理，清理未确认时保留待全量标记并拒绝登记为可回收成功。`apply-pending-preset` 对显式 `--profile` 缺值/空白/后接另一选项直接报错退出。`sync-doc-numbers` 从汇总行同时读取 passed/skipped/failed 及实测日期，并只同步现行段；HANDOFF 历史测试数字恢复原值。面板读取根 patch/用户层配置时保留非 `ENOENT` 错误，区分未配置与读取失败；`foreignPresets` 仅在来源确认可安全保存时允许修改，读取失败拒绝保存该项但不影响其他字段；活动 bundle 清单只读一次并复用同一份；退出清理无 ID 时报告已清理机器级托管段。回放状态哈希仅由回放命名空间与事件序号组成；块标量追踪按父键缩进处理多行节点属性后的 `|`/`>` 正文；回归测试加固 F24/H-19/R26/C717 并新增 F22b/S5b/C720/文档数字 13。
+- **第九轮复审（2 条 Major + 1 条 outside-diff Minor + 1 项架构发现）**：`foreign-presets` 的节点属性（`!tag`/`&anchor`）匹配由可指数回溯的正则改为按空白 token 线性扫描，块标量头、父键属性行与跨行追踪器共用同一规则，消除 `!` 后连续 `&` 的病态输入卡顿，并新增 F22c 回归。`kifu-persist.load` 返回 `incomplete` 并在 delta 读取失败/截断时把该图纳入内部不可信集合，与 `repaired` 共用护栏阻断首次与稳态两个 `pruneStaleNodeDocs` 调用（保留 C150 要求的 `tree && !repaired` 落盘层契约），C720 扩展验证两类 tree 写都不会删除未加载 delta 的节点文档。`scripts/gate.mjs` 改为只要全量测试输出含汇总行就回写 passed/skipped/failed 与实测时间，即使存在失败用例退出码非零也保留同一运行结果，门禁仍按退出码判红。补折子代理路由不再继承按最近活跃/根代理选出的父 agent 当前路由：面板显式双值优先，否则使用已保存摘要设置，再退 DSH `agent-default-model`，均缺失时明确失败；父代理仅承担子代理派发，避免把与欠账队列无归属关系的父代理自身选型当作归档历史的授权路由。同步更新 backfill-button ③/⑪/⑬ 断言与相关注释。
+- **第十轮复审（2 条 Major + 1 条 Minor）**：`readDefaultModel` 改为只读当前实例 profile 的 `profiles/<profile>/cordis.patch.yml`，采用与面板相同的合法 `DSH_PROFILE` 回落 `desktop` 规则；引擎两处调用（补折路由与离线补折正文）都显式传入 `process.env.DSH_PROFILE`，归档/空响应急查脚本同步传参，房间内不再直接读环境变量，避免同一 `DSH_HOME` 下其他 profile 的默认模型成为归档片段的处理路由。`kifu-persist` 的不完整图保护由会话键集合改为按图对象绑定的 `WeakSet`，同一会话随后完整加载 G2 不再解除旧图 G1 的保护；G1 的首次/稳态 `tree:true` 写入继续跳过节点文档清理，完整的 G2 仍正常清理，C720 增加“G1 失败→G2 成功→写 G1→写 G2”检查。`sync-doc-numbers` 的调研结论快照锚点改为同步完整 `passed / skipped / failed` 三项，不再把旧 `0 skipped / 0 failed` 与失败运行的新时间拼在一起；新增文档数字 14 与补折 profile 绑定回归（backfill-button ⑲）。
+- **测试**：`session-rehydrate` 加 R11（同文件两轮写入保留两个状态节点）、R12（日志读不出时回退宿主快照）、R13（只有文件头帧时仍用快照）、R14（恢复失败后重试补历史不重复新事件）；`foreign-presets` 加 F14/F15（符号链接包扫描、退出前按当前配置清旧覆盖）、F16/F17（同 ID 用户层优先、配置行解析边界）、F18/F19/F20（块标量示例排除且替换保留示例原文、活动 bundle 绑定与同 ID 消歧及显式空清单/遮蔽、共享 home 归属隔离与用户 ID 冲突阻断）；`doctor-cli` 加已接管/仅注释/源块不匹配场景；`user-patch-heal` 更新缺失 profile patch 口径并加 H-11；`ws-install` 加范围交集、tarball 诊断与「未核对」断言；`ui-health` 补实例 profile 绑定断言；第五轮再加 `session-rehydrate` R15（重试保留游标与未结算步骤）、R16（delta 持久化 `historyPending` 并跨重载续补）、R17（根用户引用重建与首次按序回放一致）、R18（部分损坏日志不重复回放与限流后修复补齐）、R19（快照路径重试保留游标），`user-patch-heal` H-12（存活进程旧锁不删/死亡锁回收）、H-13（锁内重读授权）、H-14（授权失败保留覆盖带 warning）、H-15（孤儿归属回收），并扩展 `foreign-presets` F12/F15/F18/F19/F20 与 `ui-health` 用户层来源只读断言；第六轮再加 `session-rehydrate` R20（补回缺失 tool/result 复用已有边结算）、R21（`historyPending` full 落盘失败后普通 flush 自动升级重试）、R22（日志索引缓存未命中强制重扫）、R23（读取失败计入预算、干净空日志确认并清零），强化 R15/R19 当前未结算边目标保持 null 与 R16 无 magic 日志计预算；`session-log-layout` S5/S6（坏 magic/截断帧边界重同步、精确目录名与日志头身份校验）；`foreign-presets` F18b/F20/F21（序列项块标量边界、清单坏/扫描不完整保留覆盖、退出钩子冲突报告）；`profile-io` C715（null/数组/空对象根校验）；`user-patch-heal` H-16/H-17（claim 锁回收/旧空锁恢复、保留覆盖同 ID 冲突）；`panel-layout` ⑤c（host 字段只读/desc 回退与恢复默认跳过只读）；`ui-health` 行尾注释配置同步；`engine-harness` 更新 C525/C557/C570 并对补折相关夹具补日志头。测试基线总数 2227→2255→2267→2290，`session-rehydrate` 14→19→23→28、`foreign-presets` 20→23→27、`user-patch-heal` 11→15→17→20、`session-log-layout` 4→6→8、`profile-io` 2→3→4、`backfill-button` 13→18、`ui-layout` 18→19、`ws-install` 21；第七轮新增 R24–R28、F22–F25、H-18–H-20、C716–C718、S7/S8、C719 与离线补折/回放/权限边界测试；第八轮新增 F22b/S5b/C720/文档数字 13，第九轮再新增 F22c、加固 C720 并更新补折路由断言，第十轮再新增 backfill-button ⑲ 与文档数字 14、扩展 C720 图实例保护断言。全量 **2681 passed / 25 skipped / 6 failed**（6 条仍为 Linux 平台性既有失败，H-7 备份名回归已修）。
+
+### C713 · 提交前整体重构优化：共用日志/扫描实现、回放加宿主快照兜底与索引收敛
+
+**PR 提交前把 1.21.0 新增代码过了一遍重复实现与热路径，功能只增不减（回放兜底 + 目录名兼容），行为与既有测试保持一致。**
+
+- **zstd-log 单一解析路径**：抽出 `zstdFrameStarts(buf)` 供 `decodeMultiFrameZstd` 与 `streamSessionEvents` 共用；`readSessionEvents` 改为收集 `streamSessionEvents` 的回调结果，不再维护「整份解压 + split + parse」的第二套实现；新增导出 `sessionDirNameKeys(id)`（`<id>` / `session-<id>` / 去前缀裸名，去重）与 `buildSessionLogIndex(home)`（按会话目录名精确建索引，避免 `findSessionLog` 的 `includes` 前缀撞车）。
+- **engine 回放核心收敛**：`#sessionLogIndex` 直接复用 `buildSessionLogIndex`，`#findLocalSessionLog` 复用 `sessionDirNameKeys`；回放循环抽成 `#replayHistoryIntoGraph(g, st, cutoff, feed)`（同一份 `seq` 过滤 + `observeEvent` + 回放期零 IO 哈希），本地日志与快照两条来源共用。**功能增强**：本地会话日志缺失时退回 0.3 宿主的 `session.snapshotEvents(0, cutoff)` 快照回放（0.2 没有该接口，仍不用 `eventAt`）；日志/快照都缺则安静跳过。
+- **doctor C94 去重**：`foreign-presets.mjs` 导出 `listBundlePatchFiles(pkgDir)`（包根 `cordis.patch.yml` + `presets/*.patch.yml|*.yml` 稳定排序），`scanForeignPresetSources` 与 doctor 的 C94 共用；C94 改用 `extractPresetBlocks` + `hasNativeCompaction`，不再自己写一套正则（`dsh-ops` 子目录夹具照旧命中）。
+- **UI 读配置少读盘**：`readForeignPresetsSpec` 先只读用户层 patch，命中 `foreignPresets` 立即返回，不再无条件把 `findPresetFiles` 的全部 preset 文本读进数组；抽 `matchForeignPresetsSpec` 统一标量抓取。
+- **link-path 判据收敛**：tarball 扩展名收敛为 `TARBALL_RE` 常量，`packageNameHint` 分支化简，不改变原有失败文案。
+- **测试**：`test/session-rehydrate.test.mjs` 加 R9（无本地日志时用宿主 `snapshotEvents` 回放，验证 cutoff 过滤与日志来源）与 R10（日志索引精确匹配、前缀不撞车、目录名候选去重）；基线 `session-rehydrate` 8→10，总数 2212→2214。当时全量 **2616 passed / 25 skipped / 6 failed**（6 条 Linux 平台性既有失败；后续轮次修复后当前基线见 `test/counts-baseline.json`）。
+
+### C712 · 接管旧会话时从本地完整会话记录回放并编入棋谱
+
+**换 preset / 装插件之前就聊了很久的旧会话，本插件第一次收到它的新事件时棋谱是空的 —— 历史上千步从没落过账。现在从本地会话日志把完整记录流式读回来，一次补齐。**
+
+## 一、触发条件与边界
+
+`#maybeRehydrateHistory(session, g, st, beforeSeq)`：每个 runtime state 只过一次（`st.rehydrated` 闸门），且仅在**图是空的**（`g.order.length === 0`）且会话已有历史（`beforeSeq > 0`）时动手。已有棋谱（正常重启从 `graph.json` 读回 / 冷图回收后重载）直接跳过。挂在两处入口：`session/event` 落账前（`beforeSeq = event.seq`）与 `agent/pre-step` 注入前（`beforeSeq = session.seq`，防「继续上一轮」时没经过 `session/event`）。
+
+## 二、从哪读、怎么读
+
+只读本地会话日志：`<home>/sessions/` 下按**会话目录名精确匹配**（两代命名 `<id>` 与老策略 `session-<id>`，不走 `findSessionLog` 的 `path.includes(id)` —— 那会遍历整棵树且前缀可能撞车），索引按 home 缓存 30s。`<home>` 从 `graphDir` 反推（与离线补折同一套规则）再退回 `DSH_HOME`。
+
+新增 `streamSessionEvents(logFile, onEvent)`（`src/rooms/zstd-log.mjs`）：逐帧 `zstdDecompressSync`、行缓冲切行、逐行 `JSON.parse`、逐条回调 —— 真机旧会话日志 38 MB，`readSessionEvents` 整份解压 + split + 全部 parse 驻留会是一次大 GC 尖峰。回调返回 `false` 立刻停（日志按 seq 追加，碰到当前事件就不再读后面）。文件头 `{type:"session",version,id…}` 没有 seq，跳过；坏行跳过。
+
+**只回放 `seq < beforeSeq`**：触发补账的当前事件由 `session/event` 正常落账（日志里可能已经写了它），seq 过滤保证不算两遍。
+
+## 三、回放期不 stat 文件
+
+每个 `step/end` 的 `worldHashOf` 会 stat 最多 200 个触碰文件（`worldHashMaxFiles` 默认 200）——旧会话两三千个 step/end ⇒ 几十万次 stat，同步卡死事件循环。回放期把 `st.worldHashOf` 临时换成 `hashSet(st.touched)`（确定性、零 IO），`finally` 立即换回真函数；回放后照旧走 stat 口径。补完有变化立即 `#flush(session, {full:true})` 落基线（不赌 1.2s debounce），并打一行：「接管旧会话，从本地会话日志回放 N 条事件（seq < X）编入棋谱：+a 节点 / +b 边（耗时）」。
+
+## 四、测试
+
+`test/session-rehydrate.test.mjs` 8 条（R1–R8）：完整历史回放（节点/边/原话/`manual` 带 `rpcId` 恢复/基线立即落盘/日志行）、只补一次不重放、已有棋谱跳过、无日志只落当前事件且不报错、`agent/pre-step` 路径也补、`session-<id>` 老目录命名、流式读取与整份读取结果一致且坏行跳过/回调 `false` 立即停、日志已含当前事件时只落一次。全量 **2614 passed / 25 skipped / 6 failed**（6 条均为 Linux 平台性既有失败）。
+
+### C711 · `file:*.tgz` 本地 tarball 规格不再被当成坏链接（doctor 唯一红字）
+
+`inspectSpec` 原来只认「解析到的必须是目录」：profile 依赖写 `file:C:/…/dsh-gokifu-compact-1.20.1.tgz` 时目标是普通文件 ⇒ 判成坏链接。现在 `inspectSpec` 增 `isFile` / `isTarball`（stat 是普通文件且 realPath 匹配 `\.(tgz|tar\.gz)$`），`ok = real !== null && (isDirectory || isTarball)`；`inspectProfileInstall` 增 `specIsTarball` 分支 —— 包名与一致性改看 `node_modules` 侧（pnpm 解包出的真目录）。`verify-install.mjs` 的详情写「本地 tarball 包」与解包路径。普通文件（非 `.tgz`）仍按「解析到的不是目录」判红（不放水，S10c-4 ④ 原断言不动）。新增 `ws-install.test.mjs` TGZ-1（20 passed）。
+
+### C710 · doctor 的 C94 也扫第三方 preset 子目录 `presets/*.patch.yml`
+
+C94 原来只读每个 bundle 包根的 `cordis.patch.yml`，漏了 `presets/` 子目录 —— `dsh-ops` 的 `ops-ptc` 就在 `presets/ops-ptc.patch.yml` 里，于是 doctor 不告警。现在对每个 bundle 收集包根 + `presets/` 下全部 `.patch.yml|.yml` 排序逐个读，`foreign` 标签去重为 `<bundle>:<presetId>`；warn 文案追加「要接管就配 foreignPresets，见 docs/配置总表.md」。`test/doctor-cli.test.mjs` 的 `makeHome` 支持 `entry.file`，C94 测试加 `dsh-ops@presets/ops-ptc.patch.yml` 夹具（47 passed）。
+
+### C709 · 第三方 preset 可选接管：`foreignPresets` 默认关，开了才写机器级 patch
+
+**截图里那个 `OPS (PTC)` 会话跑到 131 轮 / 3103 步 / 823M tok，两次撞 `CONTEXT_WINDOW_EXCEEDED`。查下去不是窗口太小，是那个模式根本没在折。**
+
+## 一、先定位：一次都没折过
+
+该会话的 `session.v4.jsonl.zstd` 首行写着 `"agentPreset":"ops-ptc"`；而这个会话在 `<DSH_HOME>/chess-context/sessions/` 下**没有目录** —— 棋谱一次都没落过，等于压缩引擎从未介入。再看 `dsh-ops/presets/ops-ptc.patch.yml:85-86`，它自己声明了 `- id: compaction-basic / name: '@deepseek-ai/dsh-compaction-basic'`。
+
+随包 patch 只覆盖四个官方 preset（标准 / PTC / 极简 / 创造）。第三方插件自带的 preset（`dsh-ops` 的 `ops-ptc`、`dsh-session-superagent` 的 `preset-hub` …）只要声明了自己的压缩后端，就整段绕开本插件 —— 而界面上「已接管 · 自动压缩开启」照样是绿的，因为那是按官方 preset 判的。
+
+## 二、为什么只能写机器级 patch
+
+bundle patch 按 `dsh.profile.bundles` 数组顺序应用，**后面的赢**。本插件排在 `dsh-ops` 之前，写进自己包里的 `cordis.patch.yml` 会被后应用的 `dsh-ops` 盖掉。宿主最后应用的一层是 `$DSH_HOME/cordis.patch.yml`（机器级），所以外来覆盖只能落在这里 —— 与「自动登记」同一层、同一段。
+
+## 三、为什么文本级改，不做 YAML round-trip
+
+preset 里有 `disabled: !!js process.platform === 'win32'` 这种表达式。任何 YAML 解析再 dump 的路径都会把它退化成普通字符串，等于悄悄改掉别人的行为。这里只做三件事：按缩进切出 preset 块、把 `- id: compaction-basic` 与紧邻的 `name: '@deepseek-ai/dsh-compaction-basic'` 换成引擎、整块去缩进提升为顶层行。**中间隔了别的东西就不猜**（`swapCompaction` 返回 null，整条跳过并记账）。
+
+## 四、幂等与「关掉必须清干净」
+
+`stripManagedSection` 靠 `MANAGED_MARKER` 整段重算，所以段头**恒为**它；`FOREIGN_MARKER` 只是段内子标记。第一版实现只在有外来行时写 `FOREIGN_MARKER`，结果只有外来行时没有段头 ⇒ 下一轮剥不掉旧段，段会一层层叠上去（F9 抓到的）。关掉 `foreignPresets` 后整段清掉 —— **关了还生效，比一开始没开更糟**（F10）。
+
+配置：`""`（默认，一个别人的 preset 都不碰）/ `all` / 逗号列表（可省略 `preset-` 前缀）。找不到的 id 点名报出来，不静默跳过。
+
+## 五、测试
+
+`test/foreign-presets.test.mjs` 13 条（F1–F13）：两种 preset 形态的抽取、块边界不吞兄弟行、只换两行且 `!!js` 逐字保留、已是引擎则幂等、错位不动手、选择器四种输入、真的扫 `presets/` 子目录并排除官方与本包、落层位置、关掉清理、两条路并存互不吞、配置写在用户层 patch 的端到端、以及 **scoped 包**（`node_modules/@scope/name`）。
+
+最后那条是被自己发现的：第一版只 `readdir` 了 `node_modules/` 一层，`@scope` 目录被当成一个包去读 —— 里面既没有 `cordis.patch.yml` 也没有 `presets/`，于是**静默跳过所有 scoped 第三方插件**。这类漏法在夹具里看不出来（夹具全是无 scope 的 `dsh-ops`），只有想到「第三方也可能 scoped」才会去补。
+
+### C707 · 一份包同时装 0.2 与 0.3：engines 改并集，注入清单照抄父类
+
+**上一版把 `engines.dsh` 从 `^0.2.0-rc.2` 抬到 `^0.3.0-rc.1`，等于把 0.2 用户关在门外。caret 不跨界：`^0.2.0-rc.2` 的上界是 `<0.3.0-0`，`0.3.0-rc.1` 落在窗口外。**
+
+## 一、并集，不是一个点
+
+`engines.dsh` 与 4 条 `@deepseek-ai/dsh-*` peer 改为 `>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`，`schemastery` 为 `^3.18.4 || ^3.20.0`。
+
+**为什么是三段**：标准 semver 有一条 prerelease 规则 —— 预发布版本只有在某个比较子的 **core 与它完全相同**时才被接纳。两段版的比较子 core 是 `0.2.0` / `0.3.0`，于是 `0.2.2-rc.2` 在**默认语义**下判 `false`。宿主安装闸用的是 `includePrerelease: true`，所以照样装得上，但任何按默认语义读 `engines` 的工具都会判「不支持当前宿主」。第二段把 core 落在 `0.2.2`，专门盖住这条现在还活着的 rc 线。这个洞是维护者拿三个探针实测出来的，我原来的自检没抓住 —— 因为**我的 `satisfies` 也只实现了 `includePrerelease` 语义**。现在校验器两种语义都实现，并在「loose 过、strict 不过」时单独报一条 warn。
+
+## 二、让「一份包两代可用」成立的是注入面
+
+| 宿主 | `BasicCompactionEngine.inject` |
+|---|---|
+| `0.2.2-rc.2` | `["llm","tokenMeter","sessions"]` |
+| `0.3.0-rc.1` | `[…前三项, "sessionProjections"]` |
+
+差异在父类里，所以子类 `static inject = [...BasicCompactionEngine.inject]` 即可 —— 这个值**运行时从实际装的父类读**，在 0.2 上只声明三项，不会多要一个不存在的服务。不必判断版本、不必双引擎类；把 default export 改成容器对象也不走（测试里几十处 `new Engine(...)` 会全崩）。
+
+## 三、安装自检也要跟上
+
+`test/verify-install.mjs` 的 `satisfies` / `rangeLowerBound` 原来只认 `^a.b.c` 与精确版，遇到并集报「不是本判定支持的范围写法」—— 也就是**它会把正确的声明判成坏的**，改完 `package.json` 后 `npm run verify` 立刻红。现在认 `>=` / `>` / `<=` / `<` 与 `||`，caret 语义（含 0.x 抬起规则与 `-0` 上界）原样保留，并集下界取各段最小值 —— 这样 `engines.dsh` 的下界 `0.2.0-rc.2` 落在每条 peer 的并集内，「两处闸门口径一致」才判得对。项目零依赖不引 `semver`，这份自己写的子集由 H1b 的 7 条断言守边界。判据只留一份：`host-baseline` 直接 import 它，不再各留一套。
+
+## 四、验证
+
+```
+同一份 tgz：
+  0.2.2-rc.2   安装通过（改前是拒装）、build.json / ui-route.json 都写出、日志零 inject
+  0.3.0-rc.1   同上
+node test/run.mjs   → 2592 passed / 25 skipped / 6 failed（6 条均为 Linux 平台性用例，与改前逐条相同）
+```
+
+代价写在 PR #74 里，三条：声明面大于实测面（只实测两个点）；注入面从此跟随父类漂（若某代把**可选**服务也列进 `inject`，照抄会把可选变必需）；依赖父类确实声明该静态字段。
+
+### C708 · 补折按钮在真机上恒失败：`subagents` 没有 `list()`，派发 spec 也不是嵌套的
+
+**截图里的红字「失败：宿主没有可用的子代理后端」，根因不在宿主装配（`dsh-base/cordis.patch.yml` 里 `spawn` / `fork` 都注册着），在这个按钮读接口的方式 —— 它按想象写了两处宿主 API，而测试用的假对象把两处都盖住了。**
+
+## 一、后端枚举：`list()` 两代都不存在
+
+`src/engine.mjs` 原来写 `runtime.list?.() ?? []`。而 `0.2.2-rc.2` 与 `0.3.0-rc.1` 的 `SubagentService` **都没有 `list()`**（方法表里只有 `registerProvider` / `getProvider` / `expectProvider` / `startActivation` / `capacityOf` / `rootOf` …）。真正的注册表是类字段 `providers`（`Map<string, provider>`），实例上可读。
+
+于是 `backends` 恒为空数组、`backend` 恒为 null，**任何宿主上点按钮都报同一句话**；测试里的假对象恰好带着 `list: () => ["spawn"]`。
+
+新增 `listSubagentBackends(runtime)`（`src/rooms/backfill-route.mjs`），三条路按公开程度降序：`list()`（将来宿主补上就用）→ `providers` 的 keys（两代真实形状）→ `getProvider(name)` 逐个探已知名（连字段改名也撑得住）。全空才返回 `[]`，由调用方报错，**不许在枚举层编一个后端出来**。错误文案也分开：服务不在 vs 服务在但注册表空，后者带探测到的个数与名字。
+
+## 二、派发 spec：宿主从顶层取，没有 `request` 这一层
+
+原来把 `parent` / `prompt` / `agentOptions` / `outputSchema` 包在 `spec.request` 里。而两代的 `startActivation(spec)` 都从**顶层**取 —— `manager.startExternal` 第一行就是 `const { delivery, name, parent } = spec`，接着 `agents.get(spec.parent.id)` 必须对得上同一个活对象。`spec.parent` 恒为 undefined，那里直接抛。
+
+改成扁平 spec。`outputSchema` 在顶层这一条尤其关键：宿主用它校验子代理回传的 `structured`，放错层等于摘要永远拿不回来。
+
+## 三、测试不再按想象造假宿主
+
+`test/backfill-button.test.mjs` 的 `runtimeFixture` 改成真实形状：`providers` 是 Map、**没有 `list()`**；`startActivation` 像宿主一样校验 `provider` / `parent` / `prompt` / `outputSchema` 都在顶层，且出现 `spec.request` 直接抛。原 11 条断言里的 `calls[0].request.xxx` 一并改成 `calls[0].xxx`。
+
+新增两条：⑫ 枚举三条路逐条验证（含 `list()` 抛错要降级而不是归零、返回对象数组不许当名字用）；⑬ 扁平形状逐字段钉住。
+
+## 四、验证
+
+```
+隔离 DSH_HOME + 真宿主，POST /gokifu/api {"action":"backfill-subagent"}：
+  0.2.2-rc.2   → 没有可作为补折父级的活跃 agent
+  0.3.0-rc.1   → 同上
+  改前两代都停在「宿主没有可用的子代理后端」—— 错误前移即证明枚举这一关已通。
+node test/run.mjs backfill-button   → 13 passed / 0 failed
+node test/run.mjs                   → 2592 passed / 25 skipped / 6 failed
+```
+
+**未验证**：真正派出去并拿回摘要（要 API key 与真实会话）。这条链路的第三道 —— 模型调用与 `structured` 回传 —— 还没有真机证据，只有假宿主上的形状断言。
 
 ## 1.20.1（2026-12-01，稳定版）
 

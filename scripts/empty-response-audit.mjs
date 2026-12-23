@@ -67,7 +67,7 @@ latestFolds.sort((a, b) => Number(b.mark.at) - Number(a.mark.at));
 
 console.log("== empty-response 只读取证（不发模型请求）==");
 console.log(`DSH_HOME ${home}`);
-console.log(`默认模型 ${JSON.stringify(readDefaultModel(home))}`);
+console.log(`默认模型 ${JSON.stringify(readDefaultModel(home, process.env.DSH_PROFILE))}`);
 console.log(`empty-response 事故 ${incidents.length} 个；本次展开 ${Math.min(limit, incidents.length)} 个`);
 
 for (const { id, graph } of incidents.slice(0, limit)) {

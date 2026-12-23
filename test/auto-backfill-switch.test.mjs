@@ -18,8 +18,10 @@ async function withHome(prefix, fn) {
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const previousHome = process.env.DSH_HOME;
   const previousHeal = process.env.DSH_GOKIFU_NO_HEAL;
+  const previousProfile = process.env.DSH_PROFILE;
   process.env.DSH_HOME = home;
   process.env.DSH_GOKIFU_NO_HEAL = "1";
+  process.env.DSH_PROFILE = "desktop";
   try {
     return await fn(home);
   } finally {
@@ -27,6 +29,8 @@ async function withHome(prefix, fn) {
     else process.env.DSH_HOME = previousHome;
     if (previousHeal === undefined) delete process.env.DSH_GOKIFU_NO_HEAL;
     else process.env.DSH_GOKIFU_NO_HEAL = previousHeal;
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 }
@@ -46,7 +50,7 @@ function stopAutoBackfill(engine) {
 function writeArchiveDebt(home, id) {
   const logDir = nodePath.join(home, "sessions", "--ws--", `session-${id}`);
   nodeFs.mkdirSync(logDir, { recursive: true });
-  const events = [];
+  const events = [{ type: "session", version: 4, id: `session-${id}` }];
   for (let seq = 1; seq <= 80; seq += 1) {
     events.push({
       seq,

@@ -21,6 +21,9 @@ import { FACT_KINDS, SUBJECTS, guardModelOutput } from "./fact-guard.mjs";
 //   在线（keeper）与离线（本文件的 collectFoldValueFacts）**只有一份**。
 import { extractValueFacts, resultKindForValueFacts } from "./tool-value-facts.mjs";
 import { classify } from "./verify.mjs";
+import { resolveProfileName } from "./profile-io.mjs";
+import { createBlockScalarTracker } from "./yaml-block-scalar.mjs";
+import { parseScalar as parseYamlScalar } from "./preset-format.mjs";
 
 /** CJK 判定（与 ledger 的字符分类同口径）。 */
 const CJK_RE = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -54,6 +57,18 @@ export const STOPPED_REASONS = Object.freeze({
   "no-range": "没有可折区间",
   "no-model": "拿不到模型",
   "inactive-context": "后台定时器拿不到宿主服务（等活跃回合）",
+  "wrong-log": "按会话目录名找到的日志头身份不匹配（拒绝写错图）",
+  "incomplete-log": "日志读取失败或含坏帧/坏行，完整性无法确认（保留欠账下次重试）",
+  "session-active": "补折等待模型期间会话恢复活跃（放弃旧结果并保留欠账）",
+  "graph-changed": "补折等待模型期间常驻图身份已替换（放弃旧结果并保留欠账）",
+  "persist-error": "补折结果未能提交到磁盘（保留欠账下次重试）",
+  "delta-unreadable": "持久化 delta 暂不可读（先恢复到基线合并，不拿不完整图继续写盘）",
+  "incomplete-graph": "图仍标记历史不完整（等待完整历史补回，禁止用截断图提交折痕）",
+  "history-pending": "图仍有待补历史（等待补回完整历史，禁止用待补图提交折痕）",
+  "live-log": "日志刚更新仍在写入（活日志跳过，等下一轮）",
+  "unsupported-zstd": "当前 Node 不支持 zstd 解压（无法读取会话日志）",
+  "active-generation-changed": "等待模型期间会话恢复并完成折叠（活动代次已变，拒绝旧结果）",
+  "range-covered": "等待模型期间目标区间已被在线折叠覆盖（拒绝重复折痕）",
   // 离线编排（本文件）
   "empty-response": "模型交了空回答（不许写半截账）",
   empty: "区间为空 / 一条消息都没装下（零欠账时的正常结局）",
@@ -236,40 +251,195 @@ export function plainText(content, { reasoning = "keep", hostRole = "keep" } = {
  * @param {string} home DSH_HOME
  * @returns {{provider:string|null, model:string|null, source:string}}
  */
-export function readDefaultModel(home) {
-  const profilesDir = path.join(String(home ?? ""), "profiles");
-  let entries = [];
+export function readDefaultModel(home, profile = "") {
+  // 与 src/ui.mjs 的实例 profile 回落规则保持一致：合法 DSH_PROFILE 优先，否则回落 desktop。
+  const profileName = resolveProfileName(profile);
+  const file = path.join(String(home ?? ""), "profiles", profileName, "cordis.patch.yml");
+  if (!fs.existsSync(file)) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
+  let lines;
   try {
-    entries = fs
-      .readdirSync(profilesDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name);
+    lines = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
   } catch {
-    return { provider: null, model: null, source: "no-profiles" };
+    return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
   }
-  for (const name of entries) {
-    const file = path.join(profilesDir, name, "cordis.patch.yml");
-    if (!fs.existsSync(file)) continue;
-    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
-    let inBlock = false;
-    let provider = null;
-    let model = null;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (/^-\s*id:\s*agent-default-model/.test(trimmed)) {
-        inBlock = true;
+  let provider = null;
+  let model = null;
+  const parseScalar = (raw) => {
+    const value = parseYamlScalar(String(raw ?? "").replace(/[ \t]*#.*$/, "").trim());
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  };
+  const scalars = createBlockScalarTracker();
+  const kinds = lines.map((line) => scalars.skipLineKind(line));
+  const significant = (i) => !kinds[i]?.blockScalar && lines[i].trim() !== "" && !lines[i].trim().startsWith("#");
+  const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
+  // 找顶层根序列的 '-' 列：只在该列识别条目，绝不把嵌套 config/metadata 里同名结构当根项。
+  let rootIndent = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!significant(i)) continue;
+    const t = lines[i].trim();
+    if (/^(?:---|\.\.\.)(?:\s+#.*)?$/.test(t)) continue;
+    if (t === "-" || /^-\s+/.test(t)) rootIndent = leadOf(lines[i]);
+    break;
+  }
+  /** 解析一行里的直接映射键（带引号键也解码），返回 key/rest。 */
+  const mappingEntry = (content) => {
+    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:(.*)$/.exec(content);
+    if (m === null) return null;
+    let key;
+    if (m[1] !== undefined) key = m[1];
+    else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+    else {
+      try { key = JSON.parse(`"${m[3]}"`); } catch { key = m[3]; }
+    }
+    return { key, rest: m[4] };
+  };
+  /** 解析 `{ provider: x, model: y }` 行内 flow 映射（键顺序任意，支持带引号值）。 */
+  const parseFlowConfig = (raw) => {
+    let text = String(raw ?? "").trim();
+    if (!text.startsWith("{")) return null;
+    // 找到与开头 { 匹配的 }（跳过引号里的花括号），其后只允许 YAML 行内注释。
+    let scanQuote = null;
+    let scanDepth = 0;
+    let closeAt = -1;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (scanQuote !== null) {
+        if (scanQuote === '"' && ch === "\\") { i += 1; continue; }
+        if (scanQuote === "'" && ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+        if (ch === scanQuote) scanQuote = null;
         continue;
       }
-      if (inBlock && /^-\s*id:/.test(trimmed)) break;
-      if (!inBlock) continue;
-      const pm = /^\s*provider:\s*(.+)$/.exec(line);
-      if (pm !== null) provider = pm[1].trim().replace(/^["']|["']$/g, "");
-      const mm = /^\s*model:\s*(.+)$/.exec(line);
-      if (mm !== null) model = mm[1].trim().replace(/^["']|["']$/g, "");
+      if (ch === '"' || ch === "'") { scanQuote = ch; continue; }
+      if (ch === "{") scanDepth += 1;
+      else if (ch === "}") {
+        scanDepth -= 1;
+        if (scanDepth === 0) { closeAt = i; break; }
+      }
     }
-    if (model !== null) return { provider, model, source: `profiles/${name}/cordis.patch.yml` };
+    if (closeAt < 0) return null;
+    const trailing = text.slice(closeAt + 1);
+    if (!/^[ \t]*(?:#.*)?$/.test(trailing)) return null;
+    text = text.slice(0, closeAt + 1);
+    const body = text.slice(1, -1);
+    const out = new Map();
+    let quote = null;
+    let depth = 0;
+    let part = "";
+    const parts = [];
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i];
+      if (quote !== null) {
+        part += ch;
+        if (quote === '"' && ch === "\\") { part += body[i + 1] ?? ""; i += 1; continue; }
+        if (quote === "'" && ch === "'" && body[i + 1] === "'") { part += body[i + 1]; i += 1; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; part += ch; continue; }
+      if (ch === "[" || ch === "{") { depth += 1; part += ch; continue; }
+      if (ch === "]" || ch === "}") { depth -= 1; part += ch; continue; }
+      if (ch === "," && depth === 0) { parts.push(part); part = ""; continue; }
+      part += ch;
+    }
+    if (part.trim() !== "") parts.push(part);
+    for (const item of parts) {
+      const entry = mappingEntry(item.trim());
+      if (entry === null) continue;
+      out.set(entry.key, entry.rest.trim());
+    }
+    return out;
+  };
+  const rootItems = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!significant(i)) continue;
+    if (leadOf(lines[i]) !== rootIndent) continue;
+    if (!/^-(?:\s|$)/.test(lines[i].slice(rootIndent))) continue;
+    let end = i + 1;
+    for (; end < lines.length; end += 1) {
+      if (!significant(end)) continue;
+      if (leadOf(lines[end]) !== rootIndent) continue;
+      if (/^-(?:\s|$)/.test(lines[end].slice(rootIndent))) break;
+    }
+    rootItems.push({ start: i, end });
+    i = end - 1;
   }
-  return { provider: null, model: null, source: "agent-default-model-not-found" };
+  for (const item of rootItems) {
+    const firstRaw = lines[item.start];
+    const prefix = /^-[ \t]*/.exec(firstRaw.slice(rootIndent))?.[0] ?? "-";
+    let keyIndent = rootIndent + prefix.length;
+    const direct = [];
+    const firstContent = firstRaw.slice(keyIndent);
+    if (firstContent.trim() !== "" && !firstContent.trim().startsWith("#")) direct.push({ lineIndex: item.start, content: firstContent });
+    else {
+      for (let k = item.start + 1; k < item.end; k += 1) {
+        if (!significant(k)) continue;
+        keyIndent = leadOf(lines[k]);
+        break;
+      }
+    }
+    for (let k = item.start + 1; k < item.end; k += 1) {
+      if (!significant(k)) continue;
+      if (leadOf(lines[k]) !== keyIndent) continue;
+      direct.push({ lineIndex: k, content: lines[k].slice(keyIndent) });
+    }
+    // id 可以位于任意字段顺序；只有直接映射层 id===agent-default-model 的条目才是目标。
+    let isTarget = false;
+    let configEntry = null;
+    let inlineConfig = null;
+    let itemProvider = null;
+    let itemModel = null;
+    for (const field of direct) {
+      const entry = mappingEntry(field.content);
+      if (entry === null) continue;
+      if (entry.key === "id") {
+        const id = parseScalar(entry.rest);
+        if (id === "agent-default-model") isTarget = true;
+      } else if (entry.key === "config") {
+        configEntry = { ...field, rest: entry.rest };
+      } else if (entry.key === "provider" || entry.key === "model") {
+        const rest = entry.rest.trim();
+        if (rest.startsWith("{")) inlineConfig = parseFlowConfig(rest);
+        // 旧布局：条目级直接字段（与 config 同级）
+        const val = parseScalar(entry.rest);
+        if (val !== null) { if (entry.key === "provider") itemProvider = val; else itemModel = val; }
+      }
+    }
+    if (!isTarget) continue;
+    provider = itemProvider;
+    model = itemModel;
+    const applyConfigPairs = (pairs) => {
+      if (pairs === null) return;
+      if (pairs.has("provider")) { const v = parseScalar(pairs.get("provider")); if (v !== null) provider = v; }
+      if (pairs.has("model")) { const v = parseScalar(pairs.get("model")); if (v !== null) model = v; }
+    };
+    if (configEntry !== null) {
+      const restRaw = configEntry.rest.trim();
+      if (restRaw.startsWith("{")) {
+        applyConfigPairs(parseFlowConfig(restRaw));
+      } else {
+        // 块映射：只认 config 的直接子字段，顺序任意；更深嵌套不覆盖默认模型。
+        let fieldIndent = null;
+        for (let k = configEntry.lineIndex + 1; k < item.end; k += 1) {
+          if (!significant(k)) continue;
+          const lead = leadOf(lines[k]);
+          if (lead <= keyIndent) break;
+          if (fieldIndent === null) fieldIndent = lead;
+          if (lead !== fieldIndent) continue;
+          const sub = mappingEntry(lines[k].slice(lead));
+          if (sub === null) continue;
+          const val = parseScalar(sub.rest);
+          if (val === null) continue;
+          if (sub.key === "provider") provider = val;
+          else if (sub.key === "model") model = val;
+        }
+      }
+    } else if (inlineConfig !== null) {
+      applyConfigPairs(inlineConfig);
+    }
+    break;
+  }
+  if (model === null) return { provider: null, model: null, source: `profiles/${profileName}/cordis.patch.yml` };
+  return { provider, model, source: `profiles/${profileName}/cordis.patch.yml` };
 }
 
 /**
@@ -317,7 +487,7 @@ export function toolDigestLine(data, maxArgChars = 80) {
   return `→ ${name}(${body})`;
 }
 
-export function collectMessages(events, { maxChars = 60_000, fromSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
+export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
   // ★ C538：**把棋谱里的节点 id 一起喂进去**。以前消息不带 id，模型只能写 `n?`，
   //   而"引用要能回溯"正是这本棋谱的意义（真机 3a3fb03c：11 条状态节点全是 `n?`）。
   // ★ C538：**最近的节点**也算（消息大多落在两个节点之间）。只给"精确匹配"的加前缀时，
@@ -350,6 +520,8 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, too
     if (e.type !== "user/message" && e.type !== "assistant/message") continue;
     // ★ C493：分段离线时**从头往后**取（`fromSeq` 之后），与"尾巴优先"是两种取法
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
+    if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     // ★ C639：**摘要输入只取「发生了什么」** —— reasoning 块（模型自己的草稿纸）占折叠区间字符的 63.8%，
     //   剔掉后同样预算能多装 45.9% 的真实事件（覆盖率 55.2% → 75.2%）。
     //   但**不整块丢**：只留结论句（`REASONING_CONCLUSION_RE`），因为"这条死路别再试"这类话常常只在思考里说。
@@ -367,6 +539,8 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, too
   for (const e of Array.isArray(events) ? events : []) {
     if (e === null || typeof e !== "object" || e.type !== "tool/call") continue;
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
+    if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
+    if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
     const line = toolDigestLine(e.data);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
@@ -1361,12 +1535,30 @@ export async function runOfflineFold({
       }
       return map;
     })();
-    const { messages, chars, dropped, inputCutMessages, inputTruncated } = collectMessages(events, {
+    let { messages, chars, dropped, inputCutMessages, inputTruncated } = collectMessages(events, {
       maxChars,
       fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+      lowerSeq: chunkStart,
+      toSeq: rangeEnd,
       idBySeq,
     });
-    if (messages.length === 0) break;
+    if (messages.length === 0) {
+      // 旧账本的退化前缀缺口（欠账区间里一条可折消息都没有，例如 [1,8] 全是非消息事件）：
+      // 区间内无输入时保留旧的向前读取能力，让离线补折能记下真实跨度并清掉虚构缺口；
+      // 只要区间内有消息，就严格只用区间内消息，避免区间外消息挤占字符预算。
+      const fallback = collectMessages(events, {
+        maxChars,
+        fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
+        lowerSeq: chunkStart,
+        idBySeq,
+      });
+      if (fallback.messages.length === 0) break;
+      messages = fallback.messages;
+      chars = fallback.chars;
+      dropped = fallback.dropped;
+      inputCutMessages = fallback.inputCutMessages;
+      inputTruncated = fallback.inputTruncated;
+    }
     const seqs = messages.map((m) => m.seq);
     const cov = coverageOf({ rangeStart: chunkStart, rangeEnd, seqs });
     const start = limit > 1 ? chunkStart : cov.start;
@@ -1593,12 +1785,24 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   const headSeqs = coveredStart === null ? [] : foldableSeqs.filter((s) => s < coveredStart);
   const uncoveredHead = headSeqs.length;
   const tailSeqs = coveredEnd === null ? foldableSeqs : foldableSeqs.filter((s) => s > coveredEnd);
+  // 日志内尚未处理的可折消息与日志根本没覆盖到的尾部要区分：
+  // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
+  // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
+  let logMaxSeq = -Infinity;
+  for (const event of Array.isArray(events) ? events : []) {
+    const n = Number(event?.seq);
+    if (Number.isFinite(n) && n > logMaxSeq) logMaxSeq = n;
+  }
+  const logHasSeq = Number.isFinite(logMaxSeq);
+  const missingLogTail = Number.isFinite(coveredEnd) && coveredEnd < rangeEnd
+    && (!logHasSeq || logMaxSeq < rangeEnd);
+  const logEndedBeforeRangeEnd = missingLogTail;
   const uncoveredTail = tailSeqs.length;
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
-  const headTo = headSeqs.length > 0 ? Math.max(...headSeqs) : undefined;
-  const headFrom = headSeqs.length > 0 ? Math.min(...headSeqs) : undefined;
+  const headTo = headSeqs.length > 0 ? headSeqs.reduce((a, b) => (b > a ? b : a)) : undefined;
+  const headFrom = headSeqs.length > 0 ? headSeqs.reduce((a, b) => (b < a ? b : a)) : undefined;
   // `coveredEvents` = 这次**真折到的可折条数**（在 `[coveredStart, coveredEnd]` 里，不是欠账区间里）。
   //   ★ 修正（Lead 实测）：先前写成 `foldableSeqs.length - head - tail`，
   //   而 `foldableSeqs` 已被 `[rangeStart, rangeEnd]` 过滤。T37 的欠账区间是 [1,8]（**0 条可折**），
@@ -1609,9 +1813,11 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
     return Number.isFinite(s) && s >= coveredStart && s <= coveredEnd;
   });
   const coveredEvents = coveredSeqs.length;
-  const uncoveredTailStart = tailSeqs.length > 0 ? Math.min(...tailSeqs) : undefined;
-  const uncoveredTailEnd = tailSeqs.length > 0 ? Math.max(...tailSeqs) : undefined;
-  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
+  const uncoveredTailStart = tailSeqs.length > 0
+    ? tailSeqs.reduce((a, b) => (b < a ? b : a))
+    : logEndedBeforeRangeEnd ? Math.max(rangeStart, coveredEnd + 1) : undefined;
+  const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
+  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd, unverifiedTail: logEndedBeforeRangeEnd };
 }
 
 /**
@@ -1964,7 +2170,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const coveredCount = Math.max(0, Number(result?.coveredEnd ?? 0) - Number(result?.coveredStart ?? 0) + 1);
   const coveredFoldable = Number.isFinite(Number(result?.coveredEvents)) ? Number(result.coveredEvents) : coveredCount;
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
-  const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
+  const unverifiedTail = result?.unverifiedTail === true;
+  const partial = uncoveredHead > 0 || uncoveredTail > 0 || unverifiedTail || remainingGap > 0;
   const base = { ...(graphRef.closeout ?? {}) };
   delete base.foldNote;
   delete base.foldError;
@@ -1975,6 +2182,19 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   delete base.partial;
   delete base.offlineUncoveredHead;
   delete base.offlineUncoveredTail;
+  // 旧未核实尾部若不在本次实际覆盖区间内且本轮没有生成替代记录，必须继续保留并维持 partial。
+  const oldTailInfo = graphRef.closeout?.offlineUncoveredTail;
+  const oldTailFrom = Number(oldTailInfo?.from ?? oldTailInfo?.start);
+  const oldTailEnd = Number(oldTailInfo?.end ?? oldTailInfo?.to);
+  const oldTailValid = Number.isFinite(oldTailFrom) && Number.isFinite(oldTailEnd) && oldTailEnd >= oldTailFrom && oldTailFrom > 0;
+  const covStartN = Number(result?.coveredStart);
+  const covEndN = Number(result?.coveredEnd);
+  const oldTailCovered = oldTailValid && Number.isFinite(covStartN) && Number.isFinite(covEndN) && covStartN <= oldTailFrom && covEndN >= oldTailEnd;
+  const willWriteNewTail = uncoveredTail > 0 || unverifiedTail;
+  const retainedOldTail = oldTailValid && !oldTailCovered && !willWriteNewTail
+    ? { ...oldTailInfo, partial: true }
+    : null;
+  const effectivePartial = partial || retainedOldTail !== null;
   graphRef.closeout = {
     ...base,
     at: now,
@@ -1983,7 +2203,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     folded: chunks.length,
     foldOffline: true,
     offlineCovered: { start: result.coveredStart ?? last.start, end: result.coveredEnd ?? last.end },
-    ...(partial ? { partial: true } : {}),
+    ...(effectivePartial ? { partial: true } : {}),
     // ★ C522：**缺口要带游标，而且要往前走**。只记 events 的话，下次还是从同一个起点开始，
     //   每次都在补同一段（真机 8cc34e32 就这样原地打转）。
     ...(() => {
@@ -2003,7 +2223,18 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
     })(),
-    ...(uncoveredTail > 0 ? { offlineUncoveredTail: { events: uncoveredTail } } : {}),
+    ...(uncoveredTail > 0 || unverifiedTail
+      ? {
+          offlineUncoveredTail: {
+            ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
+            ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
+            events: uncoveredTail,
+            ...(unverifiedTail ? { unverified: true } : {}),
+          },
+        }
+      : retainedOldTail !== null
+        ? { offlineUncoveredTail: retainedOldTail }
+        : {}),
   };
-  return { marksAdded: chunks.length, partial };
+  return { marksAdded: chunks.length, partial: effectivePartial };
 }

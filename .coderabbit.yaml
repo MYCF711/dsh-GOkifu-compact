@@ -1,0 +1,30 @@
+# CodeRabbit configuration for the review fork of dsh-GOkifu-compact.
+# The synthetic base branch is `upstream-main` (upstream MYCF711 main), so
+# auto-review has to opt into it explicitly; the default branch of this fork
+# is an unrelated old line.
+language: zh-CN
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  changed_files_summary: true
+  sequence_diagrams: false
+  collapse_walkthrough: true
+  review_status: true
+  poem: false
+  in_progress_fortune: false
+  estimate_code_review_effort: false
+  suggested_labels: false
+  auto_apply_labels: false
+  suggested_reviewers: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - "^upstream-main$"
+  path_filters:
+    - "!node_modules/**"
+    - "!test/.harness/**"
+    - "!evidence/**"
+    - "!docs/**"

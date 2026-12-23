@@ -17,7 +17,10 @@
  */
 
 import nodeFs from "node:fs";
+import nodeOs from "node:os";
 import nodePath from "node:path";
+import { spawnSync } from "node:child_process";
+import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
@@ -407,11 +410,81 @@ tests["C694 保存结果显示必须区分「已暂存未生效」与「已生�
   const src = nodeFs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
   // 必须按宿主返回的 applied 分流，而不是一律宣称「重启后生效」
   t.includes(src, "saved.applied === false", "必须用宿主返回的 applied 判断是否真正生效");
-  t.includes(src, "先运行 node scripts/apply-pending-preset.mjs --write", "暂存态必须告诉用户跑哪个命令才会生效");
+  t.includes(src, "applyPendingCommands", "暂存态必须经统一命令构造函数告诉用户怎么应用");
+  t.includes(src, "Linux / macOS（bash/zsh）", "暂存态命令必须区分 POSIX shell");
+  t.includes(src, "Windows PowerShell", "暂存态命令必须单独给出 PowerShell 命令");
+  t.includes(src, "Windows CMD", "暂存态命令必须单独给出 CMD 命令，避免跨平台粘贴失败");
   t.eq(/重启 DSH 后生效/.test(src), false, "不许再出现无条件的「重启 DSH 后生效」——那是假话（光重启不应用）");
 };
 
 tests["C694 应用脚本必须真实存在（文案指向的路径不许是幽灵）"] = async (t) => {
   const nodeFs = (await import("node:fs")).default;
   t.eq(nodeFs.existsSync(new URL("../scripts/apply-pending-preset.mjs", import.meta.url)), true, "文案里点名的脚本必须存在");
+};
+
+/* ───── C719：非默认 profile 的暂存应用命令必须带 --profile，脚本按该 profile 应用 ───── */
+
+tests["C719 非默认 profile：面板提示带 --profile，apply-pending-preset 按指定 profile 应用且缺省仍为 desktop"] = (t) => {
+  const clientSrc = nodeFs.readFileSync(CLIENT, "utf8");
+  t.includes(clientSrc, "applyPendingCommands(saved.profile ?? state?.profile ?? state?.health?.profile ?? \"desktop\", saved.home, state?.platform)", "提示命令必须带本次保存的 profile/home 并按宿主平台分 shell 生成");
+  const sep = String.fromCharCode(92); // 源码不写反斜杠路径字面量，避免隐私路径扫描误报
+  const winHome = `C:${sep}Users${sep}A B${sep}.dsh`;
+  const cmds = T.applyPendingCommands("web", winHome);
+  t.includes(cmds.posix, "--profile web", "POSIX 使用非默认 profile web");
+  t.includes(cmds.posix, "profiles", "POSIX 命令直接执行已安装 CLI");
+  t.includes(cmds.posix, `--home '${winHome}'`, "POSIX 下带空格 home 作为单个参数");
+  t.includes(cmds.windows, "--profile web", "Windows CMD 也指向非默认 profile web");
+  t.includes(cmds.windows, `--home "${winHome}"`, "CMD 双引号保持带空格 home 为单个参数");
+  t.includes(cmds.powershell, "--profile web", "Windows PowerShell 也指向非默认 profile web");
+  t.includes(cmds.powershell, `--home '${winHome}'`, "PowerShell 带空格 home 作为单个参数");
+  t.eq(cmds.posix.includes("--profile desktop"), false, "非默认 profile 不得误用 desktop");
+  t.eq(cmds.windows.includes("--profile desktop"), false, "CMD 不得误用 desktop");
+  t.eq(cmds.powershell.includes("--profile desktop"), false, "PowerShell 不得误用 desktop");
+  const dollarHome = `C:${sep}Users${sep}$work${sep}.dsh`;
+  const dollarCmds = T.applyPendingCommands("desktop", dollarHome);
+  t.includes(dollarCmds.powershell, `--home '${dollarHome}'`, "PowerShell 使用单引号字面量，避免 $work 被展开");
+  t.includes(dollarCmds.windows, `--home "${dollarHome}"`, "CMD 继续使用双引号参数");
+  const apostropheCmds = T.applyPendingCommands("desktop", `it's home`);
+  t.includes(apostropheCmds.powershell, `--home 'it''s home'`, "PowerShell 内单引号翻倍转义");
+  const script = nodePath.join(ROOT, "scripts", "apply-pending-preset.mjs");
+  const scriptSrc = nodeFs.readFileSync(script, "utf8");
+  t.includes(scriptSrc, 'flagValue("profile")', "脚本必须解析 --profile");
+  t.includes(scriptSrc, "findPresetFilesDetailed(home, profile)", "脚本必须按指定 profile 完整扫描预设");
+
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-apply-profile-"));
+  try {
+    const webPendingText = "# web pending 逐字保留\n- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n    profileMarker: web\n";
+    const desktopPendingText = "- id: gokifu-compact\n  name: dsh-gokifu-compact/engine\n  config:\n    auto: true\n    profileMarker: desktop\n";
+    const seedProfile = (profile, pendingText) => {
+      const profileDir = nodePath.join(root, "profiles", profile);
+      const bundleDir = nodePath.join(profileDir, "node_modules", "dsh-fixture-bundle");
+      nodeFs.mkdirSync(bundleDir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(profileDir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: ["dsh-fixture-bundle"] } } }), "utf8");
+      nodeFs.writeFileSync(nodePath.join(bundleDir, "package.json"), JSON.stringify({ name: "dsh-fixture-bundle", dsh: { bundle: { patch: "./cordis.patch.yml" } } }), "utf8");
+      const live = nodePath.join(bundleDir, "cordis.patch.yml");
+      const liveText = "- id: live-placeholder\n";
+      nodeFs.writeFileSync(live, liveText, "utf8");
+      nodeFs.writeFileSync(`${live}.pending`, pendingText, "utf8");
+      const sha = (value) => nodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+      nodeFs.writeFileSync(`${live}.pending.meta.json`, JSON.stringify({ version: 1, liveSha256: sha(liveText), pendingSha256: sha(pendingText) }), "utf8");
+      return live;
+    };
+    const webLive = seedProfile("web", webPendingText);
+    const desktopLive = seedProfile("desktop", desktopPendingText);
+
+    const webRun = spawnSync(process.execPath, [script, "--write", "--home", root, "--profile", "web"], { encoding: "utf8" });
+    t.eq(webRun.status, 0, webRun.stderr || webRun.stdout);
+    t.eq(nodeFs.readFileSync(webLive, "utf8"), webPendingText, "web 实时文件必须与对应 pendingText 逐字一致");
+    t.eq(nodeFs.existsSync(`${webLive}.pending`), false, "web pending 已清理");
+    t.eq(nodeFs.readFileSync(desktopLive, "utf8"), "- id: live-placeholder\n", "未指定 profile 时不得动 desktop");
+    t.eq(nodeFs.existsSync(`${desktopLive}.pending`), true, "desktop pending 保持待应用");
+
+    const defaultRun = spawnSync(process.execPath, [script, "--write", "--home", root], { encoding: "utf8" });
+    t.eq(defaultRun.status, 0, defaultRun.stderr || defaultRun.stdout);
+    t.eq(nodeFs.readFileSync(desktopLive, "utf8"), desktopPendingText, "desktop 实时文件必须与对应 pendingText 逐字一致");
+    t.eq(nodeFs.existsSync(`${desktopLive}.pending`), false, "desktop pending 已清理");
+    t.eq(nodeFs.readFileSync(webLive, "utf8"), webPendingText, "第二次应用不得改动 web 已应用的实时文件");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
 };

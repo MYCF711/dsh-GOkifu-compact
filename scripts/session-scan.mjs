@@ -15,10 +15,7 @@
  */
 import nodeFs from "node:fs";
 import nodePath from "node:path";
-import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-
-const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
 // ★ C498：多帧解码已搬进 src/rooms/zstd-log.mjs（插件进程也要读日志），这里只做转发
 // ★ C651：`export { X } from "…"` **只转发、不建本地绑定** —— 而 `main()` 自己要用它。
 //   所以必须先 `import` 再 `export`（纯 re-export 那句让 CLI 一跑就 ReferenceError）。
@@ -87,7 +84,7 @@ export function imageStats(text) {
   return { images, maxImageTokens: images * 1024 };
 }
 
-/** 在 DSH_HOME 下按会话 id 前缀找/** 在 DSH_HOME 下按会话 id 前缀找 `session.v4.jsonl.zstd`。 */
+/** 在 DSH_HOME 下按会话 id 前缀找 `session.v4.jsonl.zstd`。 */
 export function findSessionFile(home, prefix) {
   const root = nodePath.join(home, "sessions");
   if (!nodeFs.existsSync(root)) return null;
@@ -116,14 +113,22 @@ export function main(argv = process.argv.slice(2)) {
     console.log("需要 --file <session.v4.jsonl.zstd>，或 --session <id 前缀> + DSH_HOME");
     return 2;
   }
-  const { text, frames, okFrames } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
+  const { text, frames, okFrames, badFrames = 0, unsupported = false, error = null } = decodeMultiFrameZstd(nodeFs.readFileSync(file));
   const stats = ledgerStats(text);
+  if (unsupported) {
+    if (argv.includes("--json")) {
+      console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: false, unsupported: true, error, bytes: text.length, ...stats }, null, 2));
+    } else {
+      console.error(`会话扫描失败：${error ?? "当前 Node 不支持 zstd 解压"}`);
+    }
+    return 1;
+  }
   if (argv.includes("--json")) {
-    console.log(JSON.stringify({ file, frames, okFrames, bytes: text.length, ...stats }, null, 2));
-    return 0;
+    console.log(JSON.stringify({ file, frames, okFrames, badFrames, complete: badFrames === 0, unsupported: false, bytes: text.length, ...stats }, null, 2));
+    return badFrames > 0 ? 1 : 0;
   }
   console.log(`== 会话扫描 · ${nodePath.basename(nodePath.dirname(file))} ==`);
-  console.log(`  帧 ${frames}（解压成功 ${okFrames}）· 解压后 ${(text.length / 1e6).toFixed(1)} MB`);
+  console.log(`  帧 ${frames}（解压成功 ${okFrames}，坏帧 ${badFrames}${badFrames > 0 ? "，日志不完整" : ""}）· 解压后 ${(text.length / 1e6).toFixed(1)} MB`);
   const img = imageStats(text);
   if (img.images > 0) {
     console.log(`  图片块 **${img.images}** 个 ⇒ 上限 约 **${img.maxImageTokens.toLocaleString()}** token（每张 ≤1024，C392）—— 这部分不进我们的文本估算`);
@@ -131,7 +136,7 @@ export function main(argv = process.argv.slice(2)) {
   console.log(
     `  清单消息 **${stats.ledgers}** 份（疑似占位 ${stats.placeholderLike}）· 最大 ${stats.maxChars} 字 · 中位 ${stats.medianChars} 字 · 合计 ${stats.totalChars} 字`,
   );
-  return 0;
+  return badFrames > 0 ? 1 : 0; // 坏帧=日志不完整，与 unsupported 一样非零退出
 }
 
 const invokedDirectly =

@@ -9,8 +9,8 @@
  * 旧路径 src/keeper.mjs 与 src/extract.mjs 都保留一行门面，全部旧 import 仍可用。
  */
 
-import { addUserNode, addEdge, addAgentNode, settleEdge, extractConstraints, norm, sha } from "./kifu-model.mjs";
-import { classify } from "./verify.mjs";
+import { addUserNode, addEdge, addAgentNode, settleEdge, extractConstraints, norm, sha, markEdgeDirty } from "./kifu-model.mjs";
+import { classify, toolClass } from "./verify.mjs";
 // ★ AX-04（2026-11-07）：成功工具结果的**短值**落边（K-2 已证实的退化，见 tool-value-facts.mjs 头注释）。
 //   依赖面新增 R03 → AX-02 房间；`test/rooms.test.mjs` 的 keeper.allowed 需同步登记
 //   `./tool-value-facts.mjs`，否则 C3 方向门禁会红（本任务可写路径不含该文件，见 REPORT「未验项」）。
@@ -336,6 +336,87 @@ export function injectionKind(message) {
 }
 
 /**
+ * 把工具结果压成可安全落盘的**最小结算证据**：只保留按工具类别预计算的验证结论/摘要，
+ * 不保存原始事件、输出正文或消息结构（避免凭据/私有文件内容进入 graph.json 与备份）。
+ */
+export function extractToolResultEvidence(event) {
+  const message = event?.data?.message;
+  if (!message || typeof message !== "object") return null;
+  const callId = message.source?.callId ?? message.toolCallId;
+  const seq = Number(event?.seq);
+  if (typeof callId !== "string" || callId === "" || !Number.isFinite(seq)) return null;
+  const text = messageText(message);
+  const isError = message.isError === true;
+  // 预计算证据可被写入图文件/备份，所有桶的摘要都不得夹带工具输出正文。
+  const safeSummary = (kind, fallback) => {
+    if (kind === "exit" || kind === "diff" || kind === "test" || kind === "read" || kind === "none" || kind === "no-exit") return fallback;
+    if (kind === "write") return "write completed";
+    if (kind === "host-error") return "host reported error";
+    if (kind === "error-line") return "error line detected";
+    if (kind === "hard-error") return "hard error detected";
+    return String(kind ?? "none").slice(0, 40);
+  };
+  const verdictFor = (tool) => {
+    const raw = classify({ tool, text, isError });
+    const kind = raw.verify?.kind ?? "none";
+    const verdict = {
+      result: raw.result,
+      verify: { kind, summary: safeSummary(kind, String(raw.verify?.summary ?? "").slice(0, 200)) },
+      errorSnippet: "",
+      ...(raw.weak ? { weak: raw.weak } : {}),
+    };
+    return verdict;
+  };
+  const verdicts = {
+    shell: verdictFor("bash"),
+    write: verdictFor("write"),
+    read: verdictFor("read"),
+    local: verdictFor("todo_write"),
+    other: verdictFor("x"),
+  };
+  // 只保留无正文的结算结论；值事实可能含原文短值/引文，绝不预计算或持久化，
+  // 恢复时必须从原会话日志取回原始 tool/result 后按真实工具名/参数现场抽取。
+  return { callId, seq, verdicts };
+}
+
+function evidenceBucket(toolName) {
+  const cls = toolClass(toolName);
+  if (cls === "shell") return "shell";
+  if (cls === "write") return "write";
+  if (cls === "read" || cls === "mcp-read") return "read";
+  if (cls === "local-mutate") return "local";
+  return "other";
+}
+
+/** 用最小结算证据结算历史 pending 调用（重启后从 historyOrphans 恢复时使用）。 */
+export function settleToolResultFromEvidence(g, state, evidence) {
+  const callId = typeof evidence?.callId === "string" ? evidence.callId : "";
+  if (!callId || !state?.pendingEdges?.has(callId)) return { changed: false };
+  const edgeId = state.pendingEdges.get(callId);
+  const verdicts = evidence?.verdicts && typeof evidence.verdicts === "object" ? evidence.verdicts : null;
+  if (verdicts === null || g.edges?.[edgeId] === undefined) return { changed: false };
+  const call = state.callInfo?.get(callId);
+  const toolName = resolvePendingToolName(g, state, callId, edgeId);
+  const verdict = verdicts[evidenceBucket(toolName)] ?? verdicts.other;
+  if (!verdict || typeof verdict !== "object" || typeof verdict.result !== "string") return { changed: false };
+  state.pendingEdges.delete(callId);
+  state.callInfo?.delete(callId);
+  state.toolNameByCall?.delete(callId);
+  markHistoryHandoffSettled(g, edgeId);
+  const edge = settleEdge(g, edgeId, {
+    result: verdict.result,
+    verify: verdict.verify && typeof verdict.verify === "object" ? verdict.verify : { kind: "none", summary: "" },
+    errorSnippet: typeof verdict.errorSnippet === "string" ? verdict.errorSnippet : "",
+    weak: verdict.weak ?? null,
+  });
+  const seq = Number(evidence.seq);
+  if (edge.evidence && typeof edge.evidence === "object" && Number.isFinite(seq)) edge.evidence.end = seq;
+  // 证据只结算结果状态，不恢复值事实（旧版预计算 valueFacts 已废弃）；旧值清掉避免陈旧。
+  delete edge.valueFacts;
+  return { changed: true, note: `${edgeId} → ${verdict.result}` };
+}
+
+/**
  * 观察一个事件，更新棋谱。
  * @param {object} g 棋谱（graph.mjs 的 createGraph 产物）
  * @param {object} event DSH 会话事件
@@ -391,6 +472,7 @@ export function observeEvent(g, event, state) {
       state.lastUserNodeId = id;
       // 用户的新消息开启一条新的主路径：把当前 agent 节点挂到最近的 user 节点下
       state.lastNodeId = id;
+      state.lastNodeFromGraph = false;
       // 用户纠正 ⇒ 约束集变化 ⇒ 之后的节点必然是新状态
       state.constraintDirty = true;
       return { changed: true, note: `user node ${id}` };
@@ -413,12 +495,26 @@ export function observeEvent(g, event, state) {
           sig: actionSignature(block.name, args),
           evidence: { start: event.seq, end: event.seq },
         });
+        // 历史尚不完整时实时流建立的边，其起点可能只是临时边界（例如首个实时事件
+        // 只有工具结果/调用时接到错误的历史游标）。标记它，补齐历史后只重绑这些边，
+        // 不碰合法置换产生的正常实时前驱。
+        // 只标记真正依赖缺失历史的游标（空起点或悬空前驱）。历史待补期间通过合法置换
+        // 复用较早状态节点得到的实时起点是确定的，不能被标记为临时并回放覆盖。
+        const fromCursor = state.lastNodeId ?? null;
+        if ((state.rehydratePending === true || Number(g.historyPending) > 0)
+            && (state.lastNodeFromGraph === true || fromCursor === null || g.nodes?.[fromCursor] === undefined)) {
+          // 历史仍待补全：从（可能不完整的）图推导出的游标即使当前指向图上节点，也可能是错位边界；
+          // 标记为临时起点，日志补回后按实际前驱重绑。实时 step/end 已确定的游标
+          // （lastNodeFromGraph=false，包括置换到较早节点）保持确定，不被误标。
+          g.edges[edgeId].provisionalFrom = true;
+        }
         const callKey = block.id ?? edgeId;
         state.pendingEdges.set(callKey, edgeId);
         // ★ AX-04：结算时要看**实参**才能区分「github 读形（GET/HEAD）」与「写形（POST/PATCH…）」——
         //   `actionSummary` 只留 2 个关键参数，`method` 不在其中，从边上的 action 反推不出来。
         //   只活在内存里：与 pendingEdges 同生命周期，不进 graph.json / delta（不改磁盘形状）。
         (state.callInfo ??= new Map()).set(callKey, { name: block.name, args });
+        (state.toolNameByCall ??= new Map()).set(callKey, block.name);
         (state.stepEdges ??= []).push(edgeId);
         for (const p of touchedPaths(block.name, args)) {
           state.touched.push(p);
@@ -440,12 +536,14 @@ export function observeEvent(g, event, state) {
       const callId = message.source?.callId ?? message.toolCallId;
       const edgeId = state.pendingEdges.get(callId);
       if (edgeId === undefined) return { changed: false };
+      const toolName = resolvePendingToolName(g, state, callId, edgeId);
+      const call = state.callInfo?.get(callId);
       state.pendingEdges.delete(callId);
       // 这条 tool-call 的实参只在这条边结算时用一次；结算后立刻丢（不常驻内存）
-      const call = state.callInfo?.get(callId);
       state.callInfo?.delete(callId);
+      state.toolNameByCall?.delete(callId);
+      markHistoryHandoffSettled(g, edgeId);
       const text = messageText(message);
-      const toolName = state.toolNameByCall?.get(callId) ?? guessToolFromEdge(g, edgeId);
       const verdict = classify({ tool: toolName, text, isError: message.isError === true });
       for (const p of writtenPathsFromResult(text)) {
         state.touched.push(p);
@@ -460,10 +558,14 @@ export function observeEvent(g, event, state) {
       //   K-2 S2-Q3 的真实形状：读形（GET/HEAD）的结果就是「读到的值」，按 weak 放行；
       //   写形（POST/PATCH/PUT/DELETE / 带 body / confirm:true）**一律不放行** ——
       //   不许按工具名一刀切把写调用标成弱成功（那会把一次创建回执当成可复用事实）。
+      let readShaped;
+      if (call && Object.prototype.hasOwnProperty.call(call, "args")) readShaped = undefined;
+      else if (typeof call?.readShaped === "boolean") readShaped = call.readShaped;
+      else readShaped = false;
       const valueFacts = extractValueFacts({
         tool: call?.name ?? toolName,
         result: text,
-        resultKind: resultKindForValueFacts(verdict, call?.name ?? toolName, call?.args),
+        resultKind: resultKindForValueFacts(verdict, call?.name ?? toolName, call?.args, readShaped),
         // 证据指针 = 这条 tool/result 的事件 seq（与下面回填的 evidence.end 同一个值）
         evidenceSeq: event.seq,
       });
@@ -485,13 +587,52 @@ export function observeEvent(g, event, state) {
 
     case "turn/end":
     case "step/end": {
+      // 记录真实发生的步骤结束事件：即便本步只有历史工具调用、实时 keeper 没建出节点，
+      // 恢复时也必须用它作为边界，不能用“有没有 agent 节点”来猜步骤是否结束。
+      let boundaryRecorded = false;
+      if (event.type === "step/end" && Number.isFinite(Number(event.seq))) {
+        const seq = Number(event.seq);
+        // C733（Round18 M6）：历史待补期间，cutoff 之后**首个** step/end 才是历史未结束步骤的
+        // 真实收口边界；后续 step/end 属于之后的新步骤，不能覆盖它，否则补账会把旧工具边
+        // 错挂到更晚的步骤节点。待补完成后恢复为记录最新边界。
+        const pendingCutoff = state.rehydratePending === true ? Number(state.rehydrateCutoff) : Number.NaN;
+        if (Number.isFinite(pendingCutoff)) {
+          if (seq >= pendingCutoff) {
+            const keptSeq = Number(state.lastStepEndEvent?.seq);
+            if (!state.lastStepEndEvent || !Number.isFinite(keptSeq) || keptSeq < pendingCutoff) {
+              state.lastStepEndEvent = event;
+              state.lastStepEndSeq = seq;
+              // Round19：待补期间实时 keeper 可能因缺少历史工具边而不建步骤节点，
+              // 把首个边界的最小信息（类型/seq/可选 turn）写进图基线，重启回放仍能把旧边挂到它。
+              if (g && typeof g === "object") {
+                const rawTurn = event.data?.turn;
+                const boundary = {
+                  type: "step/end",
+                  seq,
+                  ...(typeof rawTurn === "number" && Number.isFinite(rawTurn) ? { turn: rawTurn } : {}),
+                };
+                const prev = g.historyBoundary;
+                if (!prev || Number(prev.seq) !== seq || Number(prev.turn) !== Number(boundary.turn)) {
+                  g.historyBoundary = boundary;
+                  boundaryRecorded = true;
+                }
+              }
+            }
+          }
+        } else {
+          state.lastStepEndEvent = event;
+          state.lastStepEndSeq = seq;
+        }
+      }
       // 关闭步骤时，仍未结算的边标成 unverified（不是 success）
       let changed = false;
       for (const [callId, edgeId] of state.pendingEdges) {
         settleEdge(g, edgeId, { result: "unverified", verify: { kind: "no-result", summary: "step closed with no tool result" } });
+        markHistoryHandoffSettled(g, edgeId);
         state.pendingEdges.delete(callId);
         // AX-04：没有结果的调用不会产事实，但实参缓存必须一起清（否则跨 step 常驻）
         state.callInfo?.delete(callId);
+        state.toolNameByCall?.delete(callId);
         changed = true;
       }
       // 一个 step 结束 = 一个状态节点（本步所有边指向它；下一步从这里出发）
@@ -509,12 +650,17 @@ export function observeEvent(g, event, state) {
           constraintHash: typeof state.constraintHashOf === "function" ? state.constraintHashOf() : "pending",
           via: last ? last.id : null,
         });
-        for (const edge of edges) edge.to = node.id;
+        for (const edge of edges) {
+          edge.to = node.id;
+          markEdgeDirty(g, edge.id);
+        }
+        clearHistoryHandoffsForEdges(g, edges.map((edge) => edge.id));
         state.lastNodeId = node.id;
+        state.lastNodeFromGraph = false; // 游标由实时 step/end 推进，delta 恢复时不得用图推导值盖掉
         state.stepEdges = [];
         changed = true;
       }
-      return { changed };
+      return { changed, ...(boundaryRecorded ? { boundaryRecorded: true } : {}) };
     }
 
     default:
@@ -522,7 +668,7 @@ export function observeEvent(g, event, state) {
   }
 }
 
-function parseArgs(raw) {
+export function parseArgs(raw) {
   if (raw === null || raw === undefined) return {};
   if (typeof raw === "object") return raw;
   try {
@@ -532,10 +678,38 @@ function parseArgs(raw) {
   }
 }
 
+/** 历史交接调用结算后去掉调用信息；边仍未绑定 step/end 时保留 {edgeId} 让重启后还能收口。 */
+function markHistoryHandoffSettled(g, edgeId) {
+  if (!Array.isArray(g.historyHandoffs) || g.historyHandoffs.length === 0) return;
+  const next = [];
+  for (const entry of g.historyHandoffs) {
+    if (!entry || entry.edgeId !== edgeId) { next.push(entry); continue; }
+    const edge = g.edges?.[edgeId];
+    if (!edge) continue;
+    if (edge.to === null || edge.to === undefined) next.push({ edgeId });
+  }
+  if (next.length > 0) g.historyHandoffs = next;
+  else if (Object.prototype.hasOwnProperty.call(g, "historyHandoffs")) g.historyHandoffs = [];
+}
+
+/** step/end 绑定步骤边后移除已收口的历史交接项。 */
+function clearHistoryHandoffsForEdges(g, edgeIds) {
+  if (!Array.isArray(g.historyHandoffs) || g.historyHandoffs.length === 0) return;
+  const done = new Set(edgeIds);
+  const next = g.historyHandoffs.filter((entry) => entry && !done.has(entry.edgeId));
+  g.historyHandoffs = next.length > 0 ? next : [];
+}
+
 function guessToolFromEdge(g, edgeId) {
   const edge = g.edges[edgeId];
   const m = /^([A-Za-z0-9_-]+)\(/.exec(edge?.action ?? "");
   return m ? m[1] : "unknown";
+}
+function resolvePendingToolName(g, state, callId, edgeId) {
+  const call = state?.callInfo?.get?.(callId);
+  const recorded = state?.toolNameByCall?.get?.(callId);
+  const name = recorded ?? call?.name ?? guessToolFromEdge(g, edgeId);
+  return typeof name === "string" && name !== "" ? name : "unknown";
 }
 
 /* ─────────────── AX-04：成功工具结果的短值落边（K-2 退化修复） ───────────────

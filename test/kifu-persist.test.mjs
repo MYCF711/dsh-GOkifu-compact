@@ -77,7 +77,7 @@ function makePort(opts = {}) {
     },
     /** 只看写类操作（读/探测过滤掉），用于写序断言。 */
     writes() {
-      return ops.filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync"].includes(o.op));
+      return ops.filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync", "rmSync"].includes(o.op));
     },
   };
 }
@@ -768,5 +768,199 @@ tests["C703 新会话（graph.json 不存在）不许被标成 repaired（否则
     t.eq(r.repaired, false, "新会话是 fresh，不是 repaired");
     t.eq(r.fresh, true, "必须显式标 fresh（调用方据此区分「没图」与「图坏了」）");
     t.eq(r.graph.sessionId, "brand-new", "仍返回带会话 id 的空图");
+  });
+};
+
+tests["C717 基线 rename 后清 delta 失败：保留旧 delta/dirty，重试全量落盘后可恢复仅重试写入的节点"] = (t) => {
+  withTmp((root) => {
+    let failClearDelta = false;
+    const p = sessionPaths(root, "s1");
+    const made = makePort({
+      failWhen: (op, args) => failClearDelta && op === "writeFileSync" && args[0] === p.deltaFile && args[1] === "",
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const g = buildGraph();
+    const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(first.ok, true, "首次基线写入成功");
+    // 先在故障注入前写一个真实增量帧，避免用“空 delta 仍存在”冒充旧帧未清。
+    addUserNodeId(g, { seq: 2, turn: 1, text: "基线之后的新节点" });
+    const incremental = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(incremental.ok, true, "增量写入成功");
+    t.eq(incremental.wroteDelta, true, "故障前 delta 必须含至少一帧");
+    const oldDelta = nodeFs.readFileSync(p.deltaFile, "utf8");
+    t.ok(oldDelta !== "", "故障前旧 delta 帧非空");
+    addUserNodeId(g, { seq: 3, turn: 2, text: "触发全量重写的节点" });
+    const nodeCount = Object.keys(JSON.parse(toJSON(g)).nodes).length;
+    failClearDelta = true;
+    const failed = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g, { full: true });
+    t.eq(failed.ok, false, "清 delta 失败时 flush 不能报 ok");
+    t.eq(failed.baselineReplaced, true, "必须明确告知基线已替换");
+    t.eq(failed.dirtyKept, true, "dirty 保留等待重试");
+    t.eq(failed.deltaCleared, false, "必须明确报告 delta 未清理");
+    t.eq(nodeFs.existsSync(p.deltaFile), true, "旧 delta 文件确实仍在（故障已发生）");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), oldDelta, "旧 delta 内容保持原样（未误截断）");
+    const disk = JSON.parse(nodeFs.readFileSync(p.graphFile, "utf8"));
+    t.eq(Object.keys(disk.nodes).length, nodeCount, "新基线已包含新增节点");
+    t.eq(peekDirty(g).empty, false, "内存 dirty 未清空");
+    failClearDelta = false;
+    addUserNodeId(g, { seq: 4, turn: 3, text: "只在重试时写入的新节点" });
+    const retry = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g);
+    t.eq(retry.ok, true, "故障解除后可继续 flush");
+    t.eq(retry.baselineReplaced, true, "残留旧 delta 时重试必须升级全量重写基线，不能把新帧接在失效旧帧后面");
+    t.eq(retry.deltaCleared, true, "重试成功后 delta 清理完成");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "", "重载前 delta 文件必须确实已清空（不是仅标志位为 true）");
+    const reloaded = createPersistStore({ port: makePort().port, root }).load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(
+      Object.values(reloaded.graph.nodes).some((n) => String(n?.text ?? "").includes("只在重试时写入的新节点")),
+      true,
+      "独立存储重载后必须恢复只在重试中落盘的节点",
+    );
+  });
+};
+
+tests["C718 readBaseline 只读 graph.json：delta 不可读也不改名/写盘/返回空图"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    const g = buildGraph();
+    const text = JSON.stringify(g, null, 1);
+    nodeFs.writeFileSync(p.graphFile, text, "utf8");
+    nodeFs.writeFileSync(p.deltaFile, "not-a-valid-frame\n", "utf8");
+    const made = makePort({
+      failWhen: (op, args) => op === "readFileSync" && args[0] === p.deltaFile,
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const marker = p.historyIncompleteFile;
+    nodeFs.writeFileSync(marker, JSON.stringify({ version: 1 }), "utf8");
+    const assertReadBaselineContract = (ops, label) => {
+      t.eq(ops.every((o) => o.args[0] === p.graphFile), true, `${label}只允许访问 graph.json：${JSON.stringify(ops.map((o) => [o.op, String(o.args[0])]))}`);
+      t.eq(ops.every((o) => ["existsSync", "readFileSync", "statSync"].includes(o.op)), true, `${label}只允许只读探测/读取 graph.json`);
+      t.eq(ops.some((o) => o.op === "readFileSync" && o.args[0] === p.deltaFile), false, `${label}完全不访问 delta 文件`);
+      t.eq(ops.some((o) => ["writeFileSync", "renameSync", "rmSync", "mkdirSync"].includes(o.op)), false, `${label}不得写盘/改名/删除/创建目录`);
+      t.eq(nodeFs.existsSync(p.graphFile), true, `${label}有效基线文件不得被挪走`);
+      t.eq(nodeFs.existsSync(marker), true, `${label}不得删除已有 .history-incomplete 标记`);
+      t.eq(nodeFs.readFileSync(marker, "utf8"), JSON.stringify({ version: 1 }), `${label}保留既有标记原字节`);
+    };
+    const beforeOk = made.ops.length;
+    const rb = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(rb.exists, true, "基线存在");
+    t.eq(rb.ok, true, "有效 graph.json 读取成功（即使 delta 不可读）");
+    t.eq(Object.keys(rb.graph.nodes).length, Object.keys(JSON.parse(toJSON(g)).nodes).length, "返回完整节点");
+    assertReadBaselineContract(made.ops.slice(beforeOk), "成功读取路径");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "not-a-valid-frame\n", "delta 文件保持原样");
+
+    nodeFs.writeFileSync(p.graphFile, "{ 坏 json", "utf8");
+    const beforeBad = made.ops.length;
+    const bad = store.readBaseline({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(bad.exists, true, "坏基线文件仍存在");
+    t.eq(bad.ok, false, "坏 JSON 返回 ok:false");
+    t.ok(typeof bad.error === "string" && bad.error.length > 0, "带出错误原因");
+    assertReadBaselineContract(made.ops.slice(beforeBad), "坏 JSON 路径");
+    t.eq(made.writes().length, 0, "两次 readBaseline 均不触发任何修复写盘/删除");
+  });
+};
+
+tests["C720 load 读 delta 失败：保留有效基线、不挪走/改写 delta"] = (t) => {
+  withTmp((root) => {
+    const p = sessionPaths(root, "s1");
+    nodeFs.mkdirSync(p.dir, { recursive: true });
+    const g = buildGraph();
+    nodeFs.writeFileSync(p.graphFile, JSON.stringify(g, null, 1), "utf8");
+    const deltaText = "unreadable-but-still-there\n";
+    nodeFs.writeFileSync(p.deltaFile, deltaText, "utf8");
+    let failDeltaRead = true;
+    const made = makePort({
+      failWhen: (op, args) => failDeltaRead && op === "readFileSync" && args[0] === p.deltaFile,
+    });
+    const store = createPersistStore({ port: made.port, root });
+    const loaded = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(loaded.repaired, false, "delta 读失败不能把图标成损坏");
+    t.eq(Object.keys(loaded.graph.nodes).length, Object.keys(g.nodes).length, "有效基线节点完整保留");
+    t.includes(String(loaded.deltaDropped ?? ""), "读取 delta 失败", "报告 delta 读取失败原因");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), deltaText, "delta 文件内容原样保留");
+    t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), false, "读取失败不得把 delta 挪成坏文件");
+    t.eq(loaded.incomplete, true, "delta 未完整加载必须标记 incomplete");
+
+    // 同会话第二次加载成功（G2）不得解除旧图 G1 的不完整保护；完整的 G2 仍可正常清理。
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "", "utf8");
+    const g2 = store.load({ id: "s1", cwd: "D:/tmp/proj" });
+    t.eq(g2.incomplete, false, "健康 delta 加载为完整图 G2");
+    t.eq(g2.graph === loaded.graph, false, "G1/G2 是不同图实例");
+
+    // 两个 pruneStaleNodeDocs 入口（首次写树 / 稳态 tree 写）都不得按不完整图 G1 删除节点文档。
+    const nodesDir = nodePath.join(p.dir, "nodes");
+    nodeFs.mkdirSync(nodesDir, { recursive: true });
+    const keep1 = nodePath.join(nodesDir, "n2.md");
+    nodeFs.writeFileSync(keep1, "来自未加载 delta 的节点文档\n", "utf8");
+    // 新语义：flush 会先尝试重新读取 delta 并合并；仍读失败时拒绝写盘并保留保护。
+    const mutationOps = (from) => made.ops.slice(from).filter((o) => ["writeFileSync", "appendFileSync", "renameSync", "mkdirSync", "rmSync"].includes(o.op));
+    failDeltaRead = true;
+    const beforeFirstFlush = made.ops.length;
+    const first = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
+    t.eq(first.ok, false, "delta 仍读失败时 G1 flush 拒绝写盘");
+    t.eq(first.deltaUnreadable, true, "拒绝结果仍带不可读标记");
+    t.eq(mutationOps(beforeFirstFlush), [], "第一次恢复失败 flush 不得 write/rename/delete 任何文件");
+    t.eq(nodeFs.existsSync(keep1), true, "加载 G2 不得解除 G1 保护；首次 tree 写仍不得删除文档");
+
+    const keep2 = nodePath.join(nodesDir, "n3.md");
+    nodeFs.writeFileSync(keep2, "稳态 tree 写前新增的旧节点文档\n", "utf8");
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "unreadable-but-still-there\n", "utf8");
+    failDeltaRead = true;
+    const beforeSecondFlush = made.ops.length;
+    const second = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, loaded.graph, { tree: true });
+    t.eq(second.ok, false, "G1 未恢复前稳态 tree 写仍拒绝");
+    t.eq(mutationOps(beforeSecondFlush), [], "第二次（稳态 tree）恢复失败 flush 也不得 write/rename/delete 任何文件");
+    t.eq(nodeFs.existsSync(keep2), true, "G1 稳态 tree 写也不得按不完整图清理文档");
+
+    // 完整 G2 不受 G1 不可读状态影响，仍可正常清理。
+    failDeltaRead = false;
+    nodeFs.writeFileSync(p.deltaFile, "", "utf8");
+    const clean = store.flush({ id: "s1", cwd: "D:/tmp/proj" }, g2.graph, { tree: true });
+    t.eq(clean.ok, true, "完整 G2 tree 写成功");
+    t.eq(nodeFs.existsSync(keep1), false, "完整 G2 仍应按自己的图正常清理多余节点文档");
+    t.eq(nodeFs.existsSync(keep2), false, "完整 G2 稳态清理正常");
+
+    // 可写但仍标历史不完整的图：首次 tree 写与稳态 tree 写两条 pruneStaleNodeDocs 路径都必须保留多余文档。
+    const p3 = sessionPaths(root, "s3");
+    nodeFs.mkdirSync(p3.dir, { recursive: true });
+    nodeFs.writeFileSync(p3.graphFile, JSON.stringify(buildGraph("s3"), null, 1), "utf8");
+    nodeFs.writeFileSync(p3.deltaFile, "", "utf8");
+    nodeFs.writeFileSync(p3.historyIncompleteFile, JSON.stringify({ version: 1 }), "utf8");
+    const store3 = createPersistStore({ port: createFsPort(), root });
+    const loaded3 = store3.load({ id: "s3", cwd: "D:/tmp/proj" });
+    t.eq(loaded3.incomplete, true, "带 .history-incomplete 标记的图加载为历史不完整（但仍允许写盘）");
+    const nodesDir3 = p3.nodesDir;
+    nodeFs.mkdirSync(nodesDir3, { recursive: true });
+    const stableDocA = nodePath.join(nodesDir3, "n901.md");
+    nodeFs.writeFileSync(stableDocA, "首次 tree 写必须保留的旧节点文档\n", "utf8");
+    const firstIncomplete = store3.flush({ id: "s3", cwd: "D:/tmp/proj" }, loaded3.graph, { tree: true });
+    t.eq(firstIncomplete.ok, true, "历史不完整图首次 tree 写可正常落盘");
+    t.eq(nodeFs.existsSync(stableDocA), true, "首次 tree 写不得按历史不完整图删除多余节点文档");
+    const stableDocB = nodePath.join(nodesDir3, "n902.md");
+    nodeFs.writeFileSync(stableDocB, "稳态 tree 写必须保留的旧节点文档\n", "utf8");
+    const steadyIncomplete = store3.flush({ id: "s3", cwd: "D:/tmp/proj" }, loaded3.graph, { tree: true });
+    t.eq(steadyIncomplete.ok, true, "历史不完整图稳态 tree 写可正常落盘");
+    t.eq(nodeFs.existsSync(stableDocA), true, "稳态 tree 写仍保留旧文档 A");
+    t.eq(nodeFs.existsSync(stableDocB), true, "稳态 tree 写不得按历史不完整图删除多余节点文档");
+
+    // 对照：完整图在相同 tree 写路径下必须真的清理这些多余文档。
+    const p4 = sessionPaths(root, "s4");
+    nodeFs.mkdirSync(p4.dir, { recursive: true });
+    nodeFs.writeFileSync(p4.graphFile, JSON.stringify(buildGraph("s4"), null, 1), "utf8");
+    nodeFs.writeFileSync(p4.deltaFile, "", "utf8");
+    const store4 = createPersistStore({ port: createFsPort(), root });
+    const loaded4 = store4.load({ id: "s4", cwd: "D:/tmp/proj" });
+    t.eq(loaded4.incomplete, false, "无标记完整图加载为完整图");
+    nodeFs.mkdirSync(p4.nodesDir, { recursive: true });
+    const controlDocA = nodePath.join(p4.nodesDir, "n901.md");
+    const controlDocB = nodePath.join(p4.nodesDir, "n902.md");
+    nodeFs.writeFileSync(controlDocA, "完整图应清理的旧文档 A\n", "utf8");
+    nodeFs.writeFileSync(controlDocB, "完整图应清理的旧文档 B\n", "utf8");
+    const cleanControl = store4.flush({ id: "s4", cwd: "D:/tmp/proj" }, loaded4.graph, { tree: true });
+    t.eq(cleanControl.ok, true, "完整图对照 tree 写成功");
+    t.eq(nodeFs.existsSync(controlDocA), false, "完整图首次/稳态 tree 写对照清理多余文档 A");
+    t.eq(nodeFs.existsSync(controlDocB), false, "完整图首次/稳态 tree 写对照清理多余文档 B");
   });
 };

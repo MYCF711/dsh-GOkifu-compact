@@ -411,12 +411,16 @@ export function readShapeForValueFacts(toolName, args) {
  * @param {unknown} args tool-call 的实参
  * @returns {"success"|"failure"|"unverified"|"weak"|"read"|"shell"}
  */
-export function resultKindForValueFacts(verdict, toolName, args) {
+export function resultKindForValueFacts(verdict, toolName, args, readShaped) {
   const v = verdict !== null && typeof verdict === "object" ? verdict : {};
   if (v.result === "success") return "success";
   if (v.result === "failure") return "failure";
   // 剩下的只有 unverified：classify 自己的弱成功（read / shell）优先
   if (typeof v.weak === "string" && v.weak !== "") return v.weak;
+  // 恢复的交接项只带最小读形判定；实参已丢失且未登记判定时禁用 GitHub 缺省 GET 回退，
+  // 避免把实际为写形的调用误当成可抽取值的读结果。
+  if (readShaped === true) return "weak";
+  if (readShaped === false) return "unverified";
   // K-2 S2-Q3 的真实形状：github 读形结果被 classify 判 unverified 且**没有** weak
   if (githubReadShaped(toolName, args)) return "weak";
   return "unverified";
